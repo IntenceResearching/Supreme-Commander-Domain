@@ -98,8 +98,8 @@ PostDragger = function(rootFrame, button, dragger) activeDragger = dragger end
 selectedUnits = { { Army = 1, Kind = "engineer" } }
 GetSelectedUnits = function() return selectedUnits end
 callbackCalls = {}
-SimCallback = function(data, units)
-    table.insert(callbackCalls, { Data = data, Units = units })
+SimCallback = function(data, addUnitSelection)
+    table.insert(callbackCalls, { Data = data, AddUnitSelection = addUnitSelection })
 end
 LOG = function(message) end
 WARN = function(message) end
@@ -119,7 +119,7 @@ class StaffingUiTests(unittest.TestCase):
         lua.globals().prototype = prototype
         lua.execute(r"""
             __active_mods = {
-                { uid = "890d98e6-d9f3-461d-b9f7-52896e2f36ed", location = "/mock-mod" },
+                { uid = "supreme_commander_domain_12", location = "/mock-mod" },
             }
             baseWorldViewCalls = 0
             stockWorldView = {
@@ -152,13 +152,15 @@ class StaffingUiTests(unittest.TestCase):
             assert(baseWorldViewCalls == 0)
             assert(activeDragger ~= nil)
 
-            -- Releasing the click must submit the exact selected-unit array.
+            -- Releasing the click must request the engine-attached selection:
+            -- FAF's second SimCallback argument is the boolean
+            -- addUnitSelection flag, never the unit table itself.
             activeDragger:OnRelease()
             assert(table.getn(callbackCalls) == 1)
             assert(callbackCalls[1].Data.Func == "FafBaseDomainsE3Staff")
             assert(callbackCalls[1].Data.Args.Position[1] == 15)
             assert(callbackCalls[1].Data.Args.Position[3] == 15)
-            assert(callbackCalls[1].Units == selectedUnits)
+            assert(callbackCalls[1].AddUnitSelection == true)
 
             -- With Staff mode disabled, the stock world view receives the click.
             Buttons[1].OnClick()

@@ -305,7 +305,7 @@ class StaffRosterTests(unittest.TestCase):
         })
         lua.execute(r"""
             __active_mods = {
-                { uid = "890d98e6-d9f3-461d-b9f7-52896e2f36ed", location = "/mock-mod" },
+                { uid = "supreme_commander_domain_12", location = "/mock-mod" },
             }
             Callbacks = {}
             engineer = { Army = 1, Kind = "engineer" }
@@ -326,6 +326,43 @@ class StaffRosterTests(unittest.TestCase):
 
             local latest = Sync.FafBaseDomainsE2[table.getn(Sync.FafBaseDomainsE2)]
             assert(latest.Action == "staff" and latest.Id == 1 and latest.Count == 1)
+        """)
+
+    def test_sim_callback_hook_matches_uid_prefix_only(self):
+        lua = self.runtime()
+        lua.globals().simPrototype = lua.table_from({
+            "Create": lua.globals().Create,
+            "RemoveAtPosition": lua.globals().RemoveAtPosition,
+            "AssignSelected": lua.globals().AssignSelected,
+        })
+
+        # An unrelated mod uid must not register this mod's callbacks.
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "some_other_mod", location = "/mock-mod" },
+            }
+            Callbacks = {}
+        """)
+        lua.execute(SIM_CALLBACK_SOURCE)
+        lua.execute(r"""
+            assert(Callbacks.FafBaseDomainsE2Create == nil)
+            assert(Callbacks.FafBaseDomainsE2Remove == nil)
+            assert(Callbacks.FafBaseDomainsE3Staff == nil)
+        """)
+
+        # Future Vault releases only change mod_info.lua: the uid gains a
+        # version suffix while the hooks keep matching by stable prefix.
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_13", location = "/mock-mod" },
+            }
+            Callbacks = {}
+        """)
+        lua.execute(SIM_CALLBACK_SOURCE)
+        lua.execute(r"""
+            assert(type(Callbacks.FafBaseDomainsE2Create) == "function")
+            assert(type(Callbacks.FafBaseDomainsE2Remove) == "function")
+            assert(type(Callbacks.FafBaseDomainsE3Staff) == "function")
         """)
 
     def test_removing_domain_releases_its_roster_without_issuing_orders(self):
@@ -361,8 +398,8 @@ class StaffRosterTests(unittest.TestCase):
             AssignSelected({ Position = { 15, 0, 15 } }, { engineer })
             engineer.Dead = true
 
-            -- Run the captured monitor once; it prunes and exits when roster is empty.
-            threads[1]()
+            -- A roster tick prunes the dead member and syncs the new count.
+            RosterTick()
             local latest = Sync.FafBaseDomainsE2[table.getn(Sync.FafBaseDomainsE2)]
             assert(latest.Action == "staff" and latest.Id == 1 and latest.Count == 0)
         """)
@@ -378,7 +415,7 @@ class StaffRosterTests(unittest.TestCase):
             engineer.Army = 2
 
             -- A live ownership transfer also invalidates the old reservation.
-            threads[1]()
+            RosterTick()
             local latest = Sync.FafBaseDomainsE2[table.getn(Sync.FafBaseDomainsE2)]
             assert(latest.Action == "staff" and latest.Id == 1 and latest.Count == 0)
         """)

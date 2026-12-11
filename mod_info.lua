@@ -1,8 +1,10 @@
 name = "Supreme Commander Domain"
-uid = "890d98e6-d9f3-461d-b9f7-52896e2f36ed"
-version = 11
-description = "E3 staffing prototype: rectangular domains with a Sim-owned engineer roster. Select your own engineers/subcommanders and click inside a domain to register them; a strictly idle, unassigned unit may move to that point. Existing orders are preserved. No auto-recruit, repair, rebuild, or factory-queue logic."
+uid = "supreme_commander_domain_12"
+version = 12
+copyright = "Copyright © 2026 PrivateStuff. Distributed under the FAF vault license; hooked FAF/GPG game files remain under their original copyrights."
+description = "Supreme Commander Domains turn an area of the map into a managed engineering zone: drag a rectangle and the domain shows its boundary and Assist beacon, keeps a Sim-side roster of its engineers, and moves them where they are needed. Each domain automatically recruits up to three of your free engineers, preferring the highest available tech tier (subcommander, then T3, T2, T1), and the Staff button lets you assign, transfer, or release engineers manually; a safely gated one-shot move sends idle engineers to the domain or to your click point, and manual orders are never overwritten. The domain engine is the foundation for automated repair and rebuild work inside your areas. AI disclosure: this mod was produced with extensive AI assistance - an AI coding assistant wrote and reviewed the code, tests and documentation, while a human designed the rules, supplied in-game test logs and verified gameplay. Attribution: original work by PrivateStuff, design informed by public Coop AI engineer-staff research; the FAF/GPG game files it hooks stay under their original copyrights (Gas Powered Games / Forged Alliance Forever)."
 author = "PrivateStuff"
+github = "https://github.com/IntenceResearching/Supreme-Commander-Domain"
 selectable = true
 enabled = true
 exclusive = false
