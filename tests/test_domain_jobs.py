@@ -458,6 +458,35 @@ class DomainJobsTests(unittest.TestCase):
             assert(moveCalls == 1, "worker walked home afterwards")
         """)
 
+    def test_domain_removal_publishes_emptied_jobs_snapshot(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            damaged = makeStructure({ 15, 0, 15 }, { Hp = 50, MaxHealth = 100 })
+            engineer = makeJobEngineer({ 12, 0, 12 })
+            ArmyBrains[1].Structures = { damaged }
+            ArmyBrains[1].Engineers = { engineer }
+
+            RosterTick()
+            assert(jobMetrics().RepairCreated == 1)
+
+            RemoveAtPosition({ Position = { 15, 0, 15 } })
+
+            local lastJobs
+            for index = 1, table.getn(Sync.FafBaseDomainsE2) do
+                local event = Sync.FafBaseDomainsE2[index]
+                if event.Action == "jobs" then
+                    lastJobs = event
+                end
+            end
+            assert(lastJobs ~= nil,
+                "domain removal must publish a jobs snapshot immediately")
+            assert(lastJobs.Domains["1"] == nil,
+                "the removed domain disappears from the snapshot at once")
+            assert(type(lastJobs.Metrics) == "table")
+            assert(table.getn(engineer.Queue) == 0,
+                "the owned repair order was cleared with the job")
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()

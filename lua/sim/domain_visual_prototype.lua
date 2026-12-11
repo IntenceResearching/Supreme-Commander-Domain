@@ -1369,6 +1369,18 @@ function RemoveAtPosition(data)
     end
 
     Domains[domain.Id] = nil
+
+    -- Publish the emptied jobs snapshot immediately: the roster monitor may
+    -- stop before the next JobsTick, which would leave the UI stale. The
+    -- flush runs before the remove event so "remove" stays the stream's
+    -- terminal action for this deletion.
+    local flushOk, flushJobs = pcall(function()
+        return FlushJobsPublish
+    end)
+    if flushOk and type(flushJobs) == "function" then
+        flushJobs()
+    end
+
     Publish({ Action = "remove", Id = domain.Id })
     LOG(string.format(
         "Supreme Commander Domain E2: removed rectangular domain %d for army %d",
@@ -2206,9 +2218,27 @@ local function BuildJobsSnapshot()
     return snapshot
 end
 
+function FlushJobsPublish()
+    if not JobsDirty then
+        return false
+    end
+
+    JobsDirty = false
+    local snapshot = BuildJobsSnapshot()
+    Publish({
+        Action = "jobs",
+        Metrics = snapshot.Metrics,
+        Domains = snapshot.Domains,
+    })
+    return true
+end
+
 function JobsTick()
     JobsTickCounter = JobsTickCounter + 1
     if next(Domains) == nil then
+        -- The last domain is gone: push the emptied snapshot right away,
+        -- the roster monitor may stop before another tick runs.
+        FlushJobsPublish()
         return
     end
 
@@ -2246,15 +2276,7 @@ function JobsTick()
     ProcessPendingHomeMoves()
 
     -- One Sync event max per tick, and only when a lifecycle change happened.
-    if JobsDirty then
-        JobsDirty = false
-        local snapshot = BuildJobsSnapshot()
-        Publish({
-            Action = "jobs",
-            Metrics = snapshot.Metrics,
-            Domains = snapshot.Domains,
-        })
-    end
+    FlushJobsPublish()
 end
 
 function FindJobAnchorAt(domain, position)
