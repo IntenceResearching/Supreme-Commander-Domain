@@ -1726,10 +1726,33 @@ end
 
 local RejectLogged = {}
 
+-- First command of a busy unit's queue: distinguishes a real foreign order
+-- (move/repair/guard — command type in the log) from a false "not idle"
+-- flag on a freshly spawned unit with an empty queue (game_28252206
+-- mystery:67 spawned engineers reported busy with no orders in replay).
+local function QueuePeek(unit)
+    local ok, queue = pcall(function()
+        if unit.GetCommandQueue == nil then return nil end
+        return unit:GetCommandQueue()
+    end)
+    if not ok or type(queue) ~= "table" then
+        return "queue=?"
+    end
+    local first = queue[1]
+    local firstType = "-"
+    if type(first) == "table" then
+        firstType = tostring(first.commandType or first.CommandType or first.type or "?")
+    end
+    return "queue_n=" .. table.getn(queue) .. " q1=" .. firstType
+end
+
 -- Why a free-engineer candidate was skipped. Counted per class and logged
 -- once per class so a client log names the blocker behind Assigned=0
 -- (game_28252206: the panel showed zero assignments with jobs open).
 local function NoteReject(class, unit, reason)
+    if class == "not_idle" or class == "queue" then
+        reason = tostring(reason or "") .. " [" .. QueuePeek(unit) .. "]"
+    end
     if class == "not_idle" then
         JobsMetrics.RejectNotIdle = JobsMetrics.RejectNotIdle + 1
     elseif class == "queue" then
