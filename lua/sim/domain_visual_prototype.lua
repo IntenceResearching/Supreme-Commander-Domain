@@ -41,6 +41,14 @@ local MaxJobsPerDomain = 12         -- hard cap on simultaneous jobs per domain
 local ModJournalCap = 64            -- rebuild-journal entries (FIFO, bounded memory)
 local JobCompletionPolicy = "centre" -- after a job: "idle" or "centre" (walk home)
 
+-- Engine-registered commands (Issue*, unit methods) report type "cfunction" in
+-- the FA Lua fork (see FAF lua/system/class.lua: "function" or "cfunction"),
+-- so every availability check must accept both, or all orders are rejected.
+local function IsEngineFunction(value)
+    local valueType = type(value)
+    return valueType == "function" or valueType == "cfunction"
+end
+
 -- FAF's Lua runtime does not expose math.huge; this generous limit also rejects infinities.
 local MaximumFiniteInput = 1000000000
 
@@ -470,7 +478,7 @@ local function CancelOwnedMove(domainId, unit)
     end
 
     if queueCount == 1 and IsTrackedMoveCommand(queue[1], record) then
-        if type(IssueClearCommands) == "function" then
+        if IsEngineFunction(IssueClearCommands) then
             local ok, errorMessage = pcall(IssueClearCommands, { unit })
             DomainMoveByUnit[unit] = nil
             if ok then
@@ -858,7 +866,7 @@ local function TryIssueDomainMove(domain, unit, target)
         return false, reason
     end
 
-    if type(IssueMove) ~= "function" or type(IssueClearCommands) ~= "function" then
+    if not IsEngineFunction(IssueMove) or not IsEngineFunction(IssueClearCommands) then
         return false, "move/cancellation command API is unavailable"
     end
 
@@ -948,7 +956,7 @@ local function CollectAutoRecruitUnits(owner)
     end
 
     local brain = brains[owner]
-    if type(brain) ~= "table" or type(brain.GetListOfUnits) ~= "function" then
+    if type(brain) ~= "table" or not IsEngineFunction(brain.GetListOfUnits) then
         return false
     end
 
@@ -1407,7 +1415,7 @@ function CanEngineerBuildBlueprint(unit, blueprintId)
         if not IsEngineerOrSubcommander(unit) then
             return false, "unit is not an engineer or subcommander"
         end
-        if type(unit.CanBuild) ~= "function" then
+        if not IsEngineFunction(unit.CanBuild) then
             return false, "CanBuild API is unavailable on this unit"
         end
         if not unit:CanBuild(blueprintId) then
@@ -1454,7 +1462,7 @@ function CanEngineerHandleTask(unit, task)
             if type(task.Target) ~= "table" then
                 return false, "move task requires a target position"
             end
-            if type(unit.CanPathTo) ~= "function" or not unit:CanPathTo(task.Target) then
+            if not IsEngineFunction(unit.CanPathTo) or not unit:CanPathTo(task.Target) then
                 return false, "engineer cannot path to the task target"
             end
 
@@ -1642,8 +1650,8 @@ local function IssueJobOrder(domain, job, unit)
     if JobByUnit[unit] ~= nil then
         return false
     end
-    if type(IssueRepair) ~= "function" or type(IssueGuard) ~= "function"
-        or type(IssueBuildMobile) ~= "function"
+    if not IsEngineFunction(IssueRepair) or not IsEngineFunction(IssueGuard)
+        or not IsEngineFunction(IssueBuildMobile)
     then
         return false
     end
@@ -1988,7 +1996,7 @@ local function FetchStructureList(owner)
     end
 
     local brain = brains[owner]
-    if type(brain) ~= "table" or type(brain.GetListOfUnits) ~= "function" then
+    if type(brain) ~= "table" or not IsEngineFunction(brain.GetListOfUnits) then
         return false
     end
 
