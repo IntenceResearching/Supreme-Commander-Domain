@@ -1721,6 +1721,13 @@ local function IssueJobOrder(domain, job, unit)
     JobsMetrics.Assigned = JobsMetrics.Assigned + 1
     JobsMetrics.OrdersIssued = JobsMetrics.OrdersIssued + 1
     JobsDirty = true
+    if job.WorkerCount == 1 then
+        -- First worker of a fresh job: proves jobs actually receive workers
+        -- (the metric line alone couldn't show it, game_28252616 review).
+        LOG(string.format(
+            "Supreme Commander Domain E4: job %s first worker unit %s",
+            job.Key, tostring(unit.EntityId or "?")))
+    end
     return true
 end
 
@@ -1743,7 +1750,13 @@ local function QueuePeek(unit)
     if type(first) == "table" then
         firstType = tostring(first.commandType or first.CommandType or first.type or "?")
     end
-    return "queue_n=" .. table.getn(queue) .. " q1=" .. firstType
+    local secondType = "-"
+    local second = queue[2]
+    if type(second) == "table" then
+        secondType = tostring(second.commandType or second.CommandType or second.type or "?")
+    end
+    return "queue_n=" .. table.getn(queue)
+        .. " q1=" .. firstType .. " q2=" .. secondType
 end
 
 -- Why a free-engineer candidate was skipped. Counted per class and logged
@@ -2244,9 +2257,11 @@ local function ScanStructuresForDomain(domain, list)
     for unit, rec in pairs(seen) do
         if not rec.BeingBuilt and rec.Hp < RepairHealthThreshold then
             -- Domain infrastructure repair, no architect filter (JOBS.md).
+            -- Stable key: EntityId (the old tostring(unit) gave a table
+            -- address in the log, game_28252616).
             CreateJob(
                 domain,
-                "repair:" .. tostring(unit),
+                "repair:" .. tostring(unit.EntityId or PositionKey(rec.Pos)),
                 "repair",
                 rec.Pos,
                 rec.Bp,
@@ -2305,7 +2320,7 @@ local function ScanStructuresForDomain(domain, list)
                 if entry.State ~= "foundation" then
                     entry.State = "foundation"
                 end
-            elseif jobs["assist:" .. tostring(unit)] ~= nil then
+            elseif jobs["assist:" .. tostring(unit.EntityId or PositionKey(rec.Pos))] ~= nil then
                 -- Manual anchor job already owns this structure.
             elseif domain.IgnoredStructures[unit] == nil then
                 -- Architect is the player/AI: remember the skip exactly once.
@@ -2543,7 +2558,7 @@ function TryJoinJobAnchor(domain, structure, unit)
         bpId = blueprint.BlueprintId or false
     end
 
-    local key = "assist:" .. tostring(structure)
+    local key = "assist:" .. tostring(structure.EntityId or PositionKey(pos))
     local job = CreateJob(domain, key, "assist", pos, bpId, structure, true)
     if not job then
         return false
