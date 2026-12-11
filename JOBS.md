@@ -75,7 +75,7 @@ ModBuildJournal[coordKey] = { BlueprintId, OrderedAtTick, State, Worker }  -- «
 ```
 
 Константы (предложение): `JobWorkerCap = 6` (сверх трёх ядровых),
-`MaxWorkersPerJob = 4`, `EscalationWindowTicks = 500`, `RepairHealthThreshold = 0.95`.
+`MaxWorkersPerJob = 4`, `MaxRebuildJobsPerDomain = 6` (v14), `EscalationWindowTicks = 500`, `RepairHealthThreshold = 0.95`.
 
 ### Этап 1 — скан целей (внутри `RosterTick`)
 
@@ -85,7 +85,9 @@ ModBuildJournal[coordKey] = { BlueprintId, OrderedAtTick, State, Worker }  -- «
    `repair:<EntityId>`.
 3. **REBUILD**: снапшот живых структур каждые N тиков; **дифф** «была — стала»:
    пропавший `BlueprintId+Position` → задача `rebuild:<bp>:<x>:<z>`
-   (единственный способ узнать уничтоженное без хука на `unit.lua`).
+   (единственный способ узнать уничтоженное без хука на `unit.lua`);
+   с v14 repair создаётся до rebuild-диффа, а rebuild ограничен
+   `MaxRebuildJobsPerDomain = 6` слотов внутри `MaxJobsPerDomain`.
 4. **ASSIST**: `IsBeingBuilt(target)` → задача `assist:<EntityId>` — **только если
    координаты цели есть в `ModBuildJournal`** (стройка — наша) либо цель назначена
    ручным кликом-якорем; чужая стройка (игрок/AI) задачу не порождает
@@ -96,8 +98,8 @@ ModBuildJournal[coordKey] = { BlueprintId, OrderedAtTick, State, Worker }  -- «
 ### Этап 2 — набор воркеров (сверх лимита домена)
 
 Для каждой задачи с `workers < need` (need стартует с 1):
-1. Кандидаты — свободные инженеры владельца, исключая: `ExplicitMembers` (явный
-   штат Staff неприкосновенен), уже-воркеры задач, `AutoExcluded`.
+1. Кандидаты — свободные инженеры владельца, исключая: уже-воркеры задач,
+   `AutoExcluded` (с v14 явный штат Staff участвует наравне — `game_28251918`).
 2. Приоритет кандидатов: (1) не состоит ни в каком домене, (2) авто-члены сверх
    ядра `min(3, доступных)` (вопрос №5), (3) дистанция до цели по `DistanceSquared2D`.
 3. Лимиты: суммарно по домену `≤ JobWorkerCap` (**больше, чем установленные 3**);
@@ -236,12 +238,16 @@ ModBuildJournal[coordKey] = { BlueprintId, OrderedAtTick, State, Worker }  -- «
 4. **Эскалация** — progress-based: застой hp/`GetWorkProgress` дольше
    `EscalationWindowTicks = 500` → +1 воркер до потолка; смерть воркера →
    resume; прогресс без наших воркеров → внешний takeover и закрытие.
-5. **Авто-члены** берутся в воркеры (сверх ядра), `ExplicitMembers` всех
-   доменов исключены; воркер-джобы не считаются членством.
+5. **Авто-члены** берутся в воркеры (сверх ядра); с v14 `ExplicitMembers`
+   участвуют наравне; воркер-джобы не считаются членством.
 6. **`IssueBuildMobile(units, pos, bp, {})`** — 4-й аргумент пустая таблица
    (паттерн `aiutilities.lua`); yaw из снапшота пока не восстанавливается.
 7. **Ручной якорь** — реализован: клик Staff по строящемуся зданию (радиус
    2.5 м) создаёт assist-job и не снимает членство; эскалация тянет свободных.
+8. **Приоритет repair (v14)** — скан заводит repair до rebuild-диффа, а
+   `JobsTick` обрабатывает repair-переходы первым пассом: ремонт первым
+   забирает `JobWorkerCap` и `JobTickBudget` (`game_28251918`: без этого
+   rebuild'и держали все 12 слотов до конца матча).
 
 Остаётся открытым:
 

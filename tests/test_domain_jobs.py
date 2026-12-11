@@ -488,5 +488,112 @@ class DomainJobsTests(unittest.TestCase):
         """)
 
 
+    def test_explicit_staff_member_works_jobs(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            structure = makeStructure({ 15, 0, 15 }, { Hp = 40 })
+            engineer = makeJobEngineer({ 15, 0, 15 })
+            ArmyBrains[1].Structures = { structure }
+            ArmyBrains[1].Engineers = { engineer }
+
+            AssignSelected({ Position = { 15, 0, 15 } }, { engineer })
+            -- Explicit membership used to exclude the unit from job candidacy
+            -- (game_28251918: 32 idle staffed engineers never worked).
+            engineer.Queue = {}
+            engineer.Idle = true
+
+            RosterTick()
+            local metrics = jobMetrics()
+            assert(metrics.RepairCreated == 1, "repair job created")
+            assert(metrics.Assigned == 1,
+                "an explicit staff member must be eligible as a job worker")
+        """)
+
+    def test_rebuild_creation_is_sub_capped(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            local structures = {}
+            for index = 1, 8 do
+                table.insert(structures, makeStructure({ 12 + index, 0, 12 }))
+            end
+            ArmyBrains[1].Structures = structures
+            RosterTick()  -- snapshot of intact structures, no jobs
+
+            ArmyBrains[1].Structures = {}
+            RosterTick()  -- all eight vanished at once
+
+            local metrics = jobMetrics()
+            assert(metrics.RebuildCreated == 6,
+                "rebuild creation stops at MaxRebuildJobsPerDomain (6)")
+            assert(table.getn(domainJobList(jobSnapshot())) == 6)
+        """)
+
+    def test_repair_creation_wins_slots_over_rebuild_flood(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            local intact = {}
+            for index = 1, 8 do
+                table.insert(intact, makeStructure({ 12 + index, 0, 12 }))
+            end
+            ArmyBrains[1].Structures = intact
+            RosterTick()  -- snapshot: eight intact structures
+
+            local damaged = {}
+            for index = 1, 8 do
+                table.insert(damaged,
+                    makeStructure({ 12 + index, 0, 20 }, { Hp = 40 }))
+            end
+            ArmyBrains[1].Structures = damaged  -- old eight gone, eight new damaged
+            RosterTick()
+
+            local metrics = jobMetrics()
+            assert(metrics.RepairCreated == 8,
+                "repair jobs take their slots before the rebuild diff runs")
+            assert(metrics.RebuildCreated == 4,
+                "rebuilds fill only the four slots repair left free")
+        """)
+
+    def test_repair_jobs_get_workers_before_rebuild_jobs(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            local damaged = {}
+            for index = 1, 6 do
+                table.insert(damaged,
+                    makeStructure({ 12 + index, 0, 12 }, { Hp = 40 }))
+            end
+            local intact = {}
+            for index = 1, 4 do
+                table.insert(intact, makeStructure({ 12 + index, 0, 20 }))
+            end
+            local all = {}
+            for _, unit in pairs(damaged) do table.insert(all, unit) end
+            for _, unit in pairs(intact) do table.insert(all, unit) end
+            ArmyBrains[1].Structures = all
+            RosterTick()  -- six repair jobs, no engineers yet
+            assert(jobMetrics().RepairCreated == 6)
+
+            ArmyBrains[1].Structures = damaged  -- four intact vanished
+            for index = 1, 10 do
+                table.insert(ArmyBrains[1].Engineers,
+                    makeJobEngineer({ 14, 0, 14 + index }))
+            end
+            RosterTick()
+
+            local metrics = jobMetrics()
+            assert(metrics.RebuildCreated == 4, "four vanished structures")
+            local repairWorkers, rebuildWorkers = 0, 0
+            for _, job in pairs(domainJobList(jobSnapshot())) do
+                if job.Kind == "repair" then
+                    repairWorkers = repairWorkers + job.Workers
+                elseif job.Kind == "rebuild" then
+                    rebuildWorkers = rebuildWorkers + job.Workers
+                end
+            end
+            assert(repairWorkers == 6,
+                "the repair pass claims the whole domain worker cap first")
+            assert(rebuildWorkers == 0, "rebuilds wait for free workers")
+        """)
+
+
 if __name__ == "__main__":
     unittest.main()

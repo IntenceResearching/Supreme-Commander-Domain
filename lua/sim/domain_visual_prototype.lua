@@ -34,6 +34,7 @@ local AutoRecruitTarget = 3
 -- bounds checks, a per-domain state budget, capped jobs and a capped journal.
 local RepairHealthThreshold = 0.95  -- structures below this hp ratio get a repair job
 local JobWorkerCap = 6              -- job workers per domain (independent of AutoRecruitTarget)
+local MaxRebuildJobsPerDomain = 6   -- rebuild slots inside MaxJobsPerDomain so repair always has room
 local MaxWorkersPerJob = 4          -- escalation ceiling per job
 local EscalationWindowTicks = 500   -- stall window (job ticks) before +1 worker
 local JobTickBudget = 8             -- max job state transitions per domain per tick
@@ -1493,7 +1494,6 @@ local JobsDirty = false      -- a lifecycle change wants a Sync publish
 local ModBuildJournal = {}   -- position key -> { BlueprintId, State, DomainId, Worker, Tick }
 local JournalOrder = {}      -- FIFO order of journal keys (bounded by ModJournalCap)
 local JobByUnit = {}         -- unit -> job record (single job per unit)
-local TickExplicitSet = {}   -- rebuilt once per JobsTick: explicit staff everywhere
 local PendingHomeMoves = {}  -- released workers waiting for their centre walk
 
 local JobsMetrics = {
@@ -1592,6 +1592,22 @@ local function CreateJob(domain, key, kind, position, blueprintId, target, ancho
     end
     if count >= MaxJobsPerDomain then
         return false
+    end
+
+    -- Rebuild work is slow and sometimes has no capable candidate at all
+    -- (tech gate), so it may hold at most MaxRebuildJobsPerDomain slots:
+    -- game_28251918 ended with 10 rebuilds filling all 12 job slots and
+    -- every remaining damaged structure waiting outside the queue.
+    if kind == "rebuild" then
+        local rebuilds = 0
+        for _, existing in pairs(jobs) do
+            if existing.Kind == "rebuild" then
+                rebuilds = rebuilds + 1
+            end
+        end
+        if rebuilds >= MaxRebuildJobsPerDomain then
+            return false
+        end
     end
 
     local job = {
@@ -1708,7 +1724,6 @@ local function CollectJobCandidates(domain, job)
     for _, unit in pairs(units) do
         if IsEntity(unit) and not unit.Dead
             and JobByUnit[unit] == nil
-            and TickExplicitSet[unit] == nil
             and domain.AutoExcluded[unit] == nil
         then
             local freeOk = CheckFreeUnitState(unit, domain.Owner)
@@ -2080,7 +2095,25 @@ local function ScanStructuresForDomain(domain, list)
     end
     JobsMetrics.StructuresSeen = JobsMetrics.StructuresSeen + count
 
-    -- 3a) structures that vanished from the snapshot: rebuild them.
+    -- 3) damaged completed structures first: repair is fast and must win
+    -- job slots over slow rebuild work (game_28251918: rebuilds starved it).
+    for unit, rec in pairs(seen) do
+        if not rec.BeingBuilt and rec.Hp < RepairHealthThreshold then
+            -- Domain infrastructure repair, no architect filter (JOBS.md).
+            CreateJob(
+                domain,
+                "repair:" .. tostring(unit),
+                "repair",
+                rec.Pos,
+                rec.Bp,
+                unit,
+                false
+            )
+        end
+    end
+
+    -- 3a) structures that vanished from the snapshot: rebuild them
+    -- (sub-capped by MaxRebuildJobsPerDomain inside CreateJob).
     for unit, rec in pairs(domain.Structures) do
         if seen[unit] == nil and not rec.BeingBuilt and rec.Bp then
             local position = rec.Pos
@@ -2141,18 +2174,6 @@ local function ScanStructuresForDomain(domain, list)
                     rec.Pos[3]
                 ))
             end
-        elseif rec.Hp < RepairHealthThreshold then
-            -- Damaged completed structure: domain infrastructure repair,
-            -- no architect filter (JOBS.md: restore the base).
-            CreateJob(
-                domain,
-                "repair:" .. tostring(unit),
-                "repair",
-                rec.Pos,
-                rec.Bp,
-                unit,
-                false
-            )
         end
     end
 
@@ -2250,14 +2271,6 @@ function JobsTick()
         return
     end
 
-    -- Explicit staff everywhere: never borrowed for jobs (built once per tick).
-    TickExplicitSet = {}
-    for _, domain in pairs(Domains) do
-        for unit in pairs(domain.ExplicitMembers) do
-            TickExplicitSet[unit] = true
-        end
-    end
-
     -- One structure enumeration per owner for the whole tick, then per-domain
     -- scans (O(4) bounds) and a strictly budgeted state machine.
     local structureLists = {}
@@ -2270,13 +2283,23 @@ function JobsTick()
 
         local budget = 0
         local jobs = DomainJobs(domain)
-        for _, job in pairs(jobs) do
-            if budget >= JobTickBudget then
-                JobsMetrics.BudgetHits = JobsMetrics.BudgetHits + 1
-                break
+        -- Repair state transitions run first: fast repairs claim the domain
+        -- worker cap and the tick budget ahead of slow rebuild/assist work.
+        local function processPass(repairPass)
+            for _, job in pairs(jobs) do
+                if (job.Kind == "repair") == repairPass then
+                    if budget >= JobTickBudget then
+                        JobsMetrics.BudgetHits = JobsMetrics.BudgetHits + 1
+                        return false
+                    end
+                    budget = budget + 1
+                    ProcessJob(domain, job)
+                end
             end
-            budget = budget + 1
-            ProcessJob(domain, job)
+            return true
+        end
+        if processPass(true) then
+            processPass(false)
         end
     end
 
