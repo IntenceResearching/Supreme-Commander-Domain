@@ -10,7 +10,8 @@ do
 
     for _, activeMod in pairs(__active_mods or {}) do
         local uid = string.lower(activeMod.uid or "")
-        if uid:sub(1, #DomainModUidPrefix) == DomainModUidPrefix then
+        -- FA runs Lua 5.0: no # length operator (use string.len).
+        if uid:sub(1, string.len(DomainModUidPrefix)) == DomainModUidPrefix then
             modLocation = activeMod.location
             break
         end
