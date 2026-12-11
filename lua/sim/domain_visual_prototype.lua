@@ -1105,7 +1105,7 @@ function RosterTick()
     AutoRecruitTick()
 end
 
-function AssignSelected(data, selection)
+function AssignSelected(data, selection, secureUnits)
     local owner = GetRequestingArmy()
     if not owner then
         return
@@ -1123,12 +1123,22 @@ function AssignSelected(data, selection)
         return
     end
 
-    if type(SecureUnits) ~= "function" then
-        WARN("Supreme Commander Domain E2: SecureUnits is unavailable; staffing request ignored")
+    -- The SimCallbacks hook passes the game's SecureUnits validator, which
+    -- lives in that chunk's module environment. Fall back to a guarded
+    -- global read for harnesses that expose it directly; never read the
+    -- global bare (FAF strict globals raise on missing names).
+    if type(secureUnits) ~= "function" then
+        local readOk, validator = pcall(function()
+            return SecureUnits
+        end)
+        secureUnits = (readOk and validator) or false
+    end
+    if type(secureUnits) ~= "function" then
+        WARN("Supreme Commander Domain E2: SecureUnits validator unavailable; staffing request ignored")
         return
     end
 
-    local ok, units = pcall(SecureUnits, selection)
+    local ok, units = pcall(secureUnits, selection)
     if not ok or type(units) ~= "table" then
         WARN("Supreme Commander Domain E2: could not validate selected units for staffing")
         return

@@ -365,6 +365,59 @@ class StaffRosterTests(unittest.TestCase):
             assert(type(Callbacks.FafBaseDomainsE3Staff) == "function")
         """)
 
+    def test_staff_validator_is_injected_when_global_is_unavailable(self):
+        lua = self.runtime()
+        lua.execute(r"""
+            -- FAF strict globals: the prototype cannot see SecureUnits, which
+            -- lives in the SimCallbacks module environment (game_28251274).
+            SecureUnits = nil
+
+            local rectangle = {
+                { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
+            }
+            Create({ Polygon = rectangle })
+            engineer = { Army = 1, Kind = "engineer" }
+
+            local function latestStaffCount(domainId)
+                local events = Sync.FafBaseDomainsE2
+                for index = table.getn(events), 1, -1 do
+                    local event = events[index]
+                    if event.Action == "staff" and event.Id == domainId then
+                        return event.Count
+                    elseif event.Action == "upsert" and event.Domain.Id == domainId then
+                        return event.Domain.StaffCount
+                    end
+                end
+                return -1
+            end
+
+            -- Without any validator the request is ignored with a warning
+            -- instead of raising on the missing global.
+            AssignSelected({ Position = { 15, 0, 15 } }, { engineer })
+            assert(latestStaffCount(1) == 0)
+            local warned = false
+            for _, message in pairs(logs) do
+                if string.find(message, "SecureUnits", 1, true) then
+                    warned = true
+                end
+            end
+            assert(warned, "expected a warning about the missing validator")
+
+            -- The validator injected by the SimCallbacks hook makes staffing
+            -- work without any global being visible to the prototype.
+            local injected = function(selection)
+                local secure = {}
+                for _, unit in pairs(selection or {}) do
+                    if IsEntity(unit) and OkayToMessWithArmy(unit.Army) then
+                        table.insert(secure, unit)
+                    end
+                end
+                return secure
+            end
+            AssignSelected({ Position = { 15, 0, 15 } }, { engineer }, injected)
+            assert(latestStaffCount(1) == 1)
+        """)
+
     def test_removing_domain_releases_its_roster_without_issuing_orders(self):
         lua = self.runtime()
         lua.execute(r"""
