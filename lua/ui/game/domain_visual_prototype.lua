@@ -615,10 +615,16 @@ local DeleteClickDragger = Class(Dragger) {
                 WARN("Supreme Commander Domain E3: select one or more engineers before staffing a domain")
             else
                 local ok, errorMessage = pcall(function()
+                    -- FAF's SimCallback second argument is the boolean
+                    -- addUnitSelection flag (lua/userInit.lua): passing true
+                    -- makes the engine attach the current selection, which Sim
+                    -- receives as the callback's second parameter. Passing the
+                    -- unit table itself fails with "boolean expected but got
+                    -- table" (seen in game_28250974 on FAF 3841).
                     SimCallback({
                         Func = "FafBaseDomainsE3Staff",
                         Args = { Position = position },
-                    }, selection)
+                    }, true)
                 end)
                 if not ok then
                     WARN("Supreme Commander Domain E3: could not submit staffing request: " .. tostring(errorMessage))

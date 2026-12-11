@@ -1,7 +1,9 @@
 -- Let the polygon editor consume left-clicks only while an explicit domain
 -- mode is active; otherwise defer entirely to FAF's normal selection/orders.
 do
-    local DomainModUid = "890d98e6-d9f3-461d-b9f7-52896e2f36ed"
+    -- Vault updates require a new uid per release (VAULT.md), so the mod is
+    -- located by its stable uid prefix instead of an exact match.
+    local DomainModUidPrefix = "supreme_commander_domain"
     local oldWorldView = WorldView
     local domainUi = false
     local lookupAttempted = false
@@ -13,7 +15,8 @@ do
 
         lookupAttempted = true
         for _, activeMod in pairs(__active_mods or {}) do
-            if string.lower(activeMod.uid or "") == DomainModUid then
+            local uid = string.lower(activeMod.uid or "")
+            if uid:sub(1, #DomainModUidPrefix) == DomainModUidPrefix then
                 local ok, result = pcall(
                     import,
                     activeMod.location .. "/lua/ui/game/domain_visual_prototype.lua"

@@ -9,8 +9,12 @@ do
         end
 
         prototypeLookupAttempted = true
+        -- Match by uid prefix: Vault releases append a version suffix to the
+        -- uid and only mod_info.lua changes between releases (VAULT.md).
+        local DomainModUidPrefix = "supreme_commander_domain"
         for _, activeMod in pairs(__active_mods or {}) do
-            if string.lower(activeMod.uid or "") == "890d98e6-d9f3-461d-b9f7-52896e2f36ed" then
+            local uid = string.lower(activeMod.uid or "")
+            if uid:sub(1, #DomainModUidPrefix) == DomainModUidPrefix then
                 local ok, result = pcall(
                     import,
                     activeMod.location .. "/lua/ui/game/domain_visual_prototype.lua"

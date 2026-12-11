@@ -1,10 +1,16 @@
 -- E2 owns the visual-domain callbacks; E3 also accepts an explicit staffing
--- action. The staffing path only records membership and never issues commands.
+-- action. The staffing path records membership and may issue only the
+-- narrowly gated one-shot move; Sim-side auto-recruit fills domains that
+-- have no explicit staff.
 do
+    -- Vault updates require a new uid per release (VAULT.md), so the mod is
+    -- located by its stable uid prefix instead of an exact match.
+    local DomainModUidPrefix = "supreme_commander_domain"
     local modLocation = false
 
     for _, activeMod in pairs(__active_mods or {}) do
-        if string.lower(activeMod.uid or "") == "890d98e6-d9f3-461d-b9f7-52896e2f36ed" then
+        local uid = string.lower(activeMod.uid or "")
+        if uid:sub(1, #DomainModUidPrefix) == DomainModUidPrefix then
             modLocation = activeMod.location
             break
         end
