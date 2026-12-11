@@ -16,6 +16,9 @@ local RectangleVertexCount = 4
 local MinimumRectangleSideLength = 1
 local MinimumRectangleArea = 16
 local MinimumVertexSpacingSquared = 0.0625
+-- A unit within this squared 2D distance of a move target counts as already
+-- standing at it and does not receive a redundant order.
+local MoveTargetArriveDistanceSquared = 1.0
 local BoundaryTolerance = 0.01
 -- FAF's shared command mapping uses commandType 2 for a normal Move order.
 local MoveCommandType = 2
@@ -791,8 +794,12 @@ local function CheckDomainMoveCandidate(unit, owner, domain, target)
             return false, "unit position is unavailable"
         end
 
-        if IsPointInsidePolygon(currentPosition, domain.Polygon) then
-            return false, "unit is already inside the domain"
+        -- Staff targets an explicit point inside the domain: standing
+        -- somewhere inside the polygon must not suppress the walk to that
+        -- point (game_28251332:37 of 38 assigned units received no move).
+        -- Only skip when the unit already stands at the selected point.
+        if DistanceSquared2D(currentPosition, target) < MoveTargetArriveDistanceSquared then
+            return false, "unit is already at the selected point"
         end
 
         return true, currentPosition
@@ -1200,7 +1207,7 @@ function AssignSelected(data, selection, secureUnits)
                     local issued, moveReason = TryIssueDomainMove(domain, unit, position)
                     if issued then
                         moved = moved + 1
-                    elseif moveReason == "unit is already inside the domain" then
+                    elseif moveReason == "unit is already at the selected point" then
                         alreadyInside = alreadyInside + 1
                     else
                         moveSkipped = moveSkipped + 1

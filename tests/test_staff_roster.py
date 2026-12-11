@@ -418,6 +418,30 @@ class StaffRosterTests(unittest.TestCase):
             assert(latestStaffCount(1) == 1)
         """)
 
+    def test_staff_moves_units_inside_domain_to_the_click_point(self):
+        lua = self.runtime()
+        lua.execute(SAFE_MOVE_MOCKS)
+        lua.execute(r"""
+            Create({ Polygon = {
+                { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
+            } })
+
+            -- Standing inside the polygon is not "already there": the unit
+            -- must still walk to the explicit click point (game_28251332
+            -- assigned 38 units but moved nobody).
+            insideEngineer = makeMoveTestEngineer({ 25, 0, 25 })
+            AssignSelected({ Position = { 15, 0, 15 } }, { insideEngineer })
+            assert(moveCalls == 1)
+            assert(lastMovePosition[1] == 15 and lastMovePosition[3] == 15)
+            assert(table.getn(insideEngineer.Queue) == 1)
+
+            -- A unit already standing at the click point gets no redundant order.
+            atPointEngineer = makeMoveTestEngineer({ 15.4, 0, 15 })
+            AssignSelected({ Position = { 15, 0, 15 } }, { atPointEngineer })
+            assert(moveCalls == 1)
+            assert(table.getn(atPointEngineer.Queue) == 0)
+        """)
+
     def test_removing_domain_releases_its_roster_without_issuing_orders(self):
         lua = self.runtime()
         lua.execute(r"""
