@@ -224,7 +224,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(table.getn(Texts) == 0)
             prototype.CreateButtons({})
             assert(table.getn(Texts) == 3)
-            assert(Texts[1].text == "Jobs global: Assigned 14  Completed 9  Escalations 2  BudgetHits 3")
+            assert(Texts[1].text == "Jobs global: Assigned 14  Completed 9  Escalations 2  BudgetHits 3  ExtRepair 0  Rejects 0")
             assert(Texts[2].text == "Domain 1: repair 2  rebuild 1  assist 1  workers 4/6  anchor yes")
             assert(Texts[3].text == "Domain 3: repair 0  rebuild 0  assist 0  workers 0/6  anchor no")
             assert(Texts[1].hitTestDisabled and Texts[2].hitTestDisabled)
@@ -249,7 +249,7 @@ class StaffingUiTests(unittest.TestCase):
             } })
             assert(Texts[1].destroyed and Texts[2].destroyed and Texts[3].destroyed)
             assert(table.getn(Texts) == 5)
-            assert(Texts[4].text == "Jobs global: Assigned 15  Completed 0  Escalations 0  BudgetHits 0")
+            assert(Texts[4].text == "Jobs global: Assigned 15  Completed 0  Escalations 0  BudgetHits 0  ExtRepair 0  Rejects 0")
             assert(Texts[5].text == "Domain 1: repair 0  rebuild 0  assist 0  workers 0/6  anchor no")
 
             -- Recreating the UI restores the last snapshot; destruction clears it.

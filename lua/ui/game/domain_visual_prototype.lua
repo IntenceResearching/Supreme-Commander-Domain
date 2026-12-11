@@ -266,7 +266,9 @@ local function UpdateJobsLines(event)
         "Jobs global: Assigned " .. Counter(metrics.Assigned)
             .. "  Completed " .. Counter(metrics.Completed)
             .. "  Escalations " .. Counter(metrics.Escalations)
-            .. "  BudgetHits " .. Counter(metrics.BudgetHits),
+            .. "  BudgetHits " .. Counter(metrics.BudgetHits)
+            .. "  ExtRepair " .. Counter(metrics.ExternalRepair)
+            .. "  Rejects " .. Counter(metrics.Rejects),
     }
     local domains = {}
     local focusArmy = GetFocusArmy()

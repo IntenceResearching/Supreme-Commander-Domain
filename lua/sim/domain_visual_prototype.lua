@@ -37,6 +37,7 @@ local JobWorkerCap = 6              -- job workers per domain (independent of Au
 local MaxRebuildJobsPerDomain = 6   -- rebuild slots inside MaxJobsPerDomain so repair always has room
 local MaxWorkersPerJob = 4          -- escalation ceiling per job
 local EscalationWindowTicks = 500   -- stall window (job ticks) before +1 worker
+local WorkerArriveRadiusSq = 100    -- worker counts as "started" within 10 m of the target
 local JobTickBudget = 8             -- max job state transitions per domain per tick
 local MaxJobsPerDomain = 12         -- hard cap on simultaneous jobs per domain
 local ModJournalCap = 64            -- rebuild-journal entries (FIFO, bounded memory)
@@ -1516,6 +1517,14 @@ local JobsMetrics = {
     JournalEvicted = 0,
     ExternalTakeovers = 0,
     HomeMoves = 0,
+    RejectNotIdle = 0,
+    RejectQueue = 0,
+    RejectAi = 0,
+    RejectProtected = 0,
+    RejectCapability = 0,
+    RejectNoPath = 0,
+    RejectOther = 0,
+    ExternalRepair = 0,
 }
 
 local function GetStructureCategory()
@@ -1623,6 +1632,7 @@ local function CreateJob(domain, key, kind, position, blueprintId, target, ancho
         LastProgress = -1,
         LastProgressTick = JobsTickCounter,
         FoundedProgress = false,
+        ArrivedTick = false,
         EverWorked = false,
         Anchor = anchor and true or false,
     }
@@ -1714,6 +1724,64 @@ local function IssueJobOrder(domain, job, unit)
     return true
 end
 
+local RejectLogged = {}
+
+-- Why a free-engineer candidate was skipped. Counted per class and logged
+-- once per class so a client log names the blocker behind Assigned=0
+-- (game_28252206: the panel showed zero assignments with jobs open).
+local function NoteReject(class, unit, reason)
+    if class == "not_idle" then
+        JobsMetrics.RejectNotIdle = JobsMetrics.RejectNotIdle + 1
+    elseif class == "queue" then
+        JobsMetrics.RejectQueue = JobsMetrics.RejectQueue + 1
+    elseif class == "ai" then
+        JobsMetrics.RejectAi = JobsMetrics.RejectAi + 1
+    elseif class == "protected" then
+        JobsMetrics.RejectProtected = JobsMetrics.RejectProtected + 1
+    elseif class == "capability" then
+        JobsMetrics.RejectCapability = JobsMetrics.RejectCapability + 1
+    elseif class == "no_path" then
+        JobsMetrics.RejectNoPath = JobsMetrics.RejectNoPath + 1
+    else
+        JobsMetrics.RejectOther = JobsMetrics.RejectOther + 1
+    end
+
+    if not RejectLogged[class] then
+        RejectLogged[class] = true
+        LOG(string.format(
+            "Supreme Commander Domain E4: job candidate rejected (%s) unit %s: %s",
+            class,
+            tostring(unit.EntityId or "?"),
+            tostring(reason or "")
+        ))
+    end
+end
+
+local function FreeRejectClass(reason)
+    local text = type(reason) == "string" and reason or ""
+    if string.find(text, "not idle", 1, true) then
+        return "not_idle"
+    end
+    if string.find(text, "queued orders", 1, true)
+        or string.find(text, "queue is unavailable", 1, true)
+    then
+        return "queue"
+    end
+    if string.find(text, "platoon", 1, true)
+        or string.find(text, "AI", 1, true)
+        or string.find(text, "manager", 1, true)
+        or string.find(text, "brain", 1, true)
+    then
+        return "ai"
+    end
+    if string.find(text, "guarding", 1, true)
+        or string.find(text, "protected", 1, true)
+    then
+        return "protected"
+    end
+    return "other"
+end
+
 local function CollectJobCandidates(domain, job)
     local units = CollectAutoRecruitUnits(domain.Owner)
     if not units then
@@ -1726,16 +1794,21 @@ local function CollectJobCandidates(domain, job)
             and JobByUnit[unit] == nil
             and domain.AutoExcluded[unit] == nil
         then
-            local freeOk = CheckFreeUnitState(unit, domain.Owner)
-            if freeOk then
-                local capabilityOk = JobCapabilityOk(job, unit)
-                if capabilityOk then
+            local freeOk, freeReason = CheckFreeUnitState(unit, domain.Owner)
+            if not freeOk then
+                NoteReject(FreeRejectClass(freeReason), unit, freeReason)
+            else
+                local capabilityOk, capabilityReason = JobCapabilityOk(job, unit)
+                if not capabilityOk then
+                    NoteReject("capability", unit, capabilityReason)
+                else
                     local pathOk = true
                     local pathRead, canPath = pcall(function()
                         return unit:CanPathTo(job.Pos)
                     end)
                     if not pathRead or canPath == false then
                         pathOk = false
+                        NoteReject("no_path", unit, "cannot path to job target")
                     end
 
                     if pathOk then
@@ -1882,6 +1955,23 @@ local function FinishJob(domain, job, reason, closed)
     ))
 end
 
+-- True when at least one assigned worker has actually reached the target:
+-- escalation must never pile walkers onto a job nobody has started yet
+-- (game_28252206: engineers travelled together instead of working).
+local function JobHasArrivedWorker(job)
+    for unit in pairs(job.Workers) do
+        local posRead, pos = pcall(function()
+            return unit:GetPosition()
+        end)
+        if posRead and type(pos) == "table"
+            and DistanceSquared2D(pos, job.Pos) <= WorkerArriveRadiusSq
+        then
+            return true
+        end
+    end
+    return false
+end
+
 local function ProcessJob(domain, job)
     -- 1) drop dead workers (their orders died with them)
     for unit in pairs(job.Workers) do
@@ -1966,12 +2056,43 @@ local function ProcessJob(domain, job)
         end
     end
 
+    -- Arrival bookkeeping: while every worker is still travelling the stall
+    -- clock does not run; it starts when the first worker reaches the target,
+    -- so the escalation window measures real work time (user request).
+    if job.WorkerCount > 0 then
+        local arrived = JobHasArrivedWorker(job)
+        if arrived and job.ArrivedTick == false then
+            job.ArrivedTick = JobsTickCounter
+            job.LastProgressTick = JobsTickCounter
+        elseif not arrived then
+            job.ArrivedTick = false
+        end
+    else
+        job.ArrivedTick = false
+    end
+
     if progressMetric ~= false then
         if progressMetric > job.LastProgress + 0.0001 then
+            if job.Kind == "repair" and job.WorkerCount == 0
+                and job.LastProgress > 0
+            then
+                -- hp rose while no worker of ours holds the job: somebody
+                -- else is repairing. Counted so the next client log can tell
+                -- external repairs from our own (game_28252206 mystery).
+                JobsMetrics.ExternalRepair = JobsMetrics.ExternalRepair + 1
+                if not job.ExternalLogged then
+                    job.ExternalLogged = true
+                    LOG(string.format(
+                        "Supreme Commander Domain E4: job %s progressed with no assigned worker (external repair)",
+                        job.Key
+                    ))
+                end
+            end
             job.LastProgress = progressMetric
             job.LastProgressTick = JobsTickCounter
         elseif JobsTickCounter - job.LastProgressTick >= EscalationWindowTicks
             and job.WorkerCount > 0
+            and job.ArrivedTick ~= false
         then
             job.LastProgressTick = JobsTickCounter
             if job.WorkerCount < MaxWorkersPerJob
@@ -2224,6 +2345,10 @@ local function BuildJobsSnapshot()
     for key, value in pairs(JobsMetrics) do
         snapshot.Metrics[key] = value
     end
+    snapshot.Metrics.Rejects = JobsMetrics.RejectNotIdle + JobsMetrics.RejectQueue
+        + JobsMetrics.RejectAi + JobsMetrics.RejectProtected
+        + JobsMetrics.RejectCapability + JobsMetrics.RejectNoPath
+        + JobsMetrics.RejectOther
 
     for id, domain in pairs(Domains) do
         local jobs = {}
@@ -2283,23 +2408,42 @@ function JobsTick()
 
         local budget = 0
         local jobs = DomainJobs(domain)
-        -- Repair state transitions run first: fast repairs claim the domain
-        -- worker cap and the tick budget ahead of slow rebuild/assist work.
-        local function processPass(repairPass)
-            for _, job in pairs(jobs) do
-                if (job.Kind == "repair") == repairPass then
-                    if budget >= JobTickBudget then
-                        JobsMetrics.BudgetHits = JobsMetrics.BudgetHits + 1
-                        return false
-                    end
-                    budget = budget + 1
-                    ProcessJob(domain, job)
+        -- Deterministic order: repair transitions first (they claim the
+        -- worker cap and the tick budget ahead of slow rebuild/assist work),
+        -- then position-sorted keys instead of arbitrary pairs() order
+        -- (game_28252206: non-deterministic worker placement).
+        local repairJobs, otherJobs = {}, {}
+        for _, job in pairs(jobs) do
+            if job.Kind == "repair" then
+                table.insert(repairJobs, job)
+            else
+                table.insert(otherJobs, job)
+            end
+        end
+        local function jobLess(a, b)
+            if a.Pos[1] ~= b.Pos[1] then
+                return a.Pos[1] < b.Pos[1]
+            end
+            if a.Pos[3] ~= b.Pos[3] then
+                return a.Pos[3] < b.Pos[3]
+            end
+            return a.Key < b.Key
+        end
+        table.sort(repairJobs, jobLess)
+        table.sort(otherJobs, jobLess)
+        local function processList(list)
+            for _, job in pairs(list) do
+                if budget >= JobTickBudget then
+                    JobsMetrics.BudgetHits = JobsMetrics.BudgetHits + 1
+                    return false
                 end
+                budget = budget + 1
+                ProcessJob(domain, job)
             end
             return true
         end
-        if processPass(true) then
-            processPass(false)
+        if processList(repairJobs) then
+            processList(otherJobs)
         end
     end
 

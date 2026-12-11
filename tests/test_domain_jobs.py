@@ -509,6 +509,63 @@ class DomainJobsTests(unittest.TestCase):
                 "an explicit staff member must be eligible as a job worker")
         """)
 
+    def test_escalation_waits_for_a_worker_to_arrive(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            damaged = makeStructure({ 15, 0, 15 }, { Hp = 40, MaxHealth = 100 })
+            -- both inside the domain (auto-recruit leaves them standing) and
+            -- both far from the target: the assigned one is travelling, the
+            -- other stays a free helper-in-waiting
+            engineer = makeJobEngineer({ 10, 0, 29 })
+            helper = makeJobEngineer({ 29, 0, 29 })
+            ArmyBrains[1].Structures = { damaged }
+            ArmyBrains[1].Engineers = { engineer, helper }
+
+            RosterTick()   -- job created, one worker assigned but far away
+            assert(jobMetrics().Assigned == 1)
+
+            for _ = 1, 520 do RosterTick() end
+            assert(jobMetrics().Escalations == 0,
+                "no helper while the only worker is still travelling")
+
+            engineer.Position = { 15, 0, 15 }
+            for _ = 1, 520 do RosterTick() end
+            assert(jobMetrics().Escalations == 1,
+                "helper once a started worker stalls past the window")
+        """)
+
+    def test_candidate_rejections_are_counted(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            damaged = makeStructure({ 15, 0, 15 }, { Hp = 40 })
+            engineer = makeJobEngineer({ 14, 0, 14 })
+            engineer.Idle = false
+            ArmyBrains[1].Structures = { damaged }
+            ArmyBrains[1].Engineers = { engineer }
+
+            RosterTick()
+            local m = jobMetrics()
+            assert(m.Assigned == 0)
+            assert(m.RejectNotIdle >= 1, "busy candidate counted by reason")
+            assert(jobSnapshot().Metrics.Rejects >= 1, "reject total published")
+        """)
+
+    def test_repair_without_workers_is_flagged_external(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            damaged = makeStructure({ 15, 0, 15 }, { Hp = 40, MaxHealth = 100 })
+            ArmyBrains[1].Structures = { damaged }
+            ArmyBrains[1].Engineers = {}
+
+            RosterTick()             -- job created, baseline recorded, nobody assigned
+            damaged.Health = 70      -- hp rises while no worker of ours holds the job
+            RosterTick()
+
+            local m = jobMetrics()
+            assert(m.Assigned == 0)
+            assert(m.ExternalRepair >= 1, "external progress flagged")
+        """)
+
     def test_rebuild_creation_is_sub_capped(self):
         lua = self.runtime()
         lua.execute(RECT + r"""

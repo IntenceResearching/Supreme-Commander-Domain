@@ -135,6 +135,8 @@ ModBuildJournal[coordKey] = { BlueprintId, OrderedAtTick, State, Worker }  -- «
 4. Оба варианта ограничены `MaxWorkersPerJob` (потолок на одно здание) и
    `JobWorkerCap` (потолок на домен); сверх них — без изменений.
 
+**Уточнение v15 (после теста `game_28252206`):** эскалация добавляет помощника только если хотя бы один рабочий **доехал** до цели (радиус `WorkerArriveRadiusSq=100` м от `job.Pos`), а окно `EscalationWindowTicks` отсчитывается от прибытия/последнего прогресса, а не от выдачи приказа — пока все в очереди едут, помощники не добавляются (защита от «скопа пешеходов» к одной цели). Порядок обработки задач детерминирован: repair-проход, затем сортировка по `(Pos.X, Pos.Z, Key)` вместо `pairs()`. Диагностика: причины отказа кандидатов считаются по классам (`RejectNotIdle/Queue/Ai/Protected/Capability/NoPath/Other`, первый лог каждого класса), внешний ремонт при `WorkerCount=0` — `ExternalRepair`; оба отображаются на панели (`ExtRepair`, `Rejects`).
+
 ### Этап 5 — завершение и распределение
 
 1. Условия: REPAIR — `hp == max`; assist/rebuild — `GetWorkProgress >= 1`;
