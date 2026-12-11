@@ -1,0 +1,11 @@
+name = "Supreme Commander Domain"
+uid = "890d98e6-d9f3-461d-b9f7-52896e2f36ed"
+version = 11
+description = "E3 staffing prototype: rectangular domains with a Sim-owned engineer roster. Select your own engineers/subcommanders and click inside a domain to register them; a strictly idle, unassigned unit may move to that point. Existing orders are preserved. No auto-recruit, repair, rebuild, or factory-queue logic."
+author = "PrivateStuff"
+selectable = true
+enabled = true
+exclusive = false
+ui_only = false
+conflicts = {}
+requires = {}

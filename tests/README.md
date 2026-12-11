@@ -1,0 +1,12 @@
+# Local E3 regression checks
+
+These tests use Lupa's embedded Lua 5.1 runtime with engine/UI mocks. They exercise the isolated Sim roster, `SimCallbacks.lua` registration, Staff-button/world-view routing before the stock handler, one-shot movement for a narrowly eligible explicit selection, and safe queue handling. They are not a substitute for FAF's LuaPlus runtime or an in-game test.
+
+From the repository root:
+
+```sh
+python3 -m pip install -r faf-base-domains/tests/requirements.txt
+python3 -m unittest discover -s faf-base-domains/tests -v
+```
+
+The current 12-test suite covers assignment/toggle/transfer, army/category filtering, duplicate selections, domain/death/capture cleanup, Staff-mode callback routing, guarded movement, rejection of pre-existing orders and known permanent-AI assignments, tracking engine-normalized move coordinates, cancellation only for a sole unchanged tracked Move, preservation of mixed/manual queues, and Lua 5.1 syntax compilation of every mod `.lua` file. `lupa.lua51` is used to stay closer to FAF's Lua 5.0-era syntax than Lupa's default runtime. Game APIs are mocked; native queue/token behavior, pathfinding, multiplayer sync, button layout, and actual gameplay remain unverified.

@@ -1,0 +1,57 @@
+-- Let the polygon editor consume left-clicks only while an explicit domain
+-- mode is active; otherwise defer entirely to FAF's normal selection/orders.
+do
+    local DomainModUid = "890d98e6-d9f3-461d-b9f7-52896e2f36ed"
+    local oldWorldView = WorldView
+    local domainUi = false
+    local lookupAttempted = false
+
+    local function GetDomainUi()
+        if lookupAttempted then
+            return domainUi
+        end
+
+        lookupAttempted = true
+        for _, activeMod in pairs(__active_mods or {}) do
+            if string.lower(activeMod.uid or "") == DomainModUid then
+                local ok, result = pcall(
+                    import,
+                    activeMod.location .. "/lua/ui/game/domain_visual_prototype.lua"
+                )
+                if ok then
+                    domainUi = result
+                else
+                    WARN("Supreme Commander Domain E2: could not load domain input handler: " .. tostring(result))
+                end
+                break
+            end
+        end
+
+        return domainUi
+    end
+
+    WorldView = ClassUI(oldWorldView) {
+        HandleEvent = function(self, event)
+            local prototype = GetDomainUi()
+            if prototype then
+                -- Active domain modes must see left-clicks before FAF processes
+                -- them as selection or unit orders.
+                local ok, handled = pcall(prototype.HandleWorldViewEvent, self, event)
+                if not ok then
+                    WARN("Supreme Commander Domain E2: domain input handler failed: " .. tostring(handled))
+                    local consumeOk, shouldConsume = pcall(
+                        prototype.ShouldConsumeWorldEvent,
+                        event
+                    )
+                    if consumeOk and shouldConsume then
+                        return true
+                    end
+                elseif handled then
+                    return true
+                end
+            end
+
+            return oldWorldView.HandleEvent(self, event)
+        end,
+    }
+end
