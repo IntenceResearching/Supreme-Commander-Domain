@@ -309,6 +309,23 @@ class StaffingUiTests(unittest.TestCase):
         )
         lua.execute(r"""
             WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            -- v22 decoration: 4 thin outline edges + 8 corner brackets + 4 edge
+            -- ticks per domain (detail level "full" up to 12 domains).
+            local perDomain = 16
+            local function visibleCount()
+                local visible = 0
+                for _, shape in pairs(Shapes) do
+                    if not shape.hidden then visible = visible + 1 end
+                end
+                return visible
+            end
+            local function allHidden(fromIndex, toIndex)
+                for index = fromIndex, toIndex do
+                    if not Shapes[index].hidden then return false end
+                end
+                return true
+            end
+
             local polygonA = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
             local polygonB = { {40,0,40}, {50,0,40}, {50,0,50}, {40,0,50} }
             prototype.ProcessSync({
@@ -316,12 +333,9 @@ class StaffingUiTests(unittest.TestCase):
                 { Action = "upsert", Domain = { Id = 2, Owner = 1, Polygon = polygonB, StaffCount = 0 } },
             })
 
-            -- 4 border edges per domain and one world view.
-            assert(table.getn(Shapes) == 8)
+            assert(table.getn(Shapes) == perDomain * 2)
             assert(table.getn(Meshes) == 2)
-            for _, shape in pairs(Shapes) do
-                assert(shape.hidden == false, "the default mode draws everything")
-            end
+            assert(visibleCount() == perDomain * 2, "the default mode draws everything")
 
             prototype.CreateButtons({})
             local viewButton = Buttons[3]
@@ -330,14 +344,14 @@ class StaffingUiTests(unittest.TestCase):
             -- all -> none: borders and beacons disappear, the panel does not.
             viewButton.OnClick()
             assert(viewButton.label.text == "View: none")
-            for _, shape in pairs(Shapes) do assert(shape.hidden == true) end
+            assert(visibleCount() == 0)
             assert(Meshes[1].hidden == true and Meshes[2].hidden == true)
             assert(storedPreferences["supreme_commander_domain_view"] == "none")
 
             -- none -> cursor: still nothing until the mouse moves over a domain.
             viewButton.OnClick()
             assert(viewButton.label.text == "View: cursor")
-            for _, shape in pairs(Shapes) do assert(shape.hidden == true) end
+            assert(visibleCount() == 0)
 
             local worldView = setmetatable({
                 GetRootFrame = function() return {} end,
@@ -348,34 +362,30 @@ class StaffingUiTests(unittest.TestCase):
                 Type = "MouseMotion", MouseX = 15, MouseY = 15,
             })
             assert(handled == false, "hover mode must never consume input")
-            local visible = 0
-            for _, shape in pairs(Shapes) do
-                if not shape.hidden then visible = visible + 1 end
-            end
-            assert(visible == 4, "only the hovered domain is drawn")
+            assert(visibleCount() == perDomain, "only the hovered domain is drawn")
+            assert(allHidden(1, perDomain) == false)
+            assert(allHidden(perDomain + 1, perDomain * 2) == true)
             assert(Meshes[1].hidden == false and Meshes[2].hidden == true)
 
             -- Outside every domain: nothing is shown.
             prototype.HandleWorldViewEvent(worldView, {
                 Type = "MouseMotion", MouseX = 30, MouseY = 30,
             })
-            for _, shape in pairs(Shapes) do assert(shape.hidden == true) end
+            assert(visibleCount() == 0)
 
             -- Moving into the second domain flips the visible one.
             prototype.HandleWorldViewEvent(worldView, {
                 Type = "MouseMotion", MouseX = 45, MouseY = 45,
             })
-            visible = 0
-            for _, shape in pairs(Shapes) do
-                if not shape.hidden then visible = visible + 1 end
-            end
-            assert(visible == 4)
+            assert(visibleCount() == perDomain)
+            assert(allHidden(1, perDomain) == true)
+            assert(allHidden(perDomain + 1, perDomain * 2) == false)
             assert(Meshes[1].hidden == true and Meshes[2].hidden == false)
 
             -- cursor -> all.
             viewButton.OnClick()
             assert(viewButton.label.text == "View: all")
-            for _, shape in pairs(Shapes) do assert(shape.hidden == false) end
+            assert(visibleCount() == perDomain * 2)
             assert(storedPreferences["supreme_commander_domain_view"] == "all")
 
             -- A domain created while a filtered mode is active must respect it.
@@ -385,10 +395,107 @@ class StaffingUiTests(unittest.TestCase):
             prototype.ProcessSync({
                 { Action = "upsert", Domain = { Id = 3, Owner = 1, Polygon = polygonC, StaffCount = 0 } },
             })
-            for index = 9, 12 do
-                assert(Shapes[index].hidden == true,
-                    "a new domain does not flash in while cursor mode is active")
+            assert(allHidden(perDomain * 2 + 1, perDomain * 3) == true,
+                "a new domain does not flash in while cursor mode is active")
+        """)
+
+    def test_domain_decoration_uses_thin_outlines_brackets_and_ticks(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "HandleWorldViewEvent = HandleWorldViewEvent, AnimateVisuals = AnimateVisuals"
+        )
+        lua.execute(r"""
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            -- A real army colour, so dim/bright shades are distinguishable.
+            GetArmiesTable = function()
+                return { armiesTable = { [1] = { color = "3f8fd6" } } }
             end
+            local polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 1 } },
+            })
+
+            -- Owner colour comes from the army table, which the mock leaves
+            -- empty, so the fallback white/white-grey family is expected here.
+            assert(table.getn(Shapes) == 16)
+
+            -- Count the three thickness classes instead of relying on the exact
+            -- emission order: 4 outline edges, 8 corner brackets, 4 edge ticks.
+            local counts = {}
+            local function classOf(thickness)
+                if thickness <= 0.2 then return "outline" end
+                if thickness < 0.35 then return "tick" end
+                return "bracket"
+            end
+            for _, shape in pairs(Shapes) do
+                local class = classOf(shape.Thickness)
+                counts[class] = (counts[class] or 0) + 1
+            end
+            assert(counts.outline == 4, "one thin line per edge")
+            assert(counts.bracket == 8, "two thick corners per edge")
+            assert(counts.tick == 4, "one small tick per edge")
+
+            -- Brackets are dimmed outlines plus bright brackets, not one colour.
+            assert(Shapes[1].Color ~= Shapes[5].Color,
+                "outline and brackets use different shades of the army colour")
+
+            -- Hovering keeps the same shapes and only recolours them.
+            local worldView = setmetatable({
+                GetRootFrame = function() return {} end,
+            }, { __index = WorldView })
+            local beforeOutline = Shapes[1].Color
+            local beforeBracket = Shapes[5].Color
+            prototype.HandleWorldViewEvent(worldView, {
+                Type = "MouseMotion", MouseX = 15, MouseY = 15,
+            })
+            assert(table.getn(Shapes) == 16, "hovering must not create new shapes")
+            assert(Shapes[1].Color ~= beforeOutline, "outline brightens on hover")
+            assert(Shapes[5].Color ~= beforeBracket, "brackets brighten on hover")
+
+            -- The pulse animates the brackets, never the thin outline.
+            prototype.CreateButtons({})
+            local beforePulse = Shapes[5].Thickness
+            local outlineBeforePulse = Shapes[1].Thickness
+            prototype.AnimateVisuals(0.05)
+            prototype.AnimateVisuals(0.9)
+            assert(Shapes[1].Thickness == outlineBeforePulse, "outline does not pulse")
+            local pulseSeen = false
+            for step = 1, 12 do
+                prototype.AnimateVisuals(0.37)
+                if Shapes[5].Thickness ~= beforePulse then pulseSeen = true end
+            end
+            assert(pulseSeen, "bracket thickness breathes")
+        """)
+
+    def test_decoration_detail_falls_back_for_many_domains(self):
+        lua = self.runtime("ProcessSync = ProcessSync")
+        lua.execute(r"""
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            local function addDomain(index)
+                local x = 2 + (index - 1) * 3
+                local y = 2 + math.mod(index - 1, 20) * 3
+                prototype.ProcessSync({
+                    { Action = "upsert", Domain = { Id = index, Owner = 1, StaffCount = 0,
+                        Polygon = { {x,y,x}, {x+2,y,x}, {x+2,y,x+2}, {x,y,x+2} } } },
+                })
+            end
+
+            -- Up to 12 domains: full decoration, 16 shapes each.
+            for index = 1, 12 do addDomain(index) end
+            assert(table.getn(Shapes) == 12 * 16)
+
+            -- 13..40: brackets only, 12 shapes each.
+            local before = table.getn(Shapes)
+            addDomain(13)
+            assert(table.getn(Shapes) - before == 12,
+                "past the full-detail limit the ticks are dropped")
+
+            -- Past 40 domains: plain outlines, 4 shapes each.
+            for index = 14, 41 do addDomain(index) end
+            before = table.getn(Shapes)
+            addDomain(42)
+            assert(table.getn(Shapes) - before == 4,
+                "many domains fall back to the cheap outline only")
         """)
 
     def test_view_mode_preference_is_stored_and_restored(self):
