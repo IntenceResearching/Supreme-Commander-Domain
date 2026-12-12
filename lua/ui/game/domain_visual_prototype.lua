@@ -64,6 +64,15 @@ local PanelRows = {}
 local PanelActions = {}
 local PanelCollapsed = false
 local PanelExpandedHeight = false
+-- v35: the list scrolls and the window grows itself to fit its rows, so a base
+-- with fifteen or thirty domains is a list the player can read, not a wall of
+-- "+N below" with no way to reach the rest.
+local PanelScroll = 0             -- index of the first visible row minus one
+local PanelRenderedCapacity = 0   -- rows painted last time (resize watch)
+local PanelRenderedCount = -1     -- domains painted last time (follow the end)
+local PanelWheelStep = 3          -- rows per mouse wheel notch
+local PanelWheelNotchLimit = 4    -- one event never scrolls more than this
+local WheelNotchRotation = 120    -- FAF reports one notch as +/-120
 local DomainState = {}       -- domain id -> merged upsert/staff/jobs state
 local JobsSummaryText = "no scan data yet"
 local DrawButton = false
@@ -985,9 +994,64 @@ local function GetVisibleRowCount()
     return capacity
 end
 
+--- v35: a list taller than the window is not something the player should have
+--- to fix by guessing that the window can be resized. The panel grows itself to
+--- fit its rows (up to PanelRowLimit); only a list longer than the screen
+--- scrolls, and only then the "+N below" / "N above" counters matter.
+local function EnsurePanelFitsRows(count)
+    if not Panel or PanelCollapsed then
+        return
+    end
+
+    local rows = count
+    if rows > PanelRowLimit then
+        rows = PanelRowLimit
+    end
+    local needed = PanelWindowChrome + PanelRowsOverhead + rows * PanelRowHeight
+
+    local heightOk, height = pcall(function()
+        return Panel.Height()
+    end)
+    if not heightOk or not IsFiniteNumber(height) or needed <= height then
+        return
+    end
+
+    pcall(function()
+        Panel.Bottom:Set(Panel.Top() + needed)
+    end)
+    if not PanelExpandedHeight or needed > PanelExpandedHeight then
+        PanelExpandedHeight = needed
+    end
+end
+
+--- v35: opening the list is the player's "fit it to what you have" gesture.
+local function FitPanelToRows()
+    if not Panel then
+        return
+    end
+
+    local ids = GetPanelDomainIds()
+    EnsurePanelFitsRows(table.getn(ids))
+end
+
+local function GetPanelScrollMax(count)
+    local capacity = GetVisibleRowCount()
+    local max = count - capacity
+    if max < 0 then
+        max = 0
+    end
+    return max
+end
+
 local function RenderPanel()
     local ids, showOthers = GetPanelDomainIds()
     local count = table.getn(ids)
+
+    -- Grow for new domains and for the first render, never on a plain re-render:
+    -- otherwise every frame would undo a window the player dragged smaller.
+    if PanelRenderedCount < 0 or count > PanelRenderedCount then
+        EnsurePanelFitsRows(count)
+    end
     local staffTotal, repairTotal, rebuildTotal, unbuiltTotal = 0, 0, 0, 0
     local idleDomains = 0
 
@@ -1014,9 +1078,14 @@ local function RenderPanel()
         if idleDomains > 0 then
             summary = summary .. " | " .. idleDomains .. " unstaffed"
         end
-        local hidden = count - GetVisibleRowCount()
-        if hidden > 0 then
-            summary = summary .. " | +" .. hidden .. " below"
+        local scrollMax = GetPanelScrollMax(count)
+        local above = PanelScroll
+        local below = scrollMax - PanelScroll
+        if above > 0 then
+            summary = summary .. " | " .. above .. " above"
+        end
+        if below > 0 then
+            summary = summary .. " | +" .. below .. " below"
         end
         PanelSummary:SetText(summary)
     end
@@ -1030,12 +1099,34 @@ local function RenderPanel()
     end
 
     local capacity = GetVisibleRowCount()
-    local shown = count
-    if shown > capacity then
-        shown = capacity
+    local scrollMax = count - capacity
+    if scrollMax < 0 then
+        scrollMax = 0
     end
 
-    if shown == 0 then
+    -- Follow the end of the list when it was already scrolled to the end, so a
+    -- freshly drawn domain does not appear below the fold. A list that used to
+    -- fit keeps showing its top when it starts to overflow.
+    local oldMax = PanelRenderedCount - capacity
+    if oldMax < 0 then
+        oldMax = 0
+    end
+    if PanelRenderedCount > capacity and count > PanelRenderedCount and PanelScroll >= oldMax then
+        PanelScroll = scrollMax
+    end
+    if PanelScroll > scrollMax then
+        PanelScroll = scrollMax
+    end
+    if PanelScroll < 0 then
+        PanelScroll = 0
+    end
+
+    local shown = capacity
+    if shown > count then
+        shown = count
+    end
+
+    if count == 0 then
         local row = GetPanelRow(1)
         if row then
             row:SetText("no domains yet - press Draw, then drag two corners")
@@ -1045,7 +1136,7 @@ local function RenderPanel()
         shown = 1
     else
         for index = 1, shown do
-            local state = DomainState[ids[index]]
+            local state = DomainState[ids[index + PanelScroll]]
             local row = GetPanelRow(index)
             if row then
                 row:SetText(BuildRowText(state, showOthers))
@@ -1058,6 +1149,35 @@ local function RenderPanel()
     for index = shown + 1, table.getn(PanelRows) do
         PanelRows[index]:Hide()
     end
+
+    PanelRenderedCapacity = capacity
+    PanelRenderedCount = count
+end
+
+--- v35: public so the wheel handler, tests and any future keybinding scroll the
+--- same list. Positive delta shows later rows.
+function ScrollPanel(delta)
+    if not IsFiniteNumber(delta) or delta == 0 then
+        return false
+    end
+
+    local ids = GetPanelDomainIds()
+    local scrollMax = GetPanelScrollMax(table.getn(ids))
+    local nextScroll = PanelScroll + delta
+    if nextScroll < 0 then
+        nextScroll = 0
+    end
+    if nextScroll > scrollMax then
+        nextScroll = scrollMax
+    end
+
+    if nextScroll == PanelScroll then
+        return false
+    end
+
+    PanelScroll = nextScroll
+    RenderPanel()
+    return true
 end
 
 local function ApplyCollapsedState()
@@ -1097,6 +1217,10 @@ local function TogglePanelCollapsed()
     end
 
     ApplyCollapsedState()
+    if not PanelCollapsed then
+        FitPanelToRows()
+    end
+    RenderPanel()
 end
 
 local function CreatePanelButton(parent, label, column, onClick)
@@ -1305,6 +1429,13 @@ local function AnimateVisuals(delta)
     -- moved to another side (campaign cheat): visibility is re-applied at once.
     if RefreshFocusArmy() and ApplyVisualVisibility then
         ApplyVisualVisibility(LastCursorPosition)
+    end
+
+    -- v35: resizing the window changes how many rows fit. Re-render here instead
+    -- of waiting for the next sync event, so dragging the panel edge shows more
+    -- domains immediately.
+    if Panel and not PanelCollapsed and GetVisibleRowCount() ~= PanelRenderedCapacity then
+        RenderPanel()
     end
 
     AnimationClock = AnimationClock + delta
@@ -1831,6 +1962,32 @@ end
 -- every panel local at once and crossed that limit, so the whole UI file failed
 -- to load with "too many upvalues (limit=32)" and the mod silently did nothing.
 -- The work is split into small builders; each one stays far below the limit.
+--- v35: FAF windows deliver the wheel through Window:HandleEvent as
+--- `WheelRotation` (+/-120 per notch) and call OnMouseWheel with it. Using the
+--- stock hook keeps the wheel working only while the cursor is over the panel,
+--- so camera zoom keeps working everywhere else.
+local function HandlePanelWheelRotation(rotation)
+    if not IsFiniteNumber(rotation) or rotation == 0 then
+        return
+    end
+
+    local notches = math.floor(math.abs(rotation) / WheelNotchRotation)
+    if notches < 1 then
+        notches = 1
+    end
+    if notches > PanelWheelNotchLimit then
+        notches = PanelWheelNotchLimit
+    end
+
+    local step = notches * PanelWheelStep
+    if rotation > 0 then
+        -- Wheel up shows earlier rows.
+        ScrollPanel(-step)
+    else
+        ScrollPanel(step)
+    end
+end
+
 local function CreatePanelWindow(parent)
     if not parent or UIUtil.CreateWindowStd == nil then
         WARN("Supreme Commander Domain E2: no window API available; the domain panel was not created")
@@ -1878,6 +2035,10 @@ local function CreatePanelWindow(parent)
 
     Panel.OnClose = function(self)
         TogglePanelCollapsed()
+    end
+
+    Panel.OnMouseWheel = function(self, rotation)
+        HandlePanelWheelRotation(rotation)
     end
 
     Panel.OnPinCheck = function(self, checked)
@@ -2013,6 +2174,9 @@ function CreateButtons(parent)
     PanelJobsLine = false
     PanelFrame = false
     PanelBackdrop = false
+    PanelScroll = 0
+    PanelRenderedCapacity = 0
+    PanelRenderedCount = -1
     CurrentMode = false
 
     if not CreatePanelWindow(parent) then
@@ -2097,6 +2261,9 @@ function OnUIDestroyed()
     PanelActions = {}
     PanelCollapsed = false
     PanelExpandedHeight = false
+    PanelScroll = 0
+    PanelRenderedCapacity = 0
+    PanelRenderedCount = -1
     DomainState = {}
     JobsSummaryText = "no scan data yet"
     DrawButton = false
