@@ -27,6 +27,8 @@ local ControlsGroup = false
 local DrawButton = false
 local DeleteButton = false
 local StaffButton = false
+local JobsRows = {}
+local JobsLines = false
 
 local function IsFiniteNumber(value)
     return type(value) == "number"
@@ -229,6 +231,7 @@ local function CreateVisual(domain)
         Shapes = {},
         Marker = false,
         StaffCount = IsFiniteNumber(domain.StaffCount) and domain.StaffCount or 0,
+        Owner = domain.Owner,
     }
     Visuals[domain.Id] = visual
     local color = GetOwnerColor(domain.Owner)
@@ -248,12 +251,93 @@ local function CreateVisual(domain)
     visual.Marker = CreateAssistMarker(GetPolygonCenter(domain.Polygon))
 end
 
+-- Jobs snapshots contain all armies; ownership comes from the upsert stream.
+-- The four cumulative counters are global Sim metrics, not per-army counters.
+local function UpdateJobsLines(event)
+    local metrics = type(event.Metrics) == "table" and event.Metrics or {}
+    local function Counter(value)
+        if IsFiniteNumber(value) and value >= 0 then
+            return value
+        end
+        return 0
+    end
+
+    local lines = {
+        "Jobs global: Assigned " .. Counter(metrics.Assigned)
+            .. "  Completed " .. Counter(metrics.Completed)
+            .. "  Escalations " .. Counter(metrics.Escalations)
+            .. "  BudgetHits " .. Counter(metrics.BudgetHits)
+            .. "  ExtRepair " .. Counter(metrics.ExternalRepair)
+            .. "  Rejects " .. Counter(metrics.Rejects),
+    }
+    local domains = {}
+    local focusArmy = GetFocusArmy()
+    if type(event.Domains) == "table" then
+        for _, domain in pairs(event.Domains) do
+            if type(domain) == "table" and IsFiniteNumber(domain.Id) then
+                local visual = Visuals[domain.Id]
+                if visual and visual.Owner == focusArmy then
+                    table.insert(domains, domain)
+                end
+            end
+        end
+    end
+    table.sort(domains, function(a, b) return a.Id < b.Id end)
+    for _, domain in ipairs(domains) do
+        local repair, rebuild, assist = 0, 0, 0
+        local anchor = false
+        if type(domain.Jobs) == "table" then
+            for _, job in pairs(domain.Jobs) do
+                if type(job) == "table" then
+                    if job.Kind == "repair" then
+                        repair = repair + 1
+                    elseif job.Kind == "rebuild" then
+                        rebuild = rebuild + 1
+                    elseif job.Kind == "assist" then
+                        assist = assist + 1
+                    end
+                    if job.Anchor then
+                        anchor = true
+                    end
+                end
+            end
+        end
+        local workerCap = (IsFiniteNumber(domain.JobWorkerCap) and domain.JobWorkerCap > 0)
+            and math.floor(domain.JobWorkerCap)
+            or 6
+        table.insert(lines, "Domain " .. tostring(domain.Id)
+            .. ": repair " .. repair .. "  rebuild " .. rebuild .. "  assist " .. assist
+            .. "  workers " .. Counter(domain.JobWorkers) .. "/" .. tostring(workerCap)
+            .. "  anchor " .. (anchor and "yes" or "no"))
+    end
+    JobsLines = lines
+end
+
+local function RenderJobsLines()
+    for _, row in pairs(JobsRows) do
+        row:Destroy()
+    end
+    JobsRows = {}
+    if not ControlsGroup or not JobsLines then
+        return
+    end
+
+    for index, line in ipairs(JobsLines) do
+        local row = UIUtil.CreateText(ControlsGroup, line, 12, UIUtil.bodyFont, true)
+        row:DisableHitTest()
+        LayoutHelpers.AtLeftBottomIn(row, ControlsGroup, 80, 405 + (table.getn(JobsLines) - index) * 15)
+        LayoutHelpers.DepthOverParent(row, ControlsGroup, 1)
+        table.insert(JobsRows, row)
+    end
+end
+
 function ProcessSync(events)
     if type(events) ~= "table" then
         return
     end
 
-    for _, event in pairs(events) do
+    local jobsEvent = false
+    for _, event in ipairs(events) do
         if type(event) == "table" and event.Action == "upsert" then
             CreateVisual(event.Domain)
         elseif type(event) == "table" and event.Action == "staff" then
@@ -268,7 +352,13 @@ function ProcessSync(events)
             end
         elseif type(event) == "table" and event.Action == "remove" then
             DestroyVisual(event.Id)
+        elseif type(event) == "table" and event.Action == "jobs" then
+            jobsEvent = event
         end
+    end
+    if jobsEvent then
+        UpdateJobsLines(jobsEvent)
+        RenderJobsLines()
     end
 end
 
@@ -698,6 +788,7 @@ function CreateButtons(parent)
         end)
     end
 
+    JobsRows = {}
     CurrentMode = false
     ControlsGroup = Group(parent, "Supreme Commander Domain E2 controls")
     LayoutHelpers.FillParent(ControlsGroup, parent)
@@ -745,6 +836,7 @@ function CreateButtons(parent)
     end
 
     RefreshButtons()
+    RenderJobsLines()
 end
 
 function SetOverlayHidden(hidden)
@@ -783,4 +875,6 @@ function OnUIDestroyed()
     DrawButton = false
     DeleteButton = false
     StaffButton = false
+    JobsRows = {}
+    JobsLines = false
 end

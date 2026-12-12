@@ -18,17 +18,43 @@ sourceArmy = 1
 Sync = {}
 logs = {}
 threads = {}
-categories = { ENGINEER = 1, SUBCOMMANDER = 2 }
+categories = {
+    ENGINEER = 1,
+    SUBCOMMANDER = 2,
+    COMMAND = 4,
+    STRUCTURE = 10,
+    ENGINEERSTATION = 20,
+    POD = 40,
+    DUMMYUNIT = 80,
+}
 worldUnits = {}
+worldStructures = {}
+armyFactionIndex = false
 ArmyBrains = {
     [1] = {
         BaseManagers = {},
-        GetListOfUnits = function(self, cats, needIdle) return worldUnits end,
+        GetFactionIndex = function(self) return armyFactionIndex end,
+        GetListOfUnits = function(self, cats, needIdle)
+            if cats == categories.STRUCTURE then
+                return worldStructures
+            end
+            return worldUnits
+        end,
     },
 }
 import = function(path)
     if path == "/lua/SimUtils.lua" then
         return { GetCurrentCommandSourceArmy = function() return sourceArmy end }
+    end
+    if path == "/lua/factions.lua" then
+        return {
+            Factions = {
+                [1] = { Category = "UEF" },
+                [2] = { Category = "AEON" },
+                [3] = { Category = "CYBRAN" },
+                [4] = { Category = "SERAPHIM" },
+            },
+        }
     end
     error("unexpected import: " .. tostring(path))
 end
@@ -40,11 +66,33 @@ EntityCategoryContains = function(category, unit)
     if category == categories.SUBCOMMANDER then
         return unit.Kind == "subcommander"
     end
-    if category == categories.ENGINEER then
-        return unit.Kind == "engineer"
+    if category == categories.COMMAND then
+        return unit.Kind == "command"
     end
-    -- The mock represents the ENGINEER + SUBCOMMANDER union as their sum.
-    return unit.Kind == "engineer" or unit.Kind == "subcommander"
+    if category == categories.STRUCTURE then
+        return unit.Kind == "structure" or unit.Kind == "hive"
+    end
+    if category == categories.ENGINEERSTATION then
+        return unit.Kind == "hive"
+    end
+    if category == categories.POD then
+        return unit.Kind == "pod"
+    end
+    if category == categories.DUMMYUNIT then
+        return unit.Kind == "dummy"
+    end
+    if category == categories.ENGINEER then
+        -- Real FAF blueprints tag ACUs, SACUs, Hives and Pods with ENGINEER too.
+        return unit.Kind == "engineer" or unit.Kind == "subcommander"
+            or unit.Kind == "command" or unit.Kind == "hive"
+            or unit.Kind == "pod"
+    end
+    if category == categories.ENGINEER + categories.SUBCOMMANDER then
+        return unit.Kind == "engineer" or unit.Kind == "subcommander"
+            or unit.Kind == "command" or unit.Kind == "hive"
+            or unit.Kind == "pod"
+    end
+    return false
 end
 SecureUnits = function(selection)
     local secure = {}
@@ -90,11 +138,18 @@ LOG = function(message) table.insert(logs, message) end
 WARN = function(message) table.insert(logs, message) end
 makeEngineer = function(options)
     options = options or {}
+    local bp = {
+        TechCategory = options.Tech or 1,
+        FactionCategory = options.Faction,
+        BlueprintId = options.BlueprintId,
+        General = options.FactionName and { FactionName = options.FactionName } or nil,
+        CategoriesHash = options.CategoriesHash,
+    }
     local unit = {
         Army = options.Army or 1,
         Kind = options.Kind or "engineer",
         EntityId = options.EntityId or 0,
-        Blueprint = { TechCategory = options.Tech or 1 },
+        Blueprint = bp,
         Queue = options.Queue or {},
         Position = options.Position or { 80, 0, 80 },
         Idle = options.Idle ~= false,
@@ -102,6 +157,7 @@ makeEngineer = function(options)
         PathOk = options.PathOk ~= false,
         Buildable = options.Buildable,
     }
+    function unit:GetBlueprint() return self.Blueprint end
     function unit:GetCommandQueue() return self.Queue end
     function unit:IsIdleState() return self.Idle end
     function unit:IsUnitState(state) return self.States[state] == true end
@@ -156,8 +212,8 @@ class AutoRecruitTests(unittest.TestCase):
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
 
-            -- Highest tiers first: subcommander, T3, then the lower-id T2
-            -- which already stands inside the domain and needs no move.
+            -- Pure field engineers only (SACU / subcommander is NOT auto-recruited):
+            -- freeT3, insideT2 (already inside, needs no move), and otherT2.
             assert(latestStaffCount(1) == 3)
             assert(moveCalls == 2)
             assert(table.getn(moveTargets) == 2)
@@ -165,27 +221,27 @@ class AutoRecruitTests(unittest.TestCase):
                 assert(math.abs(target[1] - 20) < 0.0001)
                 assert(math.abs(target[2] - 20) < 0.0001)
             end
-            assert(table.getn(sacu.Queue) == 1)
+            assert(table.getn(sacu.Queue) == 0, "SACU must never be auto-recruited")
             assert(table.getn(freeT3.Queue) == 1)
             assert(table.getn(insideT2.Queue) == 0)
+            assert(table.getn(otherT2.Queue) == 1)
             assert(table.getn(freeT1.Queue) == 0)
-            assert(table.getn(otherT2.Queue) == 0)
             assert(table.getn(busyT3.Queue) == 1)
             assert(table.getn(threads) == 1)
 
-            -- A dead member is pruned and the next-highest free tier tops up.
+            -- A dead member is pruned and the next-highest free engineer (freeT1) tops up.
             freeT3.Dead = true
             RosterTick()
             assert(latestStaffCount(1) == 3)
             assert(moveCalls == 3)
-            assert(table.getn(otherT2.Queue) == 1)
-            assert(table.getn(freeT1.Queue) == 0)
+            assert(table.getn(freeT1.Queue) == 1)
+            assert(table.getn(sacu.Queue) == 0)
 
             -- Domain removal safely clears only the tracked domain moves.
             RemoveAtPosition({ Position = { 15, 0, 15 } })
             assert(clearCalls == 2)
-            assert(table.getn(sacu.Queue) == 0)
             assert(table.getn(otherT2.Queue) == 0)
+            assert(table.getn(freeT1.Queue) == 0)
         """)
 
     def test_auto_recruit_skips_unavailable_units_while_explicit_staff_exists(self):
@@ -280,6 +336,120 @@ class AutoRecruitTests(unittest.TestCase):
             assert(moveCalls == 3)
             assert(table.getn(third.Queue) == 1)
             assert(table.getn(first.Queue) == 0)
+        """)
+
+    def test_auto_recruit_excludes_acu_sacu_hive_and_pods_and_parses_string_tech(self):
+        lua = self.runtime()
+        lua.execute(r"""
+            -- Exact game_28255170 scenario: ACU has lowest EntityId=10 and
+            -- FAF blueprints store TechCategory as strings ('TECH1'..'TECH3').
+            local acu = makeEngineer({
+                EntityId = 10, Kind = "command", Tech = "COMMAND",
+            })
+            local sacu = makeEngineer({
+                EntityId = 11, Kind = "subcommander", Tech = "SUBCOMMANDER",
+            })
+            local hive = makeEngineer({
+                EntityId = 12, Kind = "hive", Tech = "TECH2",
+            })
+            local pod = makeEngineer({
+                EntityId = 13, Kind = "pod", Tech = "TECH3",
+            })
+            local engT1 = makeEngineer({ EntityId = 14, Tech = "TECH1" })
+            local engT3 = makeEngineer({ EntityId = 15, Tech = "TECH3" })
+            local engT2 = makeEngineer({ EntityId = 16, Tech = "TECH2" })
+            worldUnits = { acu, sacu, hive, pod, engT1, engT3, engT2 }
+
+            Create({ Polygon = {
+                { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
+            } })
+
+            assert(latestStaffCount(1) == 3)
+            assert(table.getn(acu.Queue) == 0, "ACU must never be auto-recruited")
+            assert(table.getn(sacu.Queue) == 0, "SACU must never be auto-recruited")
+            assert(table.getn(hive.Queue) == 0, "Hive station must never be recruited")
+            assert(table.getn(pod.Queue) == 0, "Drone pod must never be recruited")
+            assert(table.getn(engT3.Queue) == 1)
+            assert(table.getn(engT2.Queue) == 1)
+            assert(table.getn(engT1.Queue) == 1)
+
+            -- With only 2 slots free if one T1 is absent, string TECH3 & TECH2 beat TECH1.
+            RemoveAtPosition({ Position = { 15, 0, 15 } })
+            local extraT3 = makeEngineer({ EntityId = 17, Tech = "TECH3" })
+            worldUnits = { acu, sacu, engT1, engT3, engT2, extraT3 }
+            Create({ Polygon = {
+                { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
+            } })
+            assert(table.getn(engT3.Queue) == 1)
+            assert(table.getn(extraT3.Queue) == 1)
+            assert(table.getn(engT2.Queue) == 1)
+            assert(table.getn(engT1.Queue) == 0, "TECH1 yields to TECH3 and TECH2")
+        """)
+
+    def test_auto_recruit_prefers_own_faction_and_domain_rebuild_capability(self):
+        lua = self.runtime()
+        lua.execute(r"""
+            -- Army 1 is Cybran (index 3 -> CYBRAN). Domain contains a Cybran T1
+            -- mex (urb1103), Cybran T2 PD (urb2301), and upgraded Cybran ED5
+            -- shield (urb4207 -> UpgradesFrom urb4206).
+            armyFactionIndex = 3
+            __blueprints = {
+                urb4207 = { General = { UpgradesFrom = "urb4206" } },
+                urb4206 = { General = { UpgradesFrom = "urb4205" } },
+            }
+            local function makeDomainStruct(bpId, x, z)
+                local s = {
+                    Army = 1,
+                    Kind = "structure",
+                    Position = { x, 0, z },
+                    Blueprint = { BlueprintId = bpId },
+                }
+                function s:GetPosition() return self.Position end
+                function s:GetBlueprint() return self.Blueprint end
+                return s
+            end
+            worldStructures = {
+                makeDomainStruct("urb1103", 15, 15),
+                makeDomainStruct("urb2301", 18, 15),
+                makeDomainStruct("urb4207", 22, 20),
+            }
+
+            local foreignAeonT3 = makeEngineer({
+                EntityId = 10, Faction = "AEON", Tech = "TECH3",
+                Buildable = { uab1103 = true, uab2301 = true, uab4202 = true },
+            })
+            local foreignUefT3 = makeEngineer({
+                EntityId = 11, Faction = "UEF", Tech = "TECH3",
+                Buildable = { ueb1103 = true, ueb2301 = true, ueb4202 = true },
+            })
+            local cybranT1 = makeEngineer({
+                EntityId = 12, Faction = "CYBRAN", Tech = "TECH1",
+                Buildable = { urb1103 = true },
+            })
+            local cybranT2 = makeEngineer({
+                EntityId = 13, Faction = "CYBRAN", Tech = "TECH2",
+                Buildable = { urb1103 = true, urb2301 = true },
+            })
+            local cybranT3 = makeEngineer({
+                EntityId = 14, Faction = "CYBRAN", Tech = "TECH3",
+                Buildable = { urb1103 = true, urb2301 = true, urb4206 = true },
+            })
+            worldUnits = { foreignAeonT3, foreignUefT3, cybranT1, cybranT2, cybranT3 }
+
+            -- Even right inside Create() (before JobsTick), live structures in
+            -- the domain bounds steer auto-recruit to own-faction engineers
+            -- capable of rebuilding those structures (Cybran T3, T2, T1),
+            -- skipping foreign T3 engineers that cannot rebuild Cybran buildings.
+            Create({ Polygon = {
+                { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
+            } })
+
+            assert(latestStaffCount(1) == 3)
+            assert(table.getn(cybranT3.Queue) == 1, "Cybran T3 (rebuilds all 3) hired")
+            assert(table.getn(cybranT2.Queue) == 1, "Cybran T2 (rebuilds 2) hired")
+            assert(table.getn(cybranT1.Queue) == 1, "Cybran T1 (own faction + rebuilds 1) hired")
+            assert(table.getn(foreignAeonT3.Queue) == 0, "foreign Aeon T3 skipped")
+            assert(table.getn(foreignUefT3.Queue) == 0, "foreign UEF T3 skipped")
         """)
 
 
