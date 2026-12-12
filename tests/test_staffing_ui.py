@@ -62,6 +62,21 @@ end
 Buttons = {}
 Texts = {}
 Windows = {}
+Shapes = {}
+Meshes = {}
+storedPreferences = {}
+GetPreference = function(key)
+    if storedPreferences == false then
+        error("preferences are unavailable")
+    end
+    return storedPreferences[key]
+end
+SetPreference = function(key, value)
+    if storedPreferences == false then
+        error("preferences are unavailable")
+    end
+    storedPreferences[key] = value
+end
 
 local function makeWindow(parent, title, icon, pin, config, lockSize, lockPosition, prefID, left, top, bottom, right)
     local window = makeGroup()
@@ -144,12 +159,30 @@ import = function(path)
     if path == "/lua/maui/group.lua" then return { Group = makeGroup } end
     if path == "/lua/ui/uiutil.lua" then return UIUtil end
     if path == "/lua/maui/layouthelpers.lua" then return LayoutHelpers end
-    if path == "/lua/ui/game/shapes/LineShape.lua" then return { LineShape = function() return {} end } end
-    if path == "/lua/ui/controls/worldmesh.lua" then return { WorldMesh = function()
-        return {
-            SetMesh = function() end, SetLifetimeParameter = function() end,
-            SetStance = function() end, SetHidden = function() end, Destroy = function() end,
+    if path == "/lua/ui/game/shapes/LineShape.lua" then return { LineShape = function(worldView, from, to, size, color, thickness)
+        local shape = {
+            From = from, To = to, Color = color, Thickness = thickness,
+            hidden = false,
+            SetHidden = function(self, value) self.hidden = value end,
+            Hide = function(self) self.hidden = true end,
+            Show = function(self) self.hidden = false end,
+            Destroy = function(self) self.destroyed = true end,
         }
+        table.insert(Shapes, shape)
+        return shape
+    end } end
+    if path == "/lua/ui/controls/worldmesh.lua" then return { WorldMesh = function()
+        local mesh = {
+            hidden = false,
+            SetMesh = function() end, SetLifetimeParameter = function() end,
+            SetStance = function() end,
+            SetHidden = function(self, value) self.hidden = value end,
+            Hide = function(self) self.hidden = true end,
+            Show = function(self) self.hidden = false end,
+            Destroy = function() end,
+        }
+        table.insert(Meshes, mesh)
+        return mesh
     end } end
     if path == "/lua/ui/game/commandmeshes.lua" then return { commandMeshResources = CommandMeshResources } end
     if path == "/lua/ui/game/worldview.lua" then return WorldViewManager end
@@ -181,9 +214,11 @@ warnings = {}
 
 
 class StaffingUiTests(unittest.TestCase):
-    def runtime(self, exported):
+    def runtime(self, exported, prelude=""):
         lua = LuaRuntime(unpack_returned_tuples=True)
         lua.execute(MOCKS)
+        if prelude:
+            lua.execute(prelude)
         prototype = lua.execute(UI_SOURCE + "\nreturn { " + exported + " }")
         lua.globals().prototype = prototype
         return lua
@@ -210,20 +245,22 @@ class StaffingUiTests(unittest.TestCase):
         lua.execute(WORLDVIEW_HOOK_SOURCE)
         lua.execute(r"""
             prototype.CreateButtons({})
-            -- v20: the system is automatic, so the manual Staff button is gone:
-            -- only Draw and Delete remain.
-            assert(table.getn(Buttons) == 2)
+            -- v20 dropped the manual Staff button; v21 adds the three-state
+            -- view button next to Draw and Delete.
+            assert(table.getn(Buttons) == 3)
             assert(Buttons[1].label.text == "Draw")
             assert(Buttons[2].label.text == "Delete")
+            assert(Buttons[3].label.text == "View: all")
 
             local window = Windows[1]
             assert(window.Title == "Supreme Commander Domains")
             assert(window.PreferenceId == "supreme_commander_domain_panel")
             assert(window.windowAlpha == 0.82)
             assert(window.Pinned == true)
-            assert(window.minimumResize[1] == 240)
+            assert(window.minimumResize[1] == 330)
             assert(Buttons[1].width == 100 and Buttons[1].height == 26)
             assert(Buttons[1].x == 8 and Buttons[2].x == 114)
+            assert(Buttons[3].x == 220)
 
             local worldView = setmetatable({
                 GetRootFrame = function() return {} end,
@@ -263,6 +300,122 @@ class StaffingUiTests(unittest.TestCase):
             Buttons[2].OnClick()
             assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 2)
+        """)
+
+    def test_view_button_cycles_all_none_and_cursor_modes(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "HandleWorldViewEvent = HandleWorldViewEvent"
+        )
+        lua.execute(r"""
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            local polygonA = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
+            local polygonB = { {40,0,40}, {50,0,40}, {50,0,50}, {40,0,50} }
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 3 } },
+                { Action = "upsert", Domain = { Id = 2, Owner = 1, Polygon = polygonB, StaffCount = 0 } },
+            })
+
+            -- 4 border edges per domain and one world view.
+            assert(table.getn(Shapes) == 8)
+            assert(table.getn(Meshes) == 2)
+            for _, shape in pairs(Shapes) do
+                assert(shape.hidden == false, "the default mode draws everything")
+            end
+
+            prototype.CreateButtons({})
+            local viewButton = Buttons[3]
+            assert(viewButton.label.text == "View: all")
+
+            -- all -> none: borders and beacons disappear, the panel does not.
+            viewButton.OnClick()
+            assert(viewButton.label.text == "View: none")
+            for _, shape in pairs(Shapes) do assert(shape.hidden == true) end
+            assert(Meshes[1].hidden == true and Meshes[2].hidden == true)
+            assert(storedPreferences["supreme_commander_domain_view"] == "none")
+
+            -- none -> cursor: still nothing until the mouse moves over a domain.
+            viewButton.OnClick()
+            assert(viewButton.label.text == "View: cursor")
+            for _, shape in pairs(Shapes) do assert(shape.hidden == true) end
+
+            local worldView = setmetatable({
+                GetRootFrame = function() return {} end,
+            }, { __index = WorldView })
+
+            -- The mock UnProject maps screen (x, y) to world (x, 0, y).
+            local handled = prototype.HandleWorldViewEvent(worldView, {
+                Type = "MouseMotion", MouseX = 15, MouseY = 15,
+            })
+            assert(handled == false, "hover mode must never consume input")
+            local visible = 0
+            for _, shape in pairs(Shapes) do
+                if not shape.hidden then visible = visible + 1 end
+            end
+            assert(visible == 4, "only the hovered domain is drawn")
+            assert(Meshes[1].hidden == false and Meshes[2].hidden == true)
+
+            -- Outside every domain: nothing is shown.
+            prototype.HandleWorldViewEvent(worldView, {
+                Type = "MouseMotion", MouseX = 30, MouseY = 30,
+            })
+            for _, shape in pairs(Shapes) do assert(shape.hidden == true) end
+
+            -- Moving into the second domain flips the visible one.
+            prototype.HandleWorldViewEvent(worldView, {
+                Type = "MouseMotion", MouseX = 45, MouseY = 45,
+            })
+            visible = 0
+            for _, shape in pairs(Shapes) do
+                if not shape.hidden then visible = visible + 1 end
+            end
+            assert(visible == 4)
+            assert(Meshes[1].hidden == true and Meshes[2].hidden == false)
+
+            -- cursor -> all.
+            viewButton.OnClick()
+            assert(viewButton.label.text == "View: all")
+            for _, shape in pairs(Shapes) do assert(shape.hidden == false) end
+            assert(storedPreferences["supreme_commander_domain_view"] == "all")
+
+            -- A domain created while a filtered mode is active must respect it.
+            viewButton.OnClick()   -- none
+            viewButton.OnClick()   -- cursor
+            local polygonC = { {70,0,70}, {80,0,70}, {80,0,80}, {70,0,80} }
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 3, Owner = 1, Polygon = polygonC, StaffCount = 0 } },
+            })
+            for index = 9, 12 do
+                assert(Shapes[index].hidden == true,
+                    "a new domain does not flash in while cursor mode is active")
+            end
+        """)
+
+    def test_view_mode_preference_is_stored_and_restored(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons",
+            prelude='storedPreferences["supreme_commander_domain_view"] = "none"'
+        )
+        lua.execute(r"""
+            prototype.CreateButtons({})
+            assert(Buttons[3].label.text == "View: none")
+        """)
+
+    def test_missing_preference_api_falls_back_to_showing_everything(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons",
+            prelude="storedPreferences = false"
+        )
+        lua.execute(r"""
+            prototype.CreateButtons({})
+            assert(Buttons[3].label.text == "View: all")
+            -- Clicking must cycle even when the preference store is unavailable.
+            Buttons[3].OnClick()
+            assert(Buttons[3].label.text == "View: none")
+            Buttons[3].OnClick()
+            assert(Buttons[3].label.text == "View: cursor")
+            Buttons[3].OnClick()
+            assert(Buttons[3].label.text == "View: all")
         """)
 
     def test_domain_panel_lists_every_domain_and_keeps_its_state(self):

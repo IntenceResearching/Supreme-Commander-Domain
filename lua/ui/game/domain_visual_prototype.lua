@@ -1,6 +1,7 @@
 -- Local UI renderer and input modes for rectangular domains.
 -- Domain ownership and engineer membership remain Sim-owned and automatic:
--- the UI exposes only Draw and Delete, the Sim keeps the roster filled.
+-- the UI exposes Draw, Delete and a three-state view mode (all / none /
+-- cursor-hover), the Sim keeps the roster filled.
 local Dragger = import("/lua/maui/dragger.lua").Dragger
 local DraggerInit = Dragger.__init
 local Group = import("/lua/maui/group.lua").Group
@@ -43,6 +44,14 @@ local DomainState = {}       -- domain id -> merged upsert/staff/jobs state
 local JobsSummaryText = "no scan data yet"
 local DrawButton = false
 local DeleteButton = false
+local ViewButton = false
+local LastCursorPosition = false
+local LastCursorScreenX = false
+local LastCursorScreenY = false
+
+-- Forward declaration: CreateVisual runs before the view-mode section below and
+-- must re-apply the current mode to the shapes it just created.
+local ApplyVisualVisibility = false
 
 local PanelPreferenceId = "supreme_commander_domain_panel"
 local PanelDefaultLeft = 10
@@ -56,6 +65,17 @@ local PanelCollapsedHeight = 96
 local PanelMinimumHeight = 150
 local PanelButtonWidth = 100
 local PanelButtonHeight = 26
+local PanelButtonGap = 6
+local PanelMinimumWidth = 330
+
+-- v21 view modes: which domains are drawn in the world at all.
+--   "all"   - every synced domain (previous behaviour)
+--   "none"  - no borders and no beacons, the panel stays untouched
+--   "hover" - only the domain whose walls contain the mouse cursor
+local ViewModePreferenceId = "supreme_commander_domain_view"
+local ViewModeOrder = { "all", "none", "hover" }
+local ViewModeLabels = { all = "all", none = "none", hover = "cursor" }
+local ViewMode = "all"
 local PanelColorNormal = "ffe3e3e3"
 local PanelColorDim = "ffb9b9b9"
 local PanelColorWarn = "ffffd479"
@@ -190,6 +210,83 @@ local function GetPolygonCenter(polygon)
     return { centerX, (averageY / count) + 1, centerZ }
 end
 
+local function CopyPolygon(polygon)
+    local copy = {}
+    for index = 1, table.getn(polygon) do
+        local point = polygon[index]
+        table.insert(copy, { point[1], point[2], point[3] })
+    end
+
+    return copy
+end
+
+-- Standard crossing-number test in the XZ plane. Domains are validated
+-- rectangles, but the synced polygon is generic, so the generic test is used.
+local function PolygonContainsPosition(polygon, position)
+    local count = table.getn(polygon)
+    if count < 3 or not IsValidPosition(position) then
+        return false
+    end
+
+    local inside = false
+    local previous = count
+    for index = 1, count do
+        local a = polygon[index]
+        local b = polygon[previous]
+        if (a[3] > position[3]) ~= (b[3] > position[3]) then
+            local crossingX = a[1]
+                + (position[3] - a[3]) * (b[1] - a[1]) / (b[3] - a[3])
+            if position[1] < crossingX then
+                inside = not inside
+            end
+        end
+        previous = index
+    end
+
+    return inside
+end
+
+-- LineShape and WorldMesh are engine controls: SetHidden exists in FAF's
+-- Control API, Hide/Show are the older aliases. Both are attempted defensively
+-- so an engine without one of them never breaks the overlay.
+local function SetControlHidden(control, hidden)
+    if not control then
+        return
+    end
+
+    if hidden == true then
+        local ok = pcall(function()
+            control:SetHidden(true)
+        end)
+        if not ok then
+            pcall(function()
+                control:Hide()
+            end)
+        end
+    else
+        local ok = pcall(function()
+            control:SetHidden(false)
+        end)
+        if not ok then
+            pcall(function()
+                control:Show()
+            end)
+        end
+    end
+end
+
+local function SetVisualHidden(visual, hidden)
+    if not visual or visual.Hidden == hidden then
+        return
+    end
+
+    visual.Hidden = hidden
+    for _, shape in pairs(visual.Shapes) do
+        SetControlHidden(shape, hidden)
+    end
+    SetControlHidden(visual.Marker, hidden)
+end
+
 local function CreateAssistMarker(position)
     local assist = CommandMeshResources and CommandMeshResources.Guard
     if not assist then
@@ -263,6 +360,8 @@ local function CreateVisual(domain)
         Marker = false,
         StaffCount = IsFiniteNumber(domain.StaffCount) and domain.StaffCount or 0,
         Owner = domain.Owner,
+        Polygon = CopyPolygon(domain.Polygon),
+        Hidden = false,
     }
     Visuals[domain.Id] = visual
     local color = GetOwnerColor(domain.Owner)
@@ -280,6 +379,14 @@ local function CreateVisual(domain)
     end
 
     visual.Marker = CreateAssistMarker(GetPolygonCenter(domain.Polygon))
+
+    -- A domain that appears while "none"/"hover" is active must not flash on
+    -- screen until the next re-apply.
+    if ApplyVisualVisibility then
+        ApplyVisualVisibility(LastCursorPosition)
+    else
+        SetVisualHidden(visual, ViewMode ~= "all")
+    end
 end
 
 local function Counter(value)
@@ -579,7 +686,12 @@ end
 local function CreatePanelButton(parent, label, column, onClick)
     local button = UIUtil.CreateButtonStd(parent, "/game/medium-btn/medium", label, 10)
     LayoutHelpers.SetDimensions(button, PanelButtonWidth, PanelButtonHeight)
-    LayoutHelpers.AtLeftBottomIn(button, parent, 8 + (column - 1) * (PanelButtonWidth + 6), 8)
+    LayoutHelpers.AtLeftBottomIn(
+        button,
+        parent,
+        8 + (column - 1) * (PanelButtonWidth + PanelButtonGap),
+        8
+    )
     LayoutHelpers.DepthOverParent(button, parent, 1)
     button.OnClick = onClick
     table.insert(PanelActions, button)
@@ -655,6 +767,130 @@ local function RefreshButtons()
         DeleteButton.label:SetText(label)
     end
 
+    if ViewButton and ViewButton.label then
+        local label = ViewModeLabels[ViewMode] or "all"
+        ViewButton.label:SetText("View: " .. label)
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- v21 view modes. The preference is stored through the engine's preference
+-- API (GetPreference/SetPreference, lua/user/prefs.lua) inside pcalls: the
+-- globals may be absent (older clients, tests) and FAF strict globals raise on
+-- unknown reads, so every read happens inside the closure.
+-- ---------------------------------------------------------------------------
+local function IsKnownViewMode(mode)
+    if type(mode) ~= "string" then
+        return false
+    end
+
+    for index = 1, table.getn(ViewModeOrder) do
+        if ViewModeOrder[index] == mode then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function ReadViewModePreference()
+    local ok, stored = pcall(function()
+        return GetPreference(ViewModePreferenceId)
+    end)
+
+    if ok and IsKnownViewMode(stored) then
+        return stored
+    end
+
+    return "all"
+end
+
+local function SaveViewModePreference(mode)
+    if not IsKnownViewMode(mode) then
+        return
+    end
+
+    pcall(function()
+        SetPreference(ViewModePreferenceId, mode)
+    end)
+end
+
+-- Recomputes which visuals are drawn. `cursorPosition` is the world position of
+-- the mouse (or false when it is off the map); it is only used by "hover".
+ApplyVisualVisibility = function(cursorPosition)
+    local hoveredId = false
+    if ViewMode == "hover" and IsValidPosition(cursorPosition) then
+        for id, visual in pairs(Visuals) do
+            if visual.Polygon and PolygonContainsPosition(visual.Polygon, cursorPosition) then
+                hoveredId = id
+                break
+            end
+        end
+    end
+
+    for id, visual in pairs(Visuals) do
+        if ViewMode == "none" then
+            SetVisualHidden(visual, true)
+        elseif ViewMode == "hover" then
+            SetVisualHidden(visual, id ~= hoveredId)
+        else
+            SetVisualHidden(visual, false)
+        end
+    end
+end
+
+local function CycleViewMode()
+    local current = 1
+    for index = 1, table.getn(ViewModeOrder) do
+        if ViewModeOrder[index] == ViewMode then
+            current = index
+            break
+        end
+    end
+
+    local nextIndex = current + 1
+    if nextIndex > table.getn(ViewModeOrder) then
+        nextIndex = 1
+    end
+
+    ViewMode = ViewModeOrder[nextIndex]
+    SaveViewModePreference(ViewMode)
+    if ViewMode ~= "hover" then
+        LastCursorPosition = false
+    end
+
+    if ApplyVisualVisibility then
+        ApplyVisualVisibility(LastCursorPosition)
+    end
+    RefreshButtons()
+
+    LOG(string.format("Supreme Commander Domain E2: view mode is now \"%s\"", ViewMode))
+end
+
+ViewMode = ReadViewModePreference()
+
+-- Mouse motion is the only cheap per-frame signal the engine gives the world
+-- view, so hover mode follows the cursor through it and never polls.
+local function TrackCursor(worldView, event)
+    if ViewMode ~= "hover" or not ApplyVisualVisibility then
+        return
+    end
+
+    local screenX = event.MouseX
+    local screenY = event.MouseY
+    if not IsFiniteNumber(screenX) or not IsFiniteNumber(screenY) then
+        return
+    end
+
+    if LastCursorScreenX == screenX and LastCursorScreenY == screenY then
+        return
+    end
+    LastCursorScreenX = screenX
+    LastCursorScreenY = screenY
+
+    local position = GetWorldPosition(worldView, screenX, screenY)
+    LastCursorPosition = position or false
+    ApplyVisualVisibility(LastCursorPosition)
 end
 
 local function CancelActiveDragger()
@@ -991,6 +1227,13 @@ function ShouldConsumeWorldEvent(event)
 end
 
 function HandleWorldViewEvent(worldView, event)
+    -- Hover mode only observes the cursor: the event is never consumed, so
+    -- selection, orders and camera control keep working normally.
+    if event ~= nil and (event.Type == "MouseMotion" or event.Type == "MouseEnter") then
+        TrackCursor(worldView, event)
+        return false
+    end
+
     if not ShouldConsumeWorldEvent(event) then
         return false
     end
@@ -1074,7 +1317,7 @@ function CreateButtons(parent)
         Panel:SetWindowAlpha(0.82)
     end
     if type(Panel.SetMinimumResize) == "function" then
-        Panel:SetMinimumResize(240, PanelCollapsedHeight)
+        Panel:SetMinimumResize(PanelMinimumWidth, PanelCollapsedHeight)
     end
 
     PanelExpandedHeight = math.max(Panel.Height(), PanelMinimumHeight)
@@ -1121,8 +1364,24 @@ function CreateButtons(parent)
     DeleteButton = CreatePanelButton(client, "Delete", 2, function()
         ToggleDeleteMode()
     end)
+    ViewButton = CreatePanelButton(client, "View: all", 3, function()
+        CycleViewMode()
+    end)
+
+    -- A saved panel position from v19/v20 can be narrower than the three button
+    -- columns, and CreateWindowStd restores that width. Widen it once, so the
+    -- View button is never clipped off the panel.
+    local requiredWidth = 8 + 3 * PanelButtonWidth + 2 * PanelButtonGap + 8
+    pcall(function()
+        if Panel.Width() < requiredWidth then
+            Panel.Right:Set(Panel.Left() + requiredWidth)
+        end
+    end)
 
     RefreshButtons()
+    if ApplyVisualVisibility then
+        ApplyVisualVisibility(LastCursorPosition)
+    end
     ApplyCollapsedState()
     RenderPanel()
 end
@@ -1177,4 +1436,8 @@ function OnUIDestroyed()
     JobsSummaryText = "no scan data yet"
     DrawButton = false
     DeleteButton = false
+    ViewButton = false
+    LastCursorPosition = false
+    LastCursorScreenX = false
+    LastCursorScreenY = false
 end
