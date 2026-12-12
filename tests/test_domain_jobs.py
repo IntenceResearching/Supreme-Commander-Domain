@@ -375,6 +375,48 @@ class DomainJobsTests(unittest.TestCase):
             assert(table.getn(domainJobList(jobSnapshot())) == 0)
         """)
 
+    def test_domains_are_no_longer_capped_per_army_or_in_total(self):
+        """v21 removed MaximumDomains/MaximumDomainsPerArmy: the player decides
+        how many areas to mark, the cost simply grows with each domain."""
+        lua = self.runtime()
+        lua.execute(r"""
+            local expected = 20
+            sourceArmy = 1
+            for index = 1, expected do
+                local x = 5 + (index - 1) * 4
+                Create({ Polygon = {
+                    { x, 0, 5 }, { x + 4, 0, 5 }, { x + 4, 0, 9 }, { x, 0, 9 },
+                } })
+            end
+
+            sourceArmy = 2
+            for index = 1, expected do
+                local x = 5 + (index - 1) * 4
+                Create({ Polygon = {
+                    { x, 0, 20 }, { x + 4, 0, 20 }, { x + 4, 0, 24 }, { x, 0, 24 },
+                } })
+            end
+
+            local byArmy = { [1] = 0, [2] = 0 }
+            local upserts = 0
+            for _, event in pairs(Sync.FafBaseDomainsE2) do
+                if event.Action == "upsert" then
+                    upserts = upserts + 1
+                    local owner = event.Domain.Owner
+                    byArmy[owner] = (byArmy[owner] or 0) + 1
+                end
+            end
+
+            assert(byArmy[1] == expected,
+                "an army is no longer stopped at 16 domains")
+            assert(byArmy[2] == expected,
+                "a second army gets its own unlimited allowance")
+            assert(upserts == expected * 2)
+            for _, warning in pairs(warnings or {}) do
+                assert(string.find(warning, "creation limit", 1, true) == nil)
+            end
+        """)
+
     def test_player_started_construction_is_ignored_exactly_once(self):
         lua = self.runtime()
         lua.execute(RECT + r"""

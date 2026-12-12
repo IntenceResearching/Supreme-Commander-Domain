@@ -16,8 +16,9 @@ local RosterCycle = false
 -- engine read is amortised per pass (see the performance block below), so the
 -- mod-side cost of a domain is a handful of table lookups inside its own 1/10th
 -- of the window rather than a share of one giant frame.
-local MaximumDomains = 64
-local MaximumDomainsPerArmy = 16
+-- No cap on the number of domains: the player decides how many areas to mark.
+-- Cost stays linear in domains (one scan slice each, memoised per pass), so a
+-- careless player pays with frames, not with a hidden refusal.
 local RectangleVertexCount = 4
 local MinimumRectangleSideLength = 1
 local MinimumRectangleArea = 16
@@ -450,20 +451,6 @@ local function ReadRectangle(data)
     return polygon, math.abs(area)
 end
 
-local function CountDomains(owner)
-    local total = 0
-    local owned = 0
-
-    for _, domain in pairs(Domains) do
-        total = total + 1
-        if domain.Owner == owner then
-            owned = owned + 1
-        end
-    end
-
-    return total, owned
-end
-
 local function CountMembers(domain)
     local count = 0
     for _ in pairs(domain.Members or {}) do
@@ -778,15 +765,6 @@ function Create(data)
     local polygon, area = ReadRectangle(data)
     if not polygon or not area then
         LOG(string.format("Supreme Commander Domain E2: rejected invalid rectangle from army %d", owner))
-        return
-    end
-
-    local total, owned = CountDomains(owner)
-    if total >= MaximumDomains or owned >= MaximumDomainsPerArmy then
-        LOG(string.format(
-            "Supreme Commander Domain E2: creation limit reached (army %d)",
-            owner
-        ))
         return
     end
 
