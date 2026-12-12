@@ -187,5 +187,29 @@ class ModFingerTests(unittest.TestCase):
         self.assertIn(ROGUELIKE[0], text)
 
 
+class SingleLogInspectTests(unittest.TestCase):
+    def test_inspect_shows_the_recorded_order_and_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_log(
+                directory,
+                "game_9.log",
+                [ROGUELIKE, UNLEASHED],
+                [unit_line(1, 5, "uel0001"), unit_line(2, 6, "ual0001")],
+            )
+            log = modfinger.read_log(path)
+        text = "\n".join(modfinger.inspect(log))
+        self.assertIn("отпечаток есть: 2 модов", text)
+        self.assertIn("roguelike-mode-v31", text)
+        self.assertIn("юнитов в дампе: 2", text)
+        self.assertIn("армия 2: 1 юнит(ов)", text)
+
+    def test_inspect_says_when_the_fingerprint_is_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_log(directory, "game_10.log", [], [])
+            log = modfinger.read_log(path)
+        text = "\n".join(modfinger.inspect(log))
+        self.assertIn("отпечатка нет", text)
+
+
 if __name__ == "__main__":
     unittest.main()

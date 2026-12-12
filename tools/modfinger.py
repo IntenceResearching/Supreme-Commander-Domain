@@ -13,7 +13,8 @@
     стоит в разном порядке у клиентов.
 
 Использование:
-    python3 tools/modfinger.py game_A.log game_B.log [game_C.log] [--json]
+    python3 tools/modfinger.py game_A.log                     # самопроверка одного лога
+    python3 tools/modfinger.py game_A.log game_B.log [--json] # вердикт по двум-трём клиентам
 """
 
 import argparse
@@ -354,6 +355,40 @@ def describe(verdict):
     return lines
 
 
+def inspect(log):
+    """Самопроверка одного лога: записался ли отпечаток и что в нём."""
+    lines = ["игра {}: клиент {}".format(log["game"], log["file"])]
+    if not log["has_fingerprint"]:
+        lines.append(
+            "  отпечатка нет: мод ниже v29 либо вызов не дошёл. Проверьте, что в логе есть "
+            "строки `[SCD_MODFINGER]` и что версия мода — 29 или новее."
+        )
+    else:
+        lines.append("  отпечаток есть: {} модов в порядке загрузки".format(len(log["order"])))
+        for entry in log["order"]:
+            lines.append("    {:>2}. {} v{} ({})".format(entry["index"], entry["uid"], entry["version"], entry["location"]))
+        lines.append("  юнитов в дампе: {}".format(len(log["units"])))
+        for army in sorted({unit["army"] for unit in log["units"].values()}):
+            count = len([unit for unit in log["units"].values() if unit["army"] == army])
+            lines.append("    армия {}: {} юнит(ов)".format(army, count))
+        if log["end"]:
+            lines.append(
+                "  итог дампа: mods={} units={} h={}".format(log["end"]["mods"], log["end"]["units"], log["end"]["h"])
+            )
+        for label, state in sorted(log["states"].items()):
+            lines.append("  агрегат {}: tick={} units={} h={}".format(label, state["tick"], state["units"], state["h"]))
+    if log["desyncs"]:
+        events = ", ".join("beat {} @ {:.1f}s".format(event["beat"], event["time"]) for event in log["desyncs"])
+        lines.append("  десинки в этой игре: {}".format(events))
+    else:
+        lines.append("  десинков в логе нет")
+    lines.append(
+        "  дальше: этот лог сравнивается с логом второго клиента — "
+        "`python3 tools/modfinger.py log_A.log log_B.log`"
+    )
+    return lines
+
+
 def recipe(verdict):
     """Короткая инструкция, как воспроизвести расхождение намеренно."""
     if not verdict["order"]:
@@ -396,6 +431,11 @@ def main(argv):
     if len(games) > 1:
         print("логи из разных игр: {}".format(", ".join(sorted(games))), file=sys.stderr)
         return 2
+
+    if len(logs) == 1:
+        lines = inspect(logs[0])
+        print("\n".join(lines))
+        return 0
 
     verdict = compare(logs)
     if args.json:
