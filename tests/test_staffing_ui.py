@@ -254,7 +254,10 @@ class StaffingUiTests(unittest.TestCase):
 
             local window = Windows[1]
             assert(window.Title == "Supreme Commander Domains")
-            assert(window.PreferenceId == "supreme_commander_domain_panel")
+            -- v26 default spot: under the resource bar, right of the unit card.
+            assert(window.PreferenceId == "supreme_commander_domain_panel_v2")
+            assert(window.Left == 64 and window.Top() == 92)
+            assert(window.Right == 398)
             assert(window.windowAlpha == 0.82)
             assert(window.Pinned == true)
             assert(window.minimumResize[1] == 330)
@@ -709,6 +712,37 @@ class StaffingUiTests(unittest.TestCase):
                 if not shape.hidden then visible = visible + 1 end
             end
             assert(visible == 32, "an observer keeps the full picture")
+        """)
+
+    def test_ui_runs_under_faf_strict_globals(self):
+        """Any global read that was never declared must raise, as it does in FA.
+
+        game_28256372: `CreateVisual` read `detail` one statement before its
+        `local` line. Lupa (Lua 5.1) silently hands back nil, so every mock test
+        stayed green while FA raised "access to nonexistent global variable
+        detail" and drew nothing at all. This test installs FA's behaviour.
+        """
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "SetOverlayHidden = SetOverlayHidden"
+        )
+        lua.execute(r"""
+            setmetatable(_G, {
+                __index = function(self, key)
+                    error('access to nonexistent global variable "' .. tostring(key) .. '"')
+                end,
+            })
+
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            prototype.ProcessSync({ { Action = "upsert", Domain = {
+                Id = 1, Owner = 1, StaffCount = 0,
+                Polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} } } } })
+            prototype.CreateButtons({})
+
+            -- A visual really exists and carries the decoration detail level.
+            local drawn = 0
+            for _, shape in pairs(Shapes) do drawn = drawn + 1 end
+            assert(drawn == 16, "full detail draws 16 lines per zone, got " .. tostring(drawn))
         """)
 
     def test_domain_panel_lists_every_domain_and_keeps_its_state(self):

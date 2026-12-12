@@ -1,4 +1,3 @@
-dba7aeff2d28e212a717b489dd15fa36afe0d559d2dbbc1d2f63dc4962bec491  Supreme-Commander-Domain-E4-v16.zip
 d922b1fca1732eb69c814d599d70deba100bc81354bc58f9821eac5e7852aabf  Supreme-Commander-Domain-E4-v17.zip
 4f84534be748f42aa1ac2377f891f2762296eea21a7b6117b0ea66831888b468  Supreme-Commander-Domain-E4-v18.zip
 d1af4e52155cd258ad05cdc3bd381e9731ad22f4709475ea06e4fb198bd30cc6  Supreme-Commander-Domain-E4-v19.zip
@@ -8,3 +7,4 @@ e391cf985d0c850963ba8279125cdf3d4eeb7da38410bc6246b96934d0cc32c1  Supreme-Comman
 21271e0dbbfb8696557dbb61804551a559ee9f6711453c2451c8721dabd25174  Supreme-Commander-Domain-E4-v23.zip
 dca1fd973dcbbac57d2fa0d4f648e484bccc2170578878f87ffffeb23983f05b  Supreme-Commander-Domain-E4-v24.zip
 54eccf1dbdd5d7c4150de557f3f5bc5f2061b654c7be8840499dfbfae0d6b1c9  Supreme-Commander-Domain-E4-v25.zip
+b595c811e7404211310c73eae4dc71e22e047ee5802ca85302790da280bfb9be  Supreme-Commander-Domain-E4-v26.zip

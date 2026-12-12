@@ -73,11 +73,16 @@ local LastCursorScreenY = false
 -- must re-apply the current mode to the shapes it just created.
 local ApplyVisualVisibility = false
 
-local PanelPreferenceId = "supreme_commander_domain_panel"
-local PanelDefaultLeft = 10
-local PanelDefaultTop = 200
-local PanelDefaultRight = 344
-local PanelDefaultBottom = 540
+-- v26 default position (user's suggestion in game_28256372): the panel opens
+-- just under the resource bar and to the right of the left-hand unit card, so
+-- it does not sit on top of the selected-units column. The preference id gains
+-- a suffix because a stored v19-v25 position would otherwise win over the new
+-- default; the panel stays freely draggable and remembers where it is put.
+local PanelPreferenceId = "supreme_commander_domain_panel_v2"
+local PanelDefaultLeft = 64
+local PanelDefaultTop = 92
+local PanelDefaultRight = 398
+local PanelDefaultBottom = 432
 local PanelRowHeight = 15
 local PanelRowFontSize = 11
 local PanelRowLimit = 32
@@ -569,7 +574,7 @@ local function CreateVisual(domain)
         Owner = domain.Owner,
         Polygon = CopyPolygon(domain.Polygon),
         Colors = colors,
-        Detail = detail,
+        Detail = false,
         Highlighted = false,
         Hidden = false,
     }
@@ -577,6 +582,10 @@ local function CreateVisual(domain)
 
     -- The detail level is chosen after registering the domain, so the limit
     -- counts this zone too and the Nth zone is the one that gets cheaper.
+    -- v26: this used to be read one statement *before* its `local` line, and
+    -- FA's strict globals turned that read into "access to nonexistent global
+    -- variable detail": CreateVisual aborted, so borders and beacons were never
+    -- drawn at all (game_28256372). Assign the field after the declaration.
     local detail = GetDetailLevel()
     visual.Detail = detail
 
