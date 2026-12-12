@@ -273,15 +273,256 @@ class DemolitionAndQueueTests(unittest.TestCase):
             assert(jobMetrics().FactoryQueuesCaptured == 1)
         """)
 
+    def test_self_destruct_suppresses_rebuild_even_without_our_hook(self):
+        """Ctrl+K must not depend on the SimCallbacks hook having been installed.
+
+        In game the hook can be a no-op (callbacks not defined yet when the mod
+        hook runs, a filtered selection, a mod that replaced the callback). The
+        engine flag FAF sets for its own countdown is left on the unit, so the
+        vanished structure still proves the intent.
+        """
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            tower = makeStructure({ 15, 0, 15 }, {})
+            engineer = makeJobEngineer({ 12, 0, 12 })
+            ArmyBrains[1].Structures = { tower }
+            ArmyBrains[1].Engineers = { engineer }
+            RosterTick()
+
+            -- No MarkOwnerSelfDestruct call at all: only what FAF itself does.
+            tower.SelfDestructThread = true
+            RosterTick()
+            assert(jobMetrics().RebuildCreated == 0)
+
+            tower.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+
+            local metrics = jobMetrics()
+            assert(metrics.RebuildCreated == 0, "engine self-destruct flag must suffice")
+            assert(metrics.OwnerDemolitions == 1)
+            assert(metrics.OwnerDemolitionsSelfDestruct == 1)
+            assert(table.getn(buildCalls) == 0)
+        """)
+
+    def test_owner_reclaim_is_detected_from_the_reclaimer(self):
+        """A reclaim must not depend on the OnReclaimed callback either.
+
+        FAF keeps no flag on the reclaimed structure, but the reclaimer holds it
+        in `EntityBeingReclaimed`, so the per-scan pass over our own engineers
+        records the intent before the structure is gone.
+        """
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            tower = makeStructure({ 15, 0, 15 }, {})
+            engineer = makeJobEngineer({ 12, 0, 12 })
+            ArmyBrains[1].Structures = { tower }
+            ArmyBrains[1].Engineers = { engineer }
+            RosterTick()
+
+            -- The player orders the reclaim: FAF sets the unit state on the
+            -- engineer and the target on the reclaimer.
+            engineer.States.Reclaiming = true
+            engineer.EntityBeingReclaimed = tower
+            RosterTick()   -- the watch records the owner intent
+
+            -- The structure dies from the reclaim. No callback is fired here on
+            -- purpose: the record must already exist.
+            tower.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+
+            local metrics = jobMetrics()
+            assert(metrics.RebuildCreated == 0, "an owner reclaim must not be rebuilt")
+            assert(metrics.OwnerDemolitionsReclaim == 1)
+            assert(table.getn(buildCalls) == 0)
+        """)
+
+    def test_stopped_reclaim_expires_so_a_later_loss_is_rebuilt(self):
+        """A reclaim order can be cancelled again; the veto must not outlive it.
+
+        Otherwise a building the owner started reclaiming and then left alone
+        would never be rebuilt after an enemy destroyed it.
+        """
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            tower = makeStructure({ 15, 0, 15 }, {})
+            local engineer = makeJobEngineer({ 12, 0, 12 })
+            ArmyBrains[1].Structures = { tower }
+            ArmyBrains[1].Engineers = { engineer }
+            RosterTick()
+
+            engineer.States.Reclaiming = true
+            engineer.EntityBeingReclaimed = tower
+            RosterTick()   -- the watch records the intent
+
+            -- The player cancels the reclaim and the engineer idles elsewhere.
+            engineer.States.Reclaiming = false
+            engineer.EntityBeingReclaimed = false
+            for _ = 1, 4 do
+                RosterTick()
+            end
+
+            -- Now an enemy destroys the tower: an ordinary loss, so it is rebuilt.
+            tower.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            assert(jobMetrics().RebuildCreated == 1,
+                "a cancelled reclaim must not blacklist the building")
+        """)
+
+    def test_demolition_drops_the_pending_rebuild_of_that_cell(self):
+        """A demolition must also clear the queue for that cell, not only a job.
+
+        With the rebuild slots full the entry waits in PendingRebuilds and would
+        otherwise be promoted a few seconds later - the "still in the recovery
+        list" symptom the owner sees after Ctrl+K on a building that was queued
+        for rebuild.
+        """
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            -- 13 finished structures against 8 rebuild slots: the backlog fills.
+            for index = 1, 13 do
+                table.insert(ArmyBrains[1].Structures, makeStructure({ 9 + index, 0, 12 }, {}))
+            end
+            RosterTick()
+            assert(jobMetrics().RebuildCreated == 0)
+
+            -- An enemy wipes the row: some jobs, some queued entries.
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            local queued = jobSnapshot().Domains["1"].PendingRebuilds
+            assert(queued > 0, "expected a rebuild backlog, got " .. tostring(queued))
+
+            -- Rebuild one queued cell by hand and Ctrl+K it. The cell is tracked
+            -- by the domain, so the demolition path sees this structure.
+            local cell = nil
+            for x = 10, 22 do
+                local hasJob = false
+                for _, job in pairs(jobSnapshot().Domains["1"].Jobs) do
+                    if math.abs(job.Pos[1] - x) < 0.01 and math.abs(job.Pos[3] - 12) < 0.01 then
+                        hasJob = true
+                    end
+                end
+                if not hasJob and cell == nil then cell = { x, 0, 12 } end
+            end
+            assert(cell ~= nil, "no queued cell found")
+
+            local rebuilt = makeStructure(cell, {})
+            table.insert(ArmyBrains[1].Structures, rebuilt)
+            RosterTick()   -- the domain now tracks the new building
+
+            MarkOwnerSelfDestruct({ rebuilt })
+            rebuilt.SelfDestructThread = true
+            rebuilt.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+
+            assert(jobMetrics().OwnerDemolitions == 1)
+            local afterQueue = jobSnapshot().Domains["1"].PendingRebuilds
+            assert(afterQueue <= queued,
+                "the queued rebuild for the demolished cell must be dropped, " ..
+                tostring(queued) .. " -> " .. tostring(afterQueue))
+
+            -- And it must stay quiet: no job may appear on that cell later.
+            RosterTick()
+            RosterTick()
+            for _, job in pairs(jobSnapshot().Domains["1"].Jobs) do
+                assert(math.abs(job.Pos[1] - cell[1]) > 0.01 or math.abs(job.Pos[3] - cell[3]) > 0.01,
+                    "a rebuild job reappeared on the owner-demolished cell")
+            end
+        """)
+
+    def test_demolition_closes_the_rebuild_job_already_in_the_list(self):
+        """The recovery list is the jobs themselves: the job must be closed.
+
+        Regression for "Ctrl+K does not cancel and it still keeps the building in
+        the list": a rebuild job that already placed a foundation stayed in the
+        list forever once the owner destroyed that foundation, because the
+        intent record only stopped new builds, it never closed the job.
+        """
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            local wall = makeStructure({ 15, 0, 15 }, { Bp = "urb5101" })
+            local engineer = makeJobEngineer({ 12, 0, 12 })
+            ArmyBrains[1].Structures = { wall }
+            ArmyBrains[1].Engineers = { engineer }
+            RosterTick()
+
+            -- Enemy destroys the wall: a rebuild job is created and builds.
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            assert(jobMetrics().RebuildCreated == 1)
+            assert(table.getn(buildCalls) == 1)
+
+            -- The foundation our engineer placed is standing under construction.
+            local foundation = makeStructure(
+                { 15, 0, 15 }, { Bp = "urb5101", Built = true, Progress = 0.3 }
+            )
+            ArmyBrains[1].Structures = { foundation }
+            RosterTick()
+
+            -- The owner Ctrl+K's it.
+            MarkOwnerSelfDestruct({ foundation })
+            foundation.SelfDestructThread = true
+            foundation.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+
+            assert(jobMetrics().OwnerDemolitions == 1)
+            assert(jobMetrics().Closed >= 1, "the rebuild job must be closed, not left idle")
+
+            -- And it stays gone: no resurrection, no new build order.
+            for _ = 1, 4 do
+                RosterTick()
+                assert(table.getn(domainJobList(jobSnapshot())) == 0,
+                    "an owner-demolished rebuild must leave the recovery list")
+            end
+            assert(table.getn(buildCalls) == 1, "no replacement foundation may be ordered")
+        """)
+
+    def test_a_new_building_on_the_cell_makes_a_later_loss_rebuildable(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            first = makeStructure({ 15, 0, 15 }, {})
+            ArmyBrains[1].Structures = { first }
+            RosterTick()
+
+            MarkOwnerSelfDestruct({ first })
+            first.SelfDestructThread = true
+            first.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            assert(jobMetrics().RebuildCreated == 0)
+
+            -- The player rebuilds the cell by hand; that building is a normal
+            -- structure again, so losing it to an enemy must be rebuilt.
+            second = makeStructure({ 15, 0, 15 }, {})
+            ArmyBrains[1].Structures = { second }
+            RosterTick()
+
+            second.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            assert(jobMetrics().RebuildCreated == 1,
+                "the demolition record must not blacklist the cell forever")
+        """)
+
     def test_scan_guards_for_e5_e6_are_present(self):
         source = (Path(__file__).resolve().parents[1]
                   / "lua/sim/domain_visual_prototype.lua").read_text()
         self.assertIn("MarkOwnerSelfDestruct", source)
         self.assertIn("Unit:AddUnitCallback", source)          # documented wire-up
         self.assertIn('"OnReclaimed"', source)
-        self.assertIn("if Approval.Consume(rec.EntityId) then", source)
         self.assertIn("Approval.RestoreQueue(domain, job, job.Target)", source)
         self.assertIn("AddUnitCallback", source)
+        # E5 detection is deliberately redundant: intent by entity, intent by
+        # cell, and the engine's own self-destruct flag.
+        self.assertIn("local demolitionReason = Approval.Consume(rec.EntityId)", source)
+        self.assertIn("demolitionReason = Approval.CheckPosition(position)", source)
+        self.assertIn("ScanMemory.IsSelfDestructing(unit)", source)
+        self.assertIn("ScanMemory.DropPendingRebuild(domain, position)", source)
+        self.assertIn("Approval.ScanOwnerReclaims(domain.Owner)", source)
 
         hook = (Path(__file__).resolve().parents[1]
                 / "hook/lua/SimCallbacks.lua").read_text()

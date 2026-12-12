@@ -184,6 +184,46 @@ UI-модуля: FA отдаёт из `import()` пустую таблицу д�
 `description` дополнено одним предложением про отпечаток (1959 символа), `author` без
 изменений.
 
+## 3n. Релиз v31 (2026-12-12): снос владельцем снимает здание с восстановления
+
+`uid = supreme_commander_domain_31`, `version = 31`. Функциональность не менялась,
+кроме одного правила E5: здание, снесённое самим владельцем, не должно ни
+перестраиваться, ни оставаться в списке на восстановление.
+
+Что добавлено в `Approval` (все таблицы ограничены по размеру и по времени):
+
+- `Positions`/`PositionTicks` — намерение, записанное по клетке, а не только по
+  `EntityId`: список восстановления ключуется клеткой, а у исчезнувшего здания
+  объекта уже нет. TTL 240 тиков (~20 минут при 5-секундном скане);
+- `Cancelled`/`CancelledTicks` — второй Ctrl+K отменяет отсчёт, и записанная
+  отмена перебивает движковую метку: после отмены обычная потеря перестраивается;
+- `ScanOwnerReclaims(owner)` — у цели реклейма FAF не ставит никакого флага, зато
+  реклеймер держит её в `EntityBeingReclaimed`; проход по `GetListOfUnits(categories.ENGINEER, false)`
+  владельца раз в скан записывает намерение. Метка реклейма живёт
+  `ReclaimTicks = 4` прохода и обновляется, пока реклейм идёт, поэтому
+  отменённый реклейм не блокирует перестройку;
+- третий, независимый от нашего хука источник — `unit.SelfDestructThread`
+  (FAF `lua/selfdestruct.lua` оставляет его на умершем юните).
+
+Ветка исчезновения структуры пробует источники по очереди
+(`Consume` → `CheckPosition` → `SelfDestructThread`) и при срабатывании чистит
+журнал архитектора, выбрасывает `PendingRebuilds` этой клетки, **закрывает уже
+созданную задачу** (`ScanMemory.CloseRebuildAt` → `FinishJob(..., "owner demolition", true)`,
+воркеры освобождаются) и пишет строку
+`E5: rebuild suppressed for owner-demolished <bp> at (x, z) in domain N (<reason>, source <intent|cell|thread>, dropped N queued, closed M jobs)`.
+Метрики: `OwnerDemolitions`, `OwnerDemolitionsSelfDestruct`,
+`OwnerDemolitionsReclaim`. Живая структура на той же клетке снимает запись
+(`Approval.ClearPosition`), так что новое здание владельца снова перестраивается
+после обычной потери.
+
+Две новые вспомогательные функции живут на `ScanMemory`
+(`IsSelfDestructing`, `DropPendingRebuild`, `CloseRebuildAt`), потому что скан
+уже упирался в лимит 32 upvalue Lua 5.0 — это закреплено
+`tests/test_lua50_upvalues.py`. Регрессии: `tests/test_demolition_and_queue.py`
+(+6 тестов: снос без хука, реклейм из `EntityBeingReclaimed`, закрытие активной
+задачи, выброс очереди, истечение отменённого реклейма, новое здание на клетке).
+Всего 161 тест.
+
 ## 3m. Релиз v30 (2026-12-12) и второй мод
 
 `uid = supreme_commander_domain_30`, `version = 30`. Отпечаток вынесен из игрового

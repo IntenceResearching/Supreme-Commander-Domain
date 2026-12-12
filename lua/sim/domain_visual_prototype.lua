@@ -2382,6 +2382,8 @@ local JobsMetrics = {
     AbandonedAdopted = 0,
     DroughtCapRaises = 0,
     OwnerDemolitions = 0,      -- E5: rebuilds suppressed by owner intent
+    OwnerDemolitionsSelfDestruct = 0,   -- E5 breakdown: Ctrl+K / self-destruct
+    OwnerDemolitionsReclaim = 0,        -- E5 breakdown: own army reclaimed it
     FactoryQueuesCaptured = 0, -- E6: factory queues snapshotted
     FactoryQueuesRestored = 0, -- E6: queues reissued after a rebuild
     FactoryOrdersRestored = 0, -- E6: production orders reissued in total
@@ -2480,6 +2482,20 @@ function ScanMemory.WasCompleted(domain, pKey)
         and domain.CompletedPositions[pKey] == true
 end
 
+-- Engine truth for Ctrl+K, independent of our hook: FAF's lua/selfdestruct.lua
+-- sets `unit.SelfDestructThread` the moment the countdown starts and leaves it
+-- set when the unit dies, so a vanished structure still carries the evidence.
+function ScanMemory.IsSelfDestructing(unit)
+    if unit == nil then
+        return false
+    end
+
+    local ok, thread = pcall(function()
+        return unit.SelfDestructThread
+    end)
+    return ok and thread ~= nil and thread ~= false
+end
+
 function ScanMemory.ExplainUnfinished(domain, rec, pKey)
     if (domain.UnfinishedVanishLogs or 0) >= 5 then
         return
@@ -2572,11 +2588,29 @@ end
 -- Repeat cannot be captured: only UserUnit (UI) has IsRepeatQueue, so a restored
 -- factory never pretends to know the old repeat state.
 local Approval = {
-    Cap = 256,              -- veto entries (owner-approved demolition)
-    Ticks = 600,            -- a veto older than 60 s is dropped
+    Cap = 256,              -- veto entries (owner-approved demolition), by EntityId
+    Ticks = 600,            -- an entity veto older than 60 s is dropped
+    -- A reclaim can be stopped again (the player cancels the order). Its record
+    -- is refreshed by every scan pass while the reclaim runs, so it only has to
+    -- outlive a pass or two - keeping it for a minute could suppress the rebuild
+    -- of a building the owner stopped reclaiming and an enemy then destroyed.
+    ReclaimTicks = 4,
     LogLimit = 5,
     Logs = 0,
     Entries = {},
+    -- The rebuild list is keyed by CELL, so a demolition must be keyed by cell
+    -- too: an entity id alone cannot cancel a pending rebuild entry, and a
+    -- structure that is gone takes its entity id with it.
+    PositionCap = 512,
+    PositionTicks = 240,    -- ~20 minutes at the 5 s scan cadence
+    Positions = {},
+    -- A second Ctrl+K cancels the countdown. FAF clears `SelfDestructThread` in
+    -- that case, but the engine truth must never override an explicit cancel, so
+    -- the cancel is remembered per EntityId until the unit dies or the record
+    -- expires.
+    Cancelled = {},
+    CancelledTicks = 12,    -- one scan pass is enough; kept shorter than Ticks
+
     QueueCap = 32,          -- production orders remembered per factory
     QueueEntries = {},
     QueueCount = 0,
@@ -2621,40 +2655,271 @@ function Approval.Record(unit, reason)
         end
     end
 
-    Approval.Entries[key] = { Tick = JobsTickCounter, Reason = reason }
+    Approval.Entries[key] = {
+        Tick = JobsTickCounter,
+        Reason = reason,
+        Ticks = (reason == "owner reclaim") and Approval.ReclaimTicks or Approval.Ticks,
+    }
+    -- The same intent is recorded per cell: that is the record a pending
+    -- rebuild entry is matched against, and it survives the unit object.
+    Approval.RecordPosition(Approval.PositionOf(unit), reason, key)
     return true
 end
 
 function Approval.Clear(unit)
     local key = Approval.Key(unit)
-    if key and Approval.Entries[key] ~= nil then
-        Approval.Entries[key] = nil
-        return true
+    if not key then
+        return false
     end
 
-    return false
+    local entry = Approval.Entries[key]
+    if entry == nil then
+        return false
+    end
+
+    Approval.Entries[key] = nil
+    Approval.DropPosition(Approval.PositionOf(unit))
+    if entry.Reason == "self-destruct" then
+        -- FAF cleared the countdown: the next loss of this unit is an accident.
+        Approval.RecordCancel(unit)
+    end
+
+    return true
 end
 
+-- Returns the recorded reason ("self-destruct" / "owner reclaim") or false.
 function Approval.Consume(entityId)
     if type(entityId) ~= "number" then
         return false
     end
 
-    if Approval.Entries[entityId] == nil then
+    local entry = Approval.Entries[entityId]
+    if entry == nil then
         return false
     end
 
     Approval.Entries[entityId] = nil
+    return entry.Reason or "owner demolition"
+end
+
+function Approval.RecordCancel(unit)
+    local key = Approval.Key(unit)
+    if not key then
+        return false
+    end
+
+    Approval.Cancelled[key] = JobsTickCounter
     return true
+end
+
+--- True when the owner cancelled a running self-destruct; the record is consumed
+--- by the vanished-structure check so it cannot suppress a later, real loss.
+function Approval.WasCancelled(entityId)
+    if type(entityId) ~= "number" then
+        return false
+    end
+
+    if Approval.Cancelled[entityId] == nil then
+        return false
+    end
+
+    Approval.Cancelled[entityId] = nil
+    return true
+end
+
+-- Unit:GetPosition() may throw for a unit that is already dying, so every read
+-- goes through pcall and a missing position simply means "nothing to key on".
+function Approval.PositionOf(unit)
+    if unit == nil then
+        return false
+    end
+
+    local ok, position = pcall(function()
+        return unit:GetPosition()
+    end)
+    if not ok or type(position) ~= "table" then
+        return false
+    end
+
+    local x, z = position[1], position[3]
+    if type(x) ~= "number" or type(z) ~= "number" then
+        return false
+    end
+
+    return { x, 0, z }
+end
+
+function Approval.RecordPosition(position, reason, entityId)
+    if type(position) ~= "table" then
+        return false
+    end
+
+    local key = PositionKey(position)
+    if Approval.Positions[key] == nil then
+        local count = 0
+        for _ in pairs(Approval.Positions) do
+            count = count + 1
+        end
+        if count >= Approval.PositionCap then
+            local oldestKey, oldestTick = false, false
+            for id, entry in pairs(Approval.Positions) do
+                if not oldestTick or entry.Tick < oldestTick then
+                    oldestKey, oldestTick = id, entry.Tick
+                end
+            end
+            if oldestKey then
+                Approval.Positions[oldestKey] = nil
+            end
+        end
+    end
+
+    Approval.Positions[key] = {
+        Tick = JobsTickCounter,
+        Reason = reason,
+        EntityId = entityId,
+        Ticks = (reason == "owner reclaim") and Approval.ReclaimTicks or Approval.PositionTicks,
+    }
+    return true
+end
+
+--- Demolition reason recorded for this cell, or false. An expired record is
+--- dropped on read, so a cell cannot stay blacklisted by accident.
+function Approval.CheckPosition(position)
+    if type(position) ~= "table" then
+        return false
+    end
+
+    local key = PositionKey(position)
+    local entry = Approval.Positions[key]
+    if entry == nil then
+        return false
+    end
+    if JobsTickCounter - entry.Tick > (entry.Ticks or Approval.PositionTicks) then
+        Approval.Positions[key] = nil
+        return false
+    end
+
+    return entry.Reason or "owner demolition"
+end
+
+--- Drops the record for this cell unconditionally (explicit cancel).
+function Approval.DropPosition(position)
+    if type(position) ~= "table" then
+        return false
+    end
+
+    local key = PositionKey(position)
+    if Approval.Positions[key] == nil then
+        return false
+    end
+
+    Approval.Positions[key] = nil
+    return true
+end
+
+--- Drops the record when ANOTHER structure occupies the cell: the owner rebuilt
+--- there, so a later loss of that building is an ordinary loss again.
+function Approval.ClearPosition(position, entityId)
+    if type(position) ~= "table" then
+        return false
+    end
+
+    local key = PositionKey(position)
+    local entry = Approval.Positions[key]
+    if entry == nil then
+        return false
+    end
+    if entityId ~= nil and entry.EntityId == entityId then
+        return false
+    end
+
+    Approval.Positions[key] = nil
+    return true
+end
+
+function Approval.PruneCancelled()
+    for key, tick in pairs(Approval.Cancelled) do
+        if JobsTickCounter - tick > Approval.CancelledTicks then
+            Approval.Cancelled[key] = nil
+        end
+    end
+end
+
+function Approval.PrunePositions()
+    for key, entry in pairs(Approval.Positions) do
+        if JobsTickCounter - entry.Tick > (entry.Ticks or Approval.PositionTicks) then
+            Approval.Positions[key] = nil
+        end
+    end
+end
+
+-- FAF keeps NO flag on a structure that is being reclaimed; the reclaimer holds
+-- it in `EntityBeingReclaimed` (lua/sim/Unit.lua, OnStartReclaim). One pass over
+-- the owner's engineers per scan therefore catches an owner reclaim even if the
+-- per-unit callback never fires.
+function Approval.ScanOwnerReclaims(owner)
+    if Memo ~= false then
+        if Memo.ReclaimScanOwner == owner then
+            return
+        end
+        Memo.ReclaimScanOwner = owner
+    end
+
+    local brains = ArmyBrains
+    if type(brains) ~= "table" or type(brains[owner]) ~= "table" then
+        return
+    end
+
+    local brain = brains[owner]
+    if not IsEngineFunction(brain.GetListOfUnits) or categories == nil or categories.ENGINEER == nil then
+        return
+    end
+
+    local ok, engineers = pcall(function()
+        return brain:GetListOfUnits(categories.ENGINEER, false)
+    end)
+    if not ok or type(engineers) ~= "table" then
+        return
+    end
+
+    for _, engineer in pairs(engineers) do
+        local target = false
+        local readOk = pcall(function()
+            if IsEntity(engineer) and not engineer.Dead and engineer.Army == owner
+                and IsEngineFunction(engineer.IsUnitState)
+                and engineer:IsUnitState("Reclaiming")
+            then
+                target = engineer.EntityBeingReclaimed
+            end
+        end)
+        if readOk and type(target) == "table" then
+            local ownTarget = false
+            pcall(function()
+                ownTarget = target.Army == owner and IsEntity(target) and not target.Dead
+            end)
+            if ownTarget then
+                Approval.Record(target, "owner reclaim")
+            end
+        end
+    end
 end
 
 -- A self-destruct mark is only valid while FAF's five second countdown runs: the
 -- unit dies inside that window, so a marked structure that is still alive on a
 -- later pass (cancelled, or filtered out of the selection by FAF) must lose the
--- mark instead of vetoing an unrelated rebuild later.
+-- mark instead of vetoing an unrelated rebuild later. A reclaim mark has no
+-- thread on the structure, so it stays until the structure disappears.
 function Approval.Validate(unit)
     local key = Approval.Key(unit)
-    if not key or Approval.Entries[key] == nil then
+    if not key then
+        return
+    end
+
+    local entry = Approval.Entries[key]
+    if entry == nil then
+        return
+    end
+    if entry.Reason ~= "self-destruct" then
         return
     end
 
@@ -2668,7 +2933,7 @@ end
 
 function Approval.Prune()
     for id, entry in pairs(Approval.Entries) do
-        if JobsTickCounter - entry.Tick > Approval.Ticks then
+        if JobsTickCounter - entry.Tick > (entry.Ticks or Approval.Ticks) then
             Approval.Entries[id] = nil
         end
     end
@@ -2939,6 +3204,35 @@ local function DomainPendingRebuilds(domain)
     end
 
     return domain.PendingRebuilds
+end
+
+-- A demolition must also clear the backlog: a pending rebuild entry for that cell
+-- would otherwise promote into a rebuild job a few seconds after the owner
+-- destroyed the structure on purpose. Lives on ScanMemory so the scanner keeps
+-- its Lua 5.0 upvalue budget (see VAULT.md, v24).
+function ScanMemory.DropPendingRebuild(domain, position)
+    local pending = DomainPendingRebuilds(domain)
+    if table.getn(pending) == 0 then
+        return 0
+    end
+
+    local key = PositionKey(position)
+    local kept = {}
+    local dropped = 0
+    for index = 1, table.getn(pending) do
+        local item = pending[index]
+        if PositionKey(item.Pos) == key then
+            dropped = dropped + 1
+        else
+            table.insert(kept, item)
+        end
+    end
+
+    if dropped > 0 then
+        domain.PendingRebuilds = kept
+        JobsDirty = true
+    end
+    return dropped
 end
 
 local function IsRebuildJobCompletingNow(domain, job)
@@ -4413,8 +4707,10 @@ local function DrainPendingRebuilds(domain, seenCompletedByKey)
         local jobs = DomainJobs(domain)
         if (seenCompletedByKey and seenCompletedByKey[posKey] ~= nil)
             or jobs[item.Key] ~= nil
+            or Approval.CheckPosition(item.Pos)
         then
-            -- Already rebuilt or already promoted.
+            -- Already rebuilt, already promoted, or demolished on purpose by the
+            -- owner (the entry is dropped, not kept for later).
         else
             local created = CreateJob(
                 domain,
@@ -4700,6 +4996,9 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
                 and IsInsideBounds(domain, pos, DomainEdgeMargin)
             then
                 local rec = {
+                    -- Kept so the vanished-structure pass can still ask the unit
+                    -- itself for engine truth (SelfDestructThread).
+                    Unit = unit,
                     Pos = { pos[1], pos[2], pos[3] },
                     Bp = snapshot.Bp,
                     Hp = snapshot.Hp,
@@ -4714,6 +5013,9 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
 
                 Approval.EnsureReclaimVeto(unit)
                 Approval.Validate(unit)
+                -- Another structure standing here means the owner rebuilt the
+                -- cell: the demolition record has done its job.
+                Approval.ClearPosition(rec.Pos, rec.EntityId)
                 Approval.CaptureQueue(domain, unit, rec)
 
                 seen[unit] = rec
@@ -4795,21 +5097,51 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
                 and buildingAtSpot.Rec.Bp
                 and BlueprintUpgradesFrom(buildingAtSpot.Rec.Bp, rec.Bp))
 
-        if Approval.Consume(rec.EntityId) then
+        -- Three independent sources, so a broken callback cannot resurrect a
+        -- building the owner destroyed on purpose: the intent recorded when the
+        -- click happened, the same intent keyed by cell, and the engine's own
+        -- self-destruct countdown flag left on the vanished unit.
+        local demolitionReason = Approval.Consume(rec.EntityId)
+        local demolitionSource = "intent"
+        if not demolitionReason then
+            demolitionReason = Approval.CheckPosition(position)
+            demolitionSource = "cell"
+        end
+        if not demolitionReason and not Approval.WasCancelled(rec.EntityId)
+            and ScanMemory.IsSelfDestructing(rec.Unit)
+        then
+            demolitionReason = "self-destruct"
+            demolitionSource = "thread"
+            Approval.RecordPosition(position, "self-destruct", rec.EntityId)
+        end
+
+        if demolitionReason then
             -- E5 hard rule: the owner destroyed this structure on purpose
             -- (Ctrl+K countdown completed, or its own army reclaimed the live
-            -- building). It is not an accident, so it must not come back.
+            -- building). It is not an accident, so it must not come back - and
+            -- neither must a queued rebuild for this cell.
             ForgetModBuild(position)
             Approval.ForgetQueue(position)
+            local droppedPending = ScanMemory.DropPendingRebuild(domain, position)
+            local closedJobs = ScanMemory.CloseRebuildAt(domain, pKey)
             JobsMetrics.OwnerDemolitions = JobsMetrics.OwnerDemolitions + 1
+            if demolitionReason == "owner reclaim" then
+                JobsMetrics.OwnerDemolitionsReclaim = JobsMetrics.OwnerDemolitionsReclaim + 1
+            else
+                JobsMetrics.OwnerDemolitionsSelfDestruct = JobsMetrics.OwnerDemolitionsSelfDestruct + 1
+            end
             if Approval.Logs < Approval.LogLimit then
                 Approval.Logs = Approval.Logs + 1
                 LOG(string.format(
-                    "Supreme Commander Domain E5: rebuild suppressed for owner-demolished %s at (%.1f, %.1f) in domain %d",
+                    "Supreme Commander Domain E5: rebuild suppressed for owner-demolished %s at (%.1f, %.1f) in domain %d (%s, source %s, dropped %d queued, closed %d jobs)",
                     tostring(rec.Bp or "structure"),
                     position[1],
                     position[3],
-                    domain.Id
+                    domain.Id,
+                    tostring(demolitionReason),
+                    tostring(demolitionSource),
+                    droppedPending,
+                    closedJobs
                 ))
             end
         elseif not peacefulUpgrade then
@@ -5121,6 +5453,10 @@ end
 -- structure per pass, shared by every domain), then the strictly budgeted job
 -- state machine in deterministic REBUILD -> ASSIST -> REPAIR order.
 local function ProcessDomainJobsCycle(domain)
+    -- Owner reclaims are detected from the reclaimer side before the snapshot is
+    -- taken, so a structure that dies between two scans is already marked.
+    Approval.ScanOwnerReclaims(domain.Owner)
+
     local structures = CollectOwnerStructures(domain.Owner)
     local candidates = CollectDomainStructureCandidates(domain, structures)
 
@@ -5233,6 +5569,8 @@ end
 local function BeginRosterCycle()
     JobsTickCounter = JobsTickCounter + 1
     Approval.Prune()
+    Approval.PrunePositions()
+    Approval.PruneCancelled()
     local domains = CollectDomainList()
 
     return {
@@ -5296,6 +5634,8 @@ function JobsTick()
     local opened = MemoOpen()
     JobsTickCounter = JobsTickCounter + 1
     Approval.Prune()
+    Approval.PrunePositions()
+    Approval.PruneCancelled()
     if next(Domains) ~= nil then
         local domains = CollectDomainList()
         for index = 1, table.getn(domains) do
@@ -5441,6 +5781,30 @@ function ReleaseDomainJobs(domain)
     end
     domain.JobWorkersCount = 0
     JobsDirty = true
+end
+
+-- E5: an owner demolition must also drop the rebuild job already standing in
+-- the recovery list for that cell. The intent record stops the job from placing
+-- a new foundation, so without this it would sit in the list forever - exactly
+-- the "still holds it in the list to restore" the player sees after Ctrl+K.
+function ScanMemory.CloseRebuildAt(domain, key)
+    local jobs = DomainJobs(domain)
+    if next(jobs) == nil then
+        return 0
+    end
+
+    local doomed = {}
+    for _, job in pairs(jobs) do
+        if job.Kind == "rebuild" and PositionKey(job.Pos) == key then
+            table.insert(doomed, job)
+        end
+    end
+
+    for index = 1, table.getn(doomed) do
+        FinishJob(domain, doomed[index], "owner demolition", true)
+    end
+
+    return table.getn(doomed)
 end
 
 function GetJobsMetrics()
