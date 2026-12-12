@@ -167,8 +167,8 @@ class VerdictTests(unittest.TestCase):
         def finger(uid_order, hp):
             lines = []
             for index, (uid, version, location) in enumerate(uid_order, 1):
-                lines.append("[SCD_MODFINGER] order {} {} v{} {}".format(index, uid, version, location))
-            lines.append("[SCD_MODFINGER] order-total n={} h=1".format(len(uid_order)))
+                lines.append("[DESYNC_PROBE] order {} {} v{} {}".format(index, uid, version, location))
+            lines.append("[DESYNC_PROBE] order-total n={} h=1".format(len(uid_order)))
             lines.append(
                 "info: Hooked /units/uaa0310/uaa0310_unit.bp with "
                 "/mods/roguelikemode/hook/units/uaa0310/uaa0310_unit.bp"
@@ -178,7 +178,7 @@ class VerdictTests(unittest.TestCase):
                 "/mods/blackopsfaf-unleashed/hook/units/uaa0310/uaa0310_unit.bp"
             )
             lines.append(
-                "[SCD_MODFINGER] unit a=1 id=42 bp=uaa0310 hp={} m=500 e=5000 bt=60 sh=0".format(hp)
+                "[DESYNC_PROBE] unit a=1 id=42 bp=uaa0310 hp={} m=500 e=5000 bt=60 sh=0".format(hp)
             )
             lines.append("warning: Desync at beat 1 tick 0.2")
             return lines
@@ -195,7 +195,7 @@ class VerdictTests(unittest.TestCase):
         self.assertIn("состояние юнитов РАЗОШЛОСЬ", out)
         self.assertIn("hp 10000≠9500", out)
         # виновник доказан отпечатком, а не только строками Hooked
-        self.assertIn("отпечаток [SCD_MODFINGER] + строки Hooked", out)
+        self.assertIn("отпечаток [DESYNC_PROBE] + строки Hooked", out)
 
     def test_missing_file_and_mixed_games_are_rejected(self):
         first = write_log(self.path("game_800.log"))

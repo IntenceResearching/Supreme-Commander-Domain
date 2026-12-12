@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Определяет виновника десинка по отпечаткам клиентов (`[SCD_MODFINGER]`).
+"""Определяет виновника десинка по отпечаткам клиентов (`[DESYNC_PROBE]`).
 
-Отпечаток пишет отдельный пассивный мод `desync-probe/` (lua/sim/desync_probe.lua;
-те же строки писал наш мод v29): порядок загрузки
-сим-модов и состояние каждого юнита на старте. Два лога одной игры сравниваются
+Отпечаток пишет отдельный пассивный мод Desync Probe (`desync-probe/`): порядок
+загрузки сим-модов и состояние каждого юнита на старте. Логи старых версий
+игрового мода (тег `[SCD_MODFINGER]`) читаются тем же кодом — старый тег
+приводится к текущему при чтении. Два лога одной игры сравниваются
 строка в строку, поэтому вместо рассуждений получается конкретика:
 
   * на какой позиции порядок модов разошёлся и какие моды там стоят;
@@ -41,16 +42,28 @@ def _load_scan():
 
 desync_scan = _load_scan()
 
-FINGER_PREFIX = "[SCD_MODFINGER] "
-ORDER_RE = re.compile(r"\[SCD_MODFINGER\] order (\d+) (\S+) v(\S+) (\S+)")
-ORDER_TOTAL_RE = re.compile(r"\[SCD_MODFINGER\] order-total n=(\d+) h=(\d+)")
+#: Мод-проба Desync Probe пишет свой тег.
+FINGER_PREFIX = "[DESYNC_PROBE] "
+#: Более старые логи (игровой мод до v30) использовали этот тег — читаем и их,
+#: приводя строку к текущему тегу до разбора, чтобы регэкспы остались одни.
+LEGACY_PREFIXES = ("[SCD_MODFINGER] ",)
+ORDER_RE = re.compile(r"\[DESYNC_PROBE\] order (\d+) (\S+) v(\S+) (\S+)")
+ORDER_TOTAL_RE = re.compile(r"\[DESYNC_PROBE\] order-total n=(\d+) h=(\d+)")
 UNIT_RE = re.compile(
-    r"\[SCD_MODFINGER\] unit a=(-?\d+) id=(-?\d+) bp=(\S+) hp=(-?\d+) m=(-?\d+) e=(-?\d+) "
+    r"\[DESYNC_PROBE\] unit a=(-?\d+) id=(-?\d+) bp=(\S+) hp=(-?\d+) m=(-?\d+) e=(-?\d+) "
     r"bt=(-?\d+) sh=(-?\d+)"
 )
-SUM_RE = re.compile(r"\[SCD_MODFINGER\] sum a=(-?\d+) n=(\d+) h=(\d+)")
-END_RE = re.compile(r"\[SCD_MODFINGER\] end mods=(\d+) units=(\d+) h=(\d+)")
-STATE_RE = re.compile(r"\[SCD_MODFINGER\] state (\S+) tick=(-?\d+) units=(\d+) h=(\d+)")
+SUM_RE = re.compile(r"\[DESYNC_PROBE\] sum a=(-?\d+) n=(\d+) h=(\d+)")
+END_RE = re.compile(r"\[DESYNC_PROBE\] end mods=(\d+) units=(\d+) h=(\d+)")
+STATE_RE = re.compile(r"\[DESYNC_PROBE\] state (\S+) tick=(-?\d+) units=(\d+) h=(\d+)")
+
+
+def normalize_line(line):
+    """Старый тег → текущий: один парсер на все поколения логов."""
+    for legacy in LEGACY_PREFIXES:
+        if legacy in line:
+            return line.replace(legacy, FINGER_PREFIX)
+    return line
 HOOK_RE = re.compile(r"Hooked (\S+) with (\S+)")
 
 UNIT_FIELDS = ("hp", "m", "e", "bt", "sh")
@@ -65,7 +78,8 @@ def read_log(path):
     hooks = {}
     total = None
 
-    for line in desync_scan.read_lines(path):
+    for raw in desync_scan.read_lines(path):
+        line = normalize_line(raw)
         match = ORDER_RE.search(line)
         if match:
             order.append(
@@ -363,7 +377,7 @@ def inspect(log):
     if not log["has_fingerprint"]:
         lines.append(
             "  отпечатка нет: пробы в игре не было либо вызов не дошёл. Проверьте, что в логе есть "
-            "строки `[SCD_MODFINGER]` и что версия мода — 29 или новее."
+            "строки `[DESYNC_PROBE]` и что мод-проба включён у всех клиентов."
         )
     else:
         lines.append("  отпечаток есть: {} модов в порядке загрузки".format(len(log["order"])))
@@ -402,7 +416,7 @@ def recipe(verdict):
         "  2) на одном клиенте установить N дополнительных модов (любых, лишь бы изменился "
         "их список: от него зависит порядок загрузки), N подобрать так, чтобы порядок стал "
         "как в логе-эталоне;",
-        "  3) запустить игру и сверить `[SCD_MODFINGER] order` у обоих клиентов;",
+        "  3) запустить игру и сверить `[DESYNC_PROBE] order` у обоих клиентов;",
     ]
     if verdict["culprits_with_relative_shift"]:
         steps.append(

@@ -4,25 +4,24 @@
 -- This module belongs to the standalone passive mod `desync-probe/`, not to any
 -- gameplay mod: it only reads state and writes log lines. It has no options, no
 -- UI and no settings file, and it does not change units, economy or callbacks.
--- Install it in any lobby - with or without Supreme Commander Domain - and every
--- client writes the same records at sim start, so two logs of one game can be
--- compared line by line.
+-- Install it in any lobby, alone or next to any other mods, and every client
+-- writes the same records at sim start, so two logs of one game can be compared
+-- line by line.
 --
--- Why this exists (DESYNC.md): FAF mounts sim mods in an order each client
--- computes locally, so the same set of mods can be applied in different orders
--- on different machines (game_28258041: three clients, three orders, three
--- different beat-0 checksums). The engine then reports "Desync at beat 1" and
--- nothing in the log says *which* mod difference caused it. This module removes
--- the guesswork.
+-- Why this exists: FAF mounts sim mods in an order each client computes locally,
+-- so the same set of mods can be applied in different orders on different
+-- machines (a measured case: three clients, three orders, three different
+-- beat-0 checksums). The engine then reports "Desync at beat 1" and nothing in
+-- the log says *which* mod difference caused it. This module removes the
+-- guesswork.
 --
--- The `[SCD_MODFINGER]` prefix is a log *format* name kept for compatibility
--- with the already shipped mod v29 and with tools/modfinger.py - it does not
--- mean the probe depends on Supreme Commander Domain.
+-- Every record carries the probe's own tag, so one search in a huge log finds
+-- exactly the probe's lines:
 --
---   [SCD_MODFINGER] order <index> <uid> v<version> <location>
---   [SCD_MODFINGER] unit a=<army> id=<entityId> bp=<blueprint> hp=.. m=.. e=.. bt=.. sh=..
---   [SCD_MODFINGER] sum a=<army> n=<count> h=<hash>
---   [SCD_MODFINGER] end mods=<count> units=<count> h=<hash>
+--   [DESYNC_PROBE] order <index> <uid> v<version> <location>
+--   [DESYNC_PROBE] unit a=<army> id=<entityId> bp=<blueprint> hp=.. m=.. e=.. bt=.. sh=..
+--   [DESYNC_PROBE] sum a=<army> n=<count> h=<hash>
+--   [DESYNC_PROBE] end mods=<count> units=<count> h=<hash>
 --
 -- Records are emitted once per client (plus one later aggregate), sorted by army
 -- and entity id, so two clients with identical state produce byte-identical
@@ -54,7 +53,7 @@ end
 
 local function Emit(message, level)
     local ok = pcall(function()
-        local text = "[SCD_MODFINGER] " .. message
+        local text = "[DESYNC_PROBE] " .. message
         if level == "warn" then
             WARN(text)
         else
