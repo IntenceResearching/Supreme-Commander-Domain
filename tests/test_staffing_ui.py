@@ -270,7 +270,7 @@ class StaffingUiTests(unittest.TestCase):
         lua.globals().prototype = prototype
         return lua
 
-    def test_panel_buttons_route_draw_and_delete_modes(self):
+    def test_panel_buttons_route_draw_delete_and_staff_modes(self):
         lua = self.runtime(
             "CreateButtons = CreateButtons, "
             "HandleWorldViewEvent = HandleWorldViewEvent, "
@@ -292,12 +292,13 @@ class StaffingUiTests(unittest.TestCase):
         lua.execute(WORLDVIEW_HOOK_SOURCE)
         lua.execute(r"""
             prototype.CreateButtons({})
-            -- v20 dropped the manual Staff button; v21 adds the three-state
-            -- view button next to Draw and Delete.
-            assert(table.getn(Buttons) == 3)
+            -- v21 adds the view button; v32 brings the manual Staff button back
+            -- next to Draw/Delete/View, without touching the automatic roster.
+            assert(table.getn(Buttons) == 4)
             assert(Buttons[1].label.text == "Draw")
             assert(Buttons[2].label.text == "Delete")
             assert(Buttons[3].label.text == "View: all")
+            assert(Buttons[4].label.text == "Staff")
 
             local window = Windows[1]
             assert(window.Title == "Supreme Commander Domains")
@@ -305,7 +306,7 @@ class StaffingUiTests(unittest.TestCase):
             -- v27 default: under the resource bar, right of the icon column.
             assert(window.PreferenceId == "supreme_commander_domain_panel_v3")
             assert(window.Left == 200 and window.Top() == 124)
-            assert(window.Right == 534)
+            assert(window.Right == 646)
             -- The stock frame stays opaque; our own backdrop carries the look.
             assert(window.windowAlpha == 1)
             assert(table.getn(Bitmaps) == 2, "a frame and a translucent fill")
@@ -314,10 +315,10 @@ class StaffingUiTests(unittest.TestCase):
             -- v27 opens collapsed: no list until the player asks for it.
             assert(Groups[3].hidden == true)
             assert(window.Pinned == true)
-            assert(window.minimumResize[1] == 330)
+            assert(window.minimumResize[1] == 446)
             assert(Buttons[1].width == 100 and Buttons[1].height == 26)
             assert(Buttons[1].x == 8 and Buttons[2].x == 114)
-            assert(Buttons[3].x == 220)
+            assert(Buttons[3].x == 220 and Buttons[4].x == 326)
 
             local worldView = setmetatable({
                 GetRootFrame = function() return {} end,
@@ -357,6 +358,26 @@ class StaffingUiTests(unittest.TestCase):
             Buttons[2].OnClick()
             assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 2)
+
+            -- v32: the Staff button asks the engine to attach the current
+            -- selection and sends the click position, so Sim can assign the
+            -- selected engineers to the domain under the cursor.
+            Buttons[4].OnClick()
+            assert(Buttons[4].label.text == "Staff ON")
+            assert(WorldView.HandleEvent(worldView, press) == true)
+            assert(baseWorldViewCalls == 2)
+            assert(table.getn(callbackCalls) == 3)
+            assert(callbackCalls[3].Data.Func == "FafBaseDomainsE3Staff")
+            assert(callbackCalls[3].Data.Args.Position[1] == 15)
+            assert(callbackCalls[3].Data.Args.Position[3] == 15)
+            assert(callbackCalls[3].AddUnitSelection == true,
+                "the engine must attach the current selection")
+
+            -- Staff mode is a toggle and stays on for repeated assignments.
+            Buttons[4].OnClick()
+            assert(Buttons[4].label.text == "Staff")
+            assert(WorldView.HandleEvent(worldView, press) == true)
+            assert(baseWorldViewCalls == 3)
         """)
 
     def test_view_button_cycles_all_none_and_cursor_modes(self):

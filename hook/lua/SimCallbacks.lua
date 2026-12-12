@@ -1,6 +1,7 @@
--- E2 owns the visual-domain callbacks; staffing is fully automatic (E3), so
--- there is no manual staff callback any more. The mod also observes FAF's
--- self-destruct entry points to honour owner-approved demolition (E5).
+-- E2 owns the visual-domain callbacks. E3 keeps the automatic roster and adds
+-- the manual entry point back (v32 Staff button): select engineers, click inside
+-- a domain. The mod also observes FAF's self-destruct entry points to honour
+-- owner-approved demolition (E5).
 do
     -- Vault updates require a new uid per release (VAULT.md), so the mod is
     -- located by its stable uid prefix instead of an exact match.
@@ -31,6 +32,23 @@ do
         Callbacks.FafBaseDomainsE2Create = function(data)
             GuardedRun("create", function()
                 prototype.Create(data)
+            end)
+        end
+
+        -- v32: the Staff button sends the click position with addUnitSelection,
+        -- so the engine appends the current selection as the second argument and
+        -- Sim translates both through SecureUnits (this chunk's own validator).
+        Callbacks.FafBaseDomainsE3Staff = function(data, units)
+            GuardedRun("staff", function()
+                local validator = false
+                local readOk, value = pcall(function()
+                    return SecureUnits
+                end)
+                if readOk then
+                    validator = value
+                end
+
+                prototype.AssignSelectionToDomain(data, units, validator)
             end)
         end
 

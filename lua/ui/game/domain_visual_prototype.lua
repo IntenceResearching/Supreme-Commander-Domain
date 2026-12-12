@@ -87,7 +87,7 @@ local ApplyVisualVisibility = false
 local PanelPreferenceId = "supreme_commander_domain_panel_v3"
 local PanelDefaultLeft = 200
 local PanelDefaultTop = 124
-local PanelDefaultRight = 534
+local PanelDefaultRight = 646
 local PanelDefaultBottom = 464
 local PanelRowHeight = 15
 local PanelRowFontSize = 11
@@ -99,7 +99,7 @@ local PanelMinimumHeight = 150
 local PanelButtonWidth = 100
 local PanelButtonHeight = 26
 local PanelButtonGap = 6
-local PanelMinimumWidth = 330
+local PanelMinimumWidth = 446
 -- Window height spent on the title bar and frame, and on the two header lines
 -- plus the button row: the remainder is the space the domain rows may use.
 local PanelWindowChrome = 40
@@ -1156,6 +1156,11 @@ local function RefreshButtons()
         DeleteButton.label:SetText(label)
     end
 
+    if StaffButton and StaffButton.label then
+        local label = CurrentMode == "staff" and "Staff ON" or "Staff"
+        StaffButton.label:SetText(label)
+    end
+
     if ViewButton and ViewButton.label then
         local label = ViewModeLabels[ViewMode] or "all"
         ViewButton.label:SetText("View: " .. label)
@@ -1403,6 +1408,8 @@ local function SetMode(mode)
         LOG("Supreme Commander Domain E2: draw mode enabled; drag between opposite rectangle corners")
     elseif CurrentMode == "delete" then
         LOG("Supreme Commander Domain E2: delete mode enabled; left-click your domains to remove them")
+    elseif CurrentMode == "staff" then
+        LOG("Supreme Commander Domain E3: staff mode enabled; select engineers, then left-click inside a domain")
     else
         LOG("Supreme Commander Domain E2: domain mode disabled")
     end
@@ -1413,6 +1420,14 @@ function ToggleCreateMode()
         SetMode(false)
     else
         SetMode("draw")
+    end
+end
+
+function ToggleStaffMode()
+    if CurrentMode == "staff" then
+        SetMode(false)
+    else
+        SetMode("staff")
     end
 end
 
@@ -1683,6 +1698,29 @@ function ShouldConsumeWorldEvent(event)
         and event.Modifiers.Left
 end
 
+-- v32 Staff button: the click position picks the domain, the engine attaches
+-- the current selection (`addUnitSelection` is a boolean, not a unit table -
+-- game_28250974). Sim resolves both through SecureUnits.
+local function SubmitStaffAssignment(worldView, mouseX, mouseY)
+    local position = GetWorldPosition(worldView, mouseX, mouseY)
+    if not position then
+        WARN("Supreme Commander Domain E2: click inside a domain on the map to staff it")
+        return
+    end
+
+    local ok, errorMessage = pcall(function()
+        SimCallback({
+            Func = "FafBaseDomainsE3Staff",
+            Args = { Position = position },
+        }, true)
+    end)
+    if not ok then
+        WARN("Supreme Commander Domain E2: could not submit staffing request: " .. tostring(errorMessage))
+    else
+        LOG("Supreme Commander Domain E3: staffing request submitted for the selected engineers")
+    end
+end
+
 function HandleWorldViewEvent(worldView, event)
     -- Hover mode only observes the cursor: the event is never consumed, so
     -- selection, orders and camera control keep working normally.
@@ -1714,6 +1752,9 @@ function HandleWorldViewEvent(worldView, event)
         end
 
         DeleteClickDragger(worldView, event.MouseX, event.MouseY)
+        return true
+    elseif CurrentMode == "staff" then
+        SubmitStaffAssignment(worldView, event.MouseX, event.MouseY)
         return true
     end
 
@@ -1842,13 +1883,19 @@ local function CreatePanelButtons(client)
     ViewButton = CreatePanelButton(client, "View: all", 3, function()
         CycleViewMode()
     end)
+    -- v32: manual staff assignment is back on top of the automatic roster:
+    -- select engineers, press Staff, click inside a domain. A second click on a
+    -- pinned engineer in that domain releases it again.
+    StaffButton = CreatePanelButton(client, "Staff", 4, function()
+        ToggleStaffMode()
+    end)
 end
 
 local function EnsurePanelWidthFitsButtons()
     -- A saved panel position from v19/v20 can be narrower than the three button
     -- columns, and CreateWindowStd restores that width. Widen it once, so the
     -- View button is never clipped off the panel.
-    local requiredWidth = 8 + 3 * PanelButtonWidth + 2 * PanelButtonGap + 8
+    local requiredWidth = 8 + 4 * PanelButtonWidth + 3 * PanelButtonGap + 8
     pcall(function()
         if Panel.Width() < requiredWidth then
             Panel.Right:Set(Panel.Left() + requiredWidth)

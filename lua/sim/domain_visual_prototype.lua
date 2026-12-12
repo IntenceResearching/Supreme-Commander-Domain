@@ -48,6 +48,9 @@ local MaxRebuildJobsPerDomain = 8         -- baseline active rebuild slots insid
 -- segment of a rebuilt line stayed destroyed). Two metres keeps the zone tight
 -- while covering the widest structure skirt we care about.
 local DomainEdgeMargin = 2
+local ScanNoticeLogLimit = 12               -- bounded "why not rebuilt" notices per game
+local ScanNoticesLogged = 0
+local BlueprintOrderLogLimit = 24           -- bounded blueprint provenance lines per game
 local MaxPendingRebuildsPerDomain = 512   -- backlog so large perimeter walls never lose destroyed segments
 local MaxWorkersPerRebuildJob = 4         -- escalation ceiling for rebuild / manual assist jobs
 local MaxWorkersPerRepairJob = 2          -- solo repair (1) with weak post-start assist (+1 max -> 2)
@@ -467,7 +470,9 @@ end
 
 local function IsAutoRecruitAllowed(domain)
     -- PLAN: explicit (manually assigned) staff separates manual intent from
-    -- auto-recruit; auto-fill runs only while no explicit member remains.
+    -- auto-recruit; auto-fill runs only while no explicit member remains. The
+    -- v32 Staff button restores the manual entry point without touching this
+    -- rule: a pinned roster is the player's, an empty one is hired for you.
     return next(domain.ExplicitMembers or {}) == nil
 end
 
@@ -1859,6 +1864,16 @@ function RosterTick()
     MemoClose(opened)
 end
 
+--- Manual staff entry point for the Sim callback: the engine attaches the
+--- current selection, so a panel button can pin engineers to the domain under
+--- the cursor without a second click mode.
+---@param data table { Position = Vector2 }
+---@param selection Unit[]
+---@param secureUnits function
+function AssignSelectionToDomain(data, selection, secureUnits)
+    AssignSelected(data, selection, secureUnits)
+end
+
 function AssignSelected(data, selection, secureUnits)
     local owner = GetRequestingArmy()
     if not owner then
@@ -2204,7 +2219,25 @@ ResolveBuildableBlueprint = function(unit, blueprintId)
         end
     end
 
-    local directOk, reason = CanEngineerBuildBlueprint(unit, blueprintId)
+    -- A blueprint that carries General.UpgradesFrom is obtained *in place* from
+    -- its base: T2/T3 factories, mexes, radars, shields and command centres.
+    -- Some mods still expose those in the engineer's build menu (CanBuild says
+    -- yes), and building one from scratch next to its base is exactly what the
+    -- stress test produced: a "T2 HQ" under construction where only an upgrade
+    -- is possible, and a second foundation inside the standing building. So the
+    -- base of the chain is what gets built, never the upgrade blueprint.
+    local requestedBp = LookupBlueprintTable(blueprintId)
+    local requestedGeneral = requestedBp and requestedBp.General
+    local requestedUpFrom = requestedGeneral
+        and (requestedGeneral.UpgradesFrom or requestedGeneral.UpgradesFromBase)
+    local upgradeOnly = type(requestedUpFrom) == "string"
+        and string.len(requestedUpFrom) > 0
+        and requestedUpFrom ~= "none"
+
+    local directOk, reason = false, "blueprint only exists as an in-place upgrade; rebuilding its base instead"
+    if not upgradeOnly then
+        directOk, reason = CanEngineerBuildBlueprint(unit, blueprintId)
+    end
     if directOk then
         if bucket ~= false then
             bucket[blueprintId] = { Resolved = blueprintId, Hops = 0 }
@@ -3552,6 +3585,19 @@ local function IssueJobOrder(domain, job, unit, resolvedBpId)
     local trackedToken = ExtractIssuedOrderToken(unit, returnedToken)
 
     if buildBpId and job.Target == false then
+        if job.OrderedBlueprintId ~= buildBpId and (JobsMetrics.BlueprintOrders or 0) < BlueprintOrderLogLimit then
+            -- Provenance for the next log: "rebuilt T2 where a T1 stands" can
+            -- only be answered if the ordered blueprint is written down.
+            JobsMetrics.BlueprintOrders = (JobsMetrics.BlueprintOrders or 0) + 1
+            LOG(string.format(
+                "Supreme Commander Domain E4: job %s orders blueprint %s at (%.1f, %.1f) (recorded %s)",
+                tostring(job.Key),
+                tostring(buildBpId),
+                job.Pos[1],
+                job.Pos[3],
+                tostring(job.BlueprintId or "unknown")
+            ))
+        end
         job.OrderedBlueprintId = buildBpId
         local key = PositionKey(job.Pos)
         local entry = ModBuildJournal[key]
@@ -4694,20 +4740,58 @@ local function FindUnattachedRebuildForStructure(domain, unit, rec, jobTargets)
     return best
 end
 
+-- E4: rebuild jobs are per domain, but one cell can sit inside two overlapping
+-- domains of the same army (the stress test drew overlapping rectangles). Both
+-- domains then ordered their own foundation on the same cell and the two
+-- buildings finished inside each other. A rebuilt cell therefore belongs to
+-- exactly one domain of the owner: every rebuild job and every queued entry
+-- claims its cell for the whole pass, and the claim is rebuilt per pass.
+function ScanMemory.RebuildClaims(owner)
+    if Memo ~= false then
+        local cached = Memo.RebuildClaims
+        if cached ~= nil and cached.Owner == owner then
+            return cached.Cells
+        end
+    end
+
+    local cells = {}
+    for _, other in pairs(Domains) do
+        if other.Owner == owner then
+            for _, job in pairs(DomainJobs(other)) do
+                if job.Kind == "rebuild" then
+                    cells[PositionKey(job.Pos)] = other.Id
+                end
+            end
+            local pending = DomainPendingRebuilds(other)
+            for index = 1, table.getn(pending) do
+                cells[PositionKey(pending[index].Pos)] = other.Id
+            end
+        end
+    end
+
+    if Memo ~= false then
+        Memo.RebuildClaims = { Owner = owner, Cells = cells }
+    end
+    return cells
+end
+
 local function DrainPendingRebuilds(domain, seenCompletedByKey)
     local pending = DomainPendingRebuilds(domain)
     if table.getn(pending) == 0 then
         return
     end
 
+    local claims = ScanMemory.RebuildClaims(domain.Owner)
     local remaining = {}
     for index = 1, table.getn(pending) do
         local item = pending[index]
         local posKey = PositionKey(item.Pos)
         local jobs = DomainJobs(domain)
+        local claimedBy = claims[posKey]
         if (seenCompletedByKey and seenCompletedByKey[posKey] ~= nil)
             or jobs[item.Key] ~= nil
             or Approval.CheckPosition(item.Pos)
+            or (claimedBy ~= nil and claimedBy ~= domain.Id)
         then
             -- Already rebuilt, already promoted, or demolished on purpose by the
             -- owner (the entry is dropped, not kept for later).
@@ -5086,6 +5170,7 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
         return tostring(a.Bp) < tostring(b.Bp)
     end)
 
+    local claims = ScanMemory.RebuildClaims(domain.Owner)
     for index = 1, table.getn(vanishedList) do
         local rec = vanishedList[index]
         local position = rec.Pos
@@ -5146,21 +5231,30 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
             end
         elseif not peacefulUpgrade then
             local rebuildKey = "rebuild:" .. pKey
-            local job = CreateJob(
-                domain,
-                rebuildKey,
-                "rebuild",
-                position,
-                rec.Bp,
-                false,
-                false
-            )
-            if job then
-                if job.CreatedTick == JobsTickCounter then
-                    RecordModBuild(domain, position, rec.Bp)
-                end
+            -- Another domain of the same army may already own this cell. Two
+            -- foundations on one cell finish inside each other, so only the
+            -- first domain builds it.
+            local claimedBy = claims[pKey]
+            if claimedBy ~= nil and claimedBy ~= domain.Id then
+                ScanMemory.NoteCrossDomainSkip(domain, rec, position, claimedBy)
             else
-                EnqueuePendingRebuild(domain, rebuildKey, position, rec.Bp)
+                local job = CreateJob(
+                    domain,
+                    rebuildKey,
+                    "rebuild",
+                    position,
+                    rec.Bp,
+                    false,
+                    false
+                )
+                if job then
+                    claims[pKey] = domain.Id
+                    if job.CreatedTick == JobsTickCounter then
+                        RecordModBuild(domain, position, rec.Bp)
+                    end
+                elseif EnqueuePendingRebuild(domain, rebuildKey, position, rec.Bp) then
+                    claims[pKey] = domain.Id
+                end
             end
         end
     end
@@ -5787,6 +5881,25 @@ end
 -- the recovery list for that cell. The intent record stops the job from placing
 -- a new foundation, so without this it would sit in the list forever - exactly
 -- the "still holds it in the list to restore" the player sees after Ctrl+K.
+--- Bounded log for a cell another domain already rebuilds. Lives here so the
+--- scan keeps its Lua 5.0 upvalue budget.
+function ScanMemory.NoteCrossDomainSkip(domain, rec, position, claimedBy)
+    JobsMetrics.CrossDomainRebuildSkips = (JobsMetrics.CrossDomainRebuildSkips or 0) + 1
+    if ScanNoticesLogged >= ScanNoticeLogLimit then
+        return
+    end
+
+    ScanNoticesLogged = ScanNoticesLogged + 1
+    LOG(string.format(
+        "Supreme Commander Domain E4: not rebuilding %s at (%.1f, %.1f) in domain %d - domain %d already rebuilds that cell",
+        tostring(rec.Bp or "structure"),
+        position[1],
+        position[3],
+        domain.Id,
+        claimedBy
+    ))
+end
+
 function ScanMemory.CloseRebuildAt(domain, key)
     local jobs = DomainJobs(domain)
     if next(jobs) == nil then
