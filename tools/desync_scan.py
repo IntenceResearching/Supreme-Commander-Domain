@@ -32,6 +32,7 @@ SESSION_RE = re.compile(r"Session time: (\d+:\d+:\d+)\tGame time: (\d+:\d+:\d+)"
 ADDSEARCH_RE = re.compile(r"AddSearchPath: '.*?', mounted as '(/mods/[^']*/)'")
 HUMAN_RE = re.compile(r"PlayerOption\t(\d+)")
 GAMEMODS_RE = re.compile(r"GpgNetSend\tGameMods\tuids\t(.+)$")
+HOOK_RE = re.compile(r"Hooked (\S+) with (\S+)")
 
 
 def read_lines(path):
@@ -53,6 +54,7 @@ def scan(path):
         "lines": 0,
         "humans": set(),
         "sent_mod_uids": None,
+        "hook_chains": {},
     }
 
     name_match = re.search(r"game_(\d+)", os.path.basename(path))
@@ -119,6 +121,16 @@ def scan(path):
         if match:
             result["sent_mod_uids"] = match.group(1).split()
 
+        match = HOOK_RE.search(line)
+        if match:
+            target, source = match.group(1), match.group(2)
+            mod = source
+            if "/mods/" in source:
+                mod = source.split("/mods/")[1].split("/hook/")[0]
+            elif source.startswith("/schook"):
+                mod = "FAF(schook)"
+            result["hook_chains"].setdefault(target, []).append(mod)
+
         match = ADDSEARCH_RE.search(line)
         if match:
             mod_dirs.add(match.group(1))
@@ -147,6 +159,69 @@ def group_by_game(results):
     for item in results:
         games.setdefault(item["game"] or item["file"], []).append(item)
     return games
+
+
+def classify_target(target):
+    """Что за файл: blueprint, сим-код или UI/локализация."""
+    lowered = target.lower()
+    if lowered.endswith(".bp"):
+        return "bp"
+    if target.startswith("/lua/ui/") or target.startswith("/loc/") or "keymap" in lowered:
+        return "ui"
+    return "sim"
+
+
+def unique_chain(chain):
+    """Один мод может перехватывать файл повторно после перемонтирования:
+    в цепочке остаётся первое вхождение, порядок сохраняется."""
+    seen = set()
+    ordered = []
+    for mod in chain:
+        if mod not in seen:
+            seen.add(mod)
+            ordered.append(mod)
+    return tuple(ordered)
+
+
+def conflicting_targets(clients):
+    """Цели, которые несколько модов применяют в разном порядке.
+
+    Единственная часть состояния, которая может разъехаться при одинаковом
+    наборе модов: файл, который пишут два и более мода, применённые в разном
+    порядке. Всё остальное у клиентов совпадает по определению.
+    """
+    targets = set()
+    for client in clients:
+        targets.update(client["hook_chains"])
+
+    result = {}
+    for target in sorted(targets):
+        chains = {
+            client["file"]: unique_chain(client["hook_chains"].get(target, ()))
+            for client in clients
+            if target in client["hook_chains"]
+        }
+        if len(chains) < 2:
+            continue
+        if max(len(chain) for chain in chains.values()) < 2:
+            continue
+        if len(set(chains.values())) < 2:
+            continue
+        result[target] = chains
+    return result
+
+
+def swapped_pairs(chains):
+    """Пары модов, относительный порядок которых отличается у клиентов."""
+    pair_orders = {}
+    for chain in chains.values():
+        for first in range(len(chain)):
+            for second in range(first + 1, len(chain)):
+                key = (chain[first], chain[second])
+                pair_orders.setdefault(frozenset(key), set()).add(key)
+    return sorted(
+        {tuple(sorted(pair)) for pair, orders in pair_orders.items() if len(orders) > 1}
+    )
 
 
 def describe_game(game, clients):
@@ -203,6 +278,43 @@ def describe_game(game, clients):
             lines.append("    {:<24} {}".format(client["file"], ", ".join(moved) or "порядок совпал"))
     elif len(clients) > 1 and all(orders):
         lines.append("  порядок сим-модов одинаков")
+
+    # Порядок применения файлов, которые пишут несколько модов: работает для
+    # любой игры по обычным строкам `Hooked`, отпечаток мода для этого не нужен.
+    conflicts = conflicting_targets(clients)
+    pair_counter = {}
+    for target, chains in conflicts.items():
+        kind = classify_target(target)
+        for pair in swapped_pairs(chains):
+            entry = pair_counter.setdefault(pair, {"count": 0, "kinds": set()})
+            entry["count"] += 1
+            entry["kinds"].add(kind)
+
+    if conflicts:
+        kinds = {}
+        for target in conflicts:
+            kinds[classify_target(target)] = kinds.get(classify_target(target), 0) + 1
+        lines.append(
+            "  порядок применения разошёлся у {} целей (bp: {}, sim: {}, ui: {})".format(
+                len(conflicts), kinds.get("bp", 0), kinds.get("sim", 0), kinds.get("ui", 0)
+            )
+        )
+        if desync_beats:
+            for target, chains in conflicts.items():
+                if classify_target(target) == "ui":
+                    continue
+                lines.append("    [{0}] {1}".format(classify_target(target), target))
+                for file, chain in chains.items():
+                    lines.append("      {:<24} {}".format(file, " → ".join(chain)))
+        ranked = sorted(
+            pair_counter.items(),
+            key=lambda item: (-item[1]["count"], "bp" not in item[1]["kinds"], item[0]),
+        )
+        if ranked:
+            lines.append("  пары с разным относительным порядком (сильнее сверху):")
+            for (first, second), data in ranked[:10]:
+                marks = "+".join(sorted(data["kinds"]))
+                lines.append("    {} × {} — целей: {} ({})".format(first, second, data["count"], marks))
 
     if not desync_beats:
         if comparisons:
