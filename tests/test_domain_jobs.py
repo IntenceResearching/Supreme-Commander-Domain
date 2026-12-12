@@ -18,7 +18,15 @@ sourceArmy = 1
 Sync = {}
 logs = {}
 threads = {}
-categories = { ENGINEER = 1, SUBCOMMANDER = 2, STRUCTURE = 10 }
+categories = {
+    ENGINEER = 1,
+    SUBCOMMANDER = 2,
+    COMMAND = 4,
+    STRUCTURE = 10,
+    ENGINEERSTATION = 20,
+    POD = 40,
+    DUMMYUNIT = 80,
+}
 import = function(path)
     if path == "/lua/SimUtils.lua" then
         return { GetCurrentCommandSourceArmy = function() return sourceArmy end }
@@ -30,7 +38,35 @@ GetMapSize = function() return 100, 100 end
 GetSurfaceHeight = function() return 0 end
 IsEntity = function(value) return type(value) == "table" and value.Exists ~= false end
 EntityCategoryContains = function(category, unit)
-    return unit.Kind == "engineer" or unit.Kind == "subcommander"
+    if category == categories.ENGINEER then
+        return unit.Kind == "engineer" or unit.Kind == "command"
+            or unit.Kind == "subcommander" or unit.Kind == "hive"
+            or unit.Kind == "pod"
+    end
+    if category == categories.SUBCOMMANDER then
+        return unit.Kind == "subcommander"
+    end
+    if category == categories.COMMAND then
+        return unit.Kind == "command"
+    end
+    if category == categories.STRUCTURE then
+        return unit.Kind == "structure" or unit.Kind == "hive"
+    end
+    if category == categories.ENGINEERSTATION then
+        return unit.Kind == "hive"
+    end
+    if category == categories.POD then
+        return unit.Kind == "pod"
+    end
+    if category == categories.DUMMYUNIT then
+        return unit.Kind == "dummy"
+    end
+    if category == categories.ENGINEER + categories.SUBCOMMANDER then
+        return unit.Kind == "engineer" or unit.Kind == "command"
+            or unit.Kind == "subcommander" or unit.Kind == "hive"
+            or unit.Kind == "pod"
+    end
+    return false
 end
 SecureUnits = function(selection)
     local secure = {}
@@ -74,7 +110,7 @@ moveCalls = 0
 clearCalls = 0
 lastMovePosition = false
 
-local function pushOrder(unit, commandType, extra)
+pushOrder = function(unit, commandType, extra)
     local token = {}
     unit.Idle = false
     local command = { _c_object = token, commandType = commandType }
@@ -349,29 +385,95 @@ class DomainJobsTests(unittest.TestCase):
         lua = self.runtime()
         lua.execute(RECT + r"""
             damaged = makeStructure({ 15, 0, 15 }, { Hp = 50, MaxHealth = 100 })
-            engineerA = makeJobEngineer({ 12, 0, 12 })
+            damaged.Repairers = {}
+            engineerA = makeJobEngineer({ 14, 0, 14 }) -- already within 2m, but NOT repairing yet!
             engineerB = makeJobEngineer({ 16, 0, 16 })
             engineerC = makeJobEngineer({ 20, 0, 20 })
             engineerD = makeJobEngineer({ 24, 0, 24 })
+            for _, eng in pairs({ engineerA, engineerB, engineerC, engineerD }) do
+                eng.FocusUnit = nil
+                function eng:GetFocusUnit() return self.FocusUnit end
+            end
             ArmyBrains[1].Structures = { damaged }
             ArmyBrains[1].Engineers = { engineerA, engineerB, engineerC, engineerD }
 
             RosterTick()
-            assert(jobMetrics().Assigned == 1, "one worker starts the job")
+            assert(jobMetrics().Assigned == 1, "solo worker starts the repair")
+            assert(table.getn(repairCalls) == 1)
+            local firstWorker = repairCalls[1].Unit
 
-            for _ = 1, 501 do RosterTick() end
+            -- Even standing close, while Moving / before OnStartRepair engages,
+            -- escalation MUST NOT fire no matter how many ticks elapse.
+            firstWorker.States.Moving = true
+            for _ = 1, 20 do RosterTick() end
+            assert(jobMetrics().Escalations == 0,
+                "never escalate repair before actual repair starts")
+            assert(domainJobList(jobSnapshot())[1].Workers == 1)
+
+            -- Stopped moving, still obstructed (Repairers empty, FocusUnit nil):
+            firstWorker.States.Moving = false
+            for _ = 1, 20 do RosterTick() end
+            assert(jobMetrics().Escalations == 0,
+                "proximity alone must not trigger repair assist")
+
+            -- Actual repair begins (OnStartRepair sets Repairers + Repairing + FocusUnit):
+            firstWorker.States.Repairing = true
+            firstWorker.FocusUnit = damaged
+            damaged.Repairers[firstWorker.EntityId] = firstWorker
+            RosterTick() -- records WorkStartedTick
+            assert(domainJobList(jobSnapshot())[1].Workers == 1,
+                "remains solo when repair just started")
+
+            -- Stalling across RepairStallWindowScans adds at most +1 weak helper (cap = 2):
+            for _ = 1, 4 do RosterTick() end
             local metrics = jobMetrics()
-            assert(metrics.Escalations == 1, "stalled repair escalates +1")
             local jobs = domainJobList(jobSnapshot())
+            assert(metrics.Escalations == 1, "stalled active repair gets +1 weak assist")
             assert(jobs[1].Workers == 2)
 
-            -- keep stalling: the per-job cap (4) is a hard ceiling
-            for _ = 1, 1600 do RosterTick() end
+            -- Even if both workers actively repair and stall forever, repair never exceeds 2:
+            local secondWorker = repairCalls[2].Unit
+            secondWorker.States.Repairing = true
+            secondWorker.FocusUnit = damaged
+            damaged.Repairers[secondWorker.EntityId] = secondWorker
+            for _ = 1, 50 do RosterTick() end
             metrics = jobMetrics()
             jobs = domainJobList(jobSnapshot())
-            assert(jobs[1].Workers == 4, "per-job cap is never exceeded")
-            assert(metrics.Escalations == 3, "escalation stopped at the cap")
-            assert(table.getn(repairCalls) == 4)
+            assert(jobs[1].Workers == 2, "repair cap (2) is never exceeded")
+            assert(metrics.Escalations == 1, "weak repair escalation stops at 2")
+            assert(table.getn(repairCalls) == 2)
+        """)
+
+    def test_stalled_rebuild_escalates_up_to_four_after_foundation_starts(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            tower = makeStructure({ 15, 0, 15 }, { Bp = "ueb2301" })
+            e1 = makeJobEngineer({ 14, 0, 14 })
+            e2 = makeJobEngineer({ 16, 0, 16 })
+            e3 = makeJobEngineer({ 18, 0, 18 })
+            e4 = makeJobEngineer({ 20, 0, 20 })
+            e5 = makeJobEngineer({ 22, 0, 22 })
+            ArmyBrains[1].Structures = { tower }
+            ArmyBrains[1].Engineers = { e1, e2, e3, e4, e5 }
+
+            RosterTick() -- baseline snapshot
+            ArmyBrains[1].Structures = {}
+            RosterTick() -- rebuild created, 1 builder ordered
+
+            -- Before foundation is placed, rebuild never escalates beyond 1 builder:
+            for _ = 1, 10 do RosterTick() end
+            assert(domainJobList(jobSnapshot())[1].Workers == 1)
+            assert(jobMetrics().Escalations == 0)
+
+            -- Foundation placed; active construction ramps up to MaxWorkersPerRebuildJob (4):
+            local foundation = makeStructure(
+                { 15, 0, 15 }, { Built = true, Progress = 0.1, Bp = "ueb2301" }
+            )
+            ArmyBrains[1].Structures = { foundation }
+            for _ = 1, 20 do RosterTick() end
+            local jobs = domainJobList(jobSnapshot())
+            assert(jobs[1].Workers == 4, "rebuild escalates up to 4 workers")
+            assert(jobMetrics().Escalations == 3)
         """)
 
     def test_job_tick_budget_and_domain_worker_cap_bound_the_engine(self):
@@ -570,24 +672,42 @@ class DomainJobsTests(unittest.TestCase):
         lua = self.runtime()
         lua.execute(RECT + r"""
             local structures = {}
-            for index = 1, 8 do
-                table.insert(structures, makeStructure({ 12 + index, 0, 12 }))
+            for index = 1, 11 do
+                table.insert(structures, makeStructure({ 11 + index, 0, 12 }))
             end
             ArmyBrains[1].Structures = structures
-            RosterTick()  -- snapshot of intact structures, no jobs
+            RosterTick()  -- snapshot of 11 intact structures
 
             ArmyBrains[1].Structures = {}
-            RosterTick()  -- all eight vanished at once
+            RosterTick()  -- all 11 vanished at once
 
+            local snap = jobSnapshot()
             local metrics = jobMetrics()
-            assert(metrics.RebuildCreated == 6,
-                "rebuild creation stops at MaxRebuildJobsPerDomain (6)")
-            assert(table.getn(domainJobList(jobSnapshot())) == 6)
+            assert(metrics.RebuildCreated == 8,
+                "active rebuild creation stops at MaxRebuildJobsPerDomain (8)")
+            assert(table.getn(domainJobList(snap)) == 8)
+            assert(snap.Domains["1"].PendingRebuilds == 3,
+                "overflow destroyed structures wait in PendingRebuilds instead of vanishing")
+
+            -- Complete the first batch (fast completed structures appear on those 8 spots):
+            local rebuilt = {}
+            for index = 1, 8 do
+                table.insert(rebuilt, makeStructure({ 11 + index, 0, 12 }))
+            end
+            ArmyBrains[1].Structures = rebuilt
+            RosterTick() -- completes first 8
+            RosterTick() -- drains remaining 3 from PendingRebuilds into active rebuilds
+
+            snap = jobSnapshot()
+            assert(jobMetrics().RebuildCreated == 11,
+                "all 11 vanished structures eventually get rebuild jobs")
+            assert(snap.Domains["1"].PendingRebuilds == 0)
         """)
 
     def test_repair_creation_wins_slots_over_rebuild_flood(self):
         lua = self.runtime()
         lua.execute(RECT + r"""
+            -- Rebuild now has strict priority over repair for job slots:
             local intact = {}
             for index = 1, 8 do
                 table.insert(intact, makeStructure({ 12 + index, 0, 12 }))
@@ -604,15 +724,49 @@ class DomainJobsTests(unittest.TestCase):
             RosterTick()
 
             local metrics = jobMetrics()
-            assert(metrics.RepairCreated == 8,
-                "repair jobs take their slots before the rebuild diff runs")
-            assert(metrics.RebuildCreated == 4,
-                "rebuilds fill only the four slots repair left free")
+            assert(metrics.RebuildCreated == 8,
+                "rebuild jobs take slots FIRST before repair scan runs")
+            assert(metrics.RepairCreated == 4,
+                "repairs fill only the four slots left after rebuilds")
+
+            -- Even if 12 repairs already fill MaxJobsPerDomain, a vanished
+            -- structure evicts a repair slot so rebuild is never starved.
+            RemoveAtPosition({ Position = { 15, 0, 15 } })
+            Create({ Polygon = {
+                { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
+            } })
+            local twelveDamaged = {}
+            for index = 1, 12 do
+                table.insert(twelveDamaged,
+                    makeStructure({ 11 + index, 0, 14 }, { Hp = 40 }))
+            end
+            local vitalGenerator = makeStructure({ 25, 0, 25 }, { Bp = "urb1301" })
+            table.insert(twelveDamaged, vitalGenerator)
+            ArmyBrains[1].Structures = twelveDamaged
+            RosterTick() -- 12 repair slots full, vitalGenerator intact in snapshot
+
+            local afterBlast = {}
+            for index = 1, 12 do
+                table.insert(afterBlast, twelveDamaged[index])
+            end
+            ArmyBrains[1].Structures = afterBlast -- vitalGenerator vanished!
+            RosterTick()
+
+            local hasVitalRebuild = false
+            for _, job in pairs(jobSnapshot().Domains["2"].Jobs) do
+                if job.Kind == "rebuild" and job.Key == "rebuild:25:25" then
+                    hasVitalRebuild = true
+                end
+            end
+            assert(hasVitalRebuild,
+                "vanished structure evicts a repair slot when MaxJobsPerDomain is full")
         """)
 
     def test_repair_jobs_get_workers_before_rebuild_jobs(self):
         lua = self.runtime()
         lua.execute(RECT + r"""
+            -- Rebuild now claims workers FIRST ahead of repair, and preempts
+            -- busy repair workers when a new rebuild has no free engineer:
             local damaged = {}
             for index = 1, 6 do
                 table.insert(damaged,
@@ -646,9 +800,174 @@ class DomainJobsTests(unittest.TestCase):
                     rebuildWorkers = rebuildWorkers + job.Workers
                 end
             end
-            assert(repairWorkers == 6,
-                "the repair pass claims the whole domain worker cap first")
-            assert(rebuildWorkers == 0, "rebuilds wait for free workers")
+            assert(rebuildWorkers == 4,
+                "rebuild pass claims workers FIRST ahead of repair")
+            assert(repairWorkers == 2,
+                "repair receives only the remaining 2 slots of JobWorkerCap (6)")
+
+            -- Now verify preemption: when only 2 engineers exist in total and
+            -- BOTH are already repairing damaged structures, a newly destroyed
+            -- turret preempts one repair worker onto rebuild!
+            RemoveAtPosition({ Position = { 15, 0, 15 } })
+            Create({ Polygon = {
+                { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
+            } })
+            local wallA = makeStructure({ 14, 0, 14 }, { Hp = 60 })
+            local wallB = makeStructure({ 16, 0, 14 }, { Hp = 60 })
+            local turret = makeStructure({ 20, 0, 20 }, { Bp = "urb2301" })
+            local onlyA = makeJobEngineer({ 14, 0, 15 })
+            local onlyB = makeJobEngineer({ 16, 0, 15 })
+            ArmyBrains[1].Structures = { wallA, wallB, turret }
+            ArmyBrains[1].Engineers = { onlyA, onlyB }
+            RosterTick() -- both engineers busy repairing wallA & wallB
+
+            ArmyBrains[1].Structures = { wallA, wallB } -- turret destroyed!
+            RosterTick()
+
+            local d2Rebuilds = 0
+            for _, job in pairs(jobSnapshot().Domains["2"].Jobs) do
+                if job.Kind == "rebuild" then
+                    d2Rebuilds = d2Rebuilds + job.Workers
+                end
+            end
+            assert(d2Rebuilds == 1,
+                "busy repair worker is safely preempted so rebuild starts immediately")
+        """)
+
+    def test_faf_nil_returning_issue_commands_do_not_swarm_engineers(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            -- Exact reproduction of game_28255170: in real FAF, Moho IssueRepair /
+            -- IssueGuard and SimHooks IssueBuildMobile return nil, and
+            -- IssueBuildMobile takes ~3 ticks before populating GetCommandQueue().
+            IssueRepair = function(units, target)
+                local unit = units[1]
+                assert(table.getn(unit.Queue) == 0)
+                table.insert(repairCalls, { Unit = unit, Target = target })
+                pushOrder(unit, 20)
+                return nil
+            end
+            IssueBuildMobile = function(units, position, blueprintId, buildTable)
+                local unit = units[1]
+                assert(table.getn(unit.Queue) == 0)
+                table.insert(buildCalls, {
+                    Unit = unit,
+                    Position = { position[1], position[2], position[3] },
+                    BlueprintId = blueprintId,
+                    BuildTable = buildTable,
+                })
+                -- Simulate 3-tick delayed queue population: empty on issuance tick!
+                unit.Idle = false
+                unit.DelayedBuildToken = {}
+                return nil
+            end
+
+            local damaged = makeStructure({ 15, 0, 15 }, { Hp = 50 })
+            local doomed = makeStructure({ 22, 0, 22 }, { Bp = "urb2301" })
+            ArmyBrains[1].Structures = { damaged, doomed }
+            for index = 1, 8 do
+                table.insert(ArmyBrains[1].Engineers,
+                    makeJobEngineer({ 14 + index, 0, 18 }))
+            end
+
+            RosterTick() -- damaged gets 1 solo repairer (NOT all 8 engineers!)
+            assert(table.getn(repairCalls) == 1,
+                "nil-returning IssueRepair must send 1 solo engineer, never swarm all 8")
+            assert(jobMetrics().Assigned == 1)
+
+            -- Destroy doomed structure -> nil-returning delayed IssueBuildMobile:
+            ArmyBrains[1].Structures = { damaged }
+            RosterTick()
+            assert(table.getn(buildCalls) == 1,
+                "nil-returning IssueBuildMobile must send 1 builder, never swarm")
+            local builder = buildCalls[1].Unit
+            -- 3 ticks later in Sim, C++ populates GetCommandQueue():
+            builder.Queue = { { _c_object = builder.DelayedBuildToken, commandType = 8 } }
+            RosterTick()
+            assert(table.getn(buildCalls) == 1, "builder stays bound across scans")
+        """)
+
+    def test_upgraded_structure_rebuild_and_peaceful_upgrade_suppression(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            __blueprints = {
+                urb4207 = { General = { UpgradesFrom = "urb4206" } },
+                urb4206 = { General = { UpgradesFrom = "urb4205" } },
+                urb4205 = { General = { UpgradesFrom = "urb4204" } },
+                urb4204 = { General = { UpgradesFrom = "urb4202" } },
+                urb1202 = { General = { UpgradesFrom = "urb1103" } },
+            }
+
+            local shieldEd5 = makeStructure({ 16, 0, 16 }, { Bp = "urb4207" })
+            local mexT1 = makeStructure({ 24, 0, 24 }, { Bp = "urb1103" })
+            local engT1 = makeJobEngineer({ 15, 0, 15 })
+            engT1.CanBuild = function(self, bp) return bp == "urb1103" end
+            local engT2 = makeJobEngineer({ 15.5, 0, 15.5 }) -- closer than T3, but 4 hops down
+            engT2.CanBuild = function(self, bp) return bp == "urb4202" end
+            local engT3 = makeJobEngineer({ 20, 0, 20 }) -- 1 hop down (urb4206)
+            engT3.CanBuild = function(self, bp) return bp == "urb4206" end
+
+            ArmyBrains[1].Structures = { shieldEd5, mexT1 }
+            ArmyBrains[1].Engineers = { engT1, engT2, engT3 }
+            RosterTick() -- baseline snapshot
+
+            -- 1) mexT1 peacefully upgrades in-place to mexT2 at (24, 24), while
+            --    shieldEd5 is destroyed by enemy fire at (16, 16):
+            local mexT2 = makeStructure(
+                { 24, 0, 24 }, { Bp = "urb1202", Built = true, Progress = 0.2 }
+            )
+            ArmyBrains[1].Structures = { mexT2 }
+            RosterTick()
+
+            assert(jobMetrics().RebuildCreated == 1,
+                "peaceful mex upgrade suppressed; only destroyed ED5 shield rebuilt")
+            assert(table.getn(buildCalls) == 1)
+            assert(buildCalls[1].Unit == engT3,
+                "T3 engineer (1 downgrade hop urb4206) preferred over closer T2 (4 hops urb4202)")
+            assert(buildCalls[1].BlueprintId == "urb4206")
+        """)
+
+    def test_fast_rebuild_orphaned_foundation_repair_and_manual_override(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            local wall = makeStructure({ 15, 0, 15 }, { Bp = "urb5101" })
+            local pgen = makeStructure({ 22, 0, 22 }, { Bp = "urb1301" })
+            local e1 = makeJobEngineer({ 14, 0, 14 })
+            local e2 = makeJobEngineer({ 21, 0, 21 })
+            local e3 = makeJobEngineer({ 25, 0, 25 })
+            ArmyBrains[1].Structures = { wall, pgen }
+            ArmyBrains[1].Engineers = { e1, e2, e3 }
+            RosterTick() -- baseline
+
+            ArmyBrains[1].Structures = {}
+            RosterTick() -- 2 rebuilds created
+            assert(jobMetrics().RebuildCreated == 2)
+
+            -- 1) Wall finishes completely between two 5s scans (never seen as BeingBuilt),
+            --    while pgen has a half-built foundation whose primary builder dies:
+            local finishedWall = makeStructure({ 15, 0, 15 }, { Bp = "urb5101", Built = false })
+            local halfPgen = makeStructure(
+                { 22, 0, 22 }, { Bp = "urb1301", Built = true, Progress = 0.4 }
+            )
+            e2.Dead = true
+            ArmyBrains[1].Structures = { finishedWall, halfPgen }
+            RosterTick()
+
+            assert(jobMetrics().Completed == 1,
+                "fast <5s wall rebuild completes even when never observed BeingBuilt")
+            assert(table.getn(guardCalls) == 0,
+                "orphaned rebuild foundation must NOT use IssueGuard")
+            assert(table.getn(repairCalls) == 1 and repairCalls[1].Target == halfPgen,
+                "orphaned rebuild foundation resumes via IssueRepair so FA finishes it")
+
+            -- 2) Player manually overrides e3 with a custom Move order: mod must
+            --    preserve player's queue and detach e3 cleanly.
+            local resumer = repairCalls[1].Unit
+            local playerToken = {}
+            resumer.Queue = { { _c_object = playerToken, commandType = 2, x = 80, y = 0, z = 80 } }
+            RosterTick()
+            assert(table.getn(resumer.Queue) == 1 and resumer.Queue[1]._c_object == playerToken,
+                "player's manual command is never cleared")
         """)
 
 
