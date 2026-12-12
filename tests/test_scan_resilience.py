@@ -120,7 +120,89 @@ class ScanResilienceTests(unittest.TestCase):
         # The monitor contains slices, contains domains, and restarts itself.
         self.assertIn("local ok, err = pcall(RosterTickSlice, sliceIndex)", source)
         self.assertIn('ReportScanError("domain " .. tostring(domain.Id) .. " scan", err)', source)
-        self.assertIn("RosterStaleTicks", source)
+        self.assertIn("RosterWatch.StaleTicks", source)
+        # v34: the scan thread must bow out of a dead simulation instead of
+        # reading GameTick and units of a torn-down match (game_28259025).
+        self.assertIn("RosterWatch.StopForTeardown()", source)
+        self.assertIn('RosterWatch.ReadRawGlobal("GameTick")', source)
+
+    def test_the_monitor_bows_out_when_the_simulation_is_gone(self):
+        """game_28259025 (v32): the match ended at 00:37:20, the engine dropped
+        ``GameTick`` and every unit of the torn-down simulation, and our forked
+        scan kept going: 111 "access to nonexistent global variable GameTick"
+        reports and 137 GetHealth errors later the client ended in a crash
+        report while the other player's log stopped cleanly at "Run time".
+        """
+        lua = self.runtime()
+        lua.execute(r"""
+            ArmyBrains[1].Engineers = { makeJobEngineer({ 20, 0, 20 }) }
+
+            -- The match is running: the tick reads fine and Create forks the
+            -- scan thread with a live heartbeat.
+            GameTick = function() return 5000 end
+            Create({ Active = true, Polygon = { { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 } } })
+            assert(table.getn(threads) == 1, "Create must fork the roster monitor")
+
+            -- The match ends: the engine drops the global, and a plain read of
+            -- it raises under strict globals exactly like v32 did.
+            GameTick = nil
+            local strictReads = 0
+            setmetatable(_G, { __index = function(_, key)
+                if key == "GameTick" then
+                    strictReads = strictReads + 1
+                    error('access to nonexistent global variable "GameTick"')
+                end
+            end })
+
+            local waits = 0
+            WaitTicks = function()
+                waits = waits + 1
+                if waits > 20 then
+                    error("still scanning a dead simulation")
+                end
+            end
+
+            local ok, err = pcall(threads[1])
+            assert(ok, "the monitor must bow out cleanly, got " .. tostring(err))
+            assert(waits == 5,
+                "five dead slices, then the sixth stops the loop, got " .. tostring(waits))
+            assert(strictReads <= 1,
+                "at most one strict-global raise per teardown, got " .. tostring(strictReads))
+
+            local noted = false
+            for _, message in pairs(logs) do
+                if string.find(message, "simulation ended", 1, true) then
+                    noted = true
+                end
+            end
+            assert(noted, "the stop is written to the log once")
+
+            -- Nothing may fork a new scan thread for a dead simulation.
+            local before = table.getn(threads)
+            Create({ Polygon = { { 40, 0, 40 }, { 50, 0, 40 }, { 50, 0, 50 }, { 40, 0, 50 } } })
+            assert(table.getn(threads) == before,
+                "a dead simulation must not get another scan thread")
+        """)
+
+    def test_a_readable_tick_re_arms_the_monitor(self):
+        """A stop that was not a teardown (save/load, restarting sim) heals on
+        the next user action instead of leaving the base unmaintained."""
+        lua = self.runtime()
+        lua.execute(r"""
+            GameTick = function() return 100 end
+            Create({ Active = true, Polygon = { { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 } } })
+            assert(table.getn(threads) == 1, "Create must fork the roster monitor")
+
+            GameTick = nil
+            WaitTicks = function() end
+            Create({ Polygon = { { 40, 0, 40 }, { 50, 0, 40 }, { 50, 0, 50 }, { 40, 0, 50 } } })
+            assert(table.getn(threads) == 1, "a dead simulation is not restarted")
+
+            -- The simulation is back (the stop was a false alarm).
+            GameTick = function() return 700 end
+            Create({ Polygon = { { 90, 0, 90 }, { 99, 0, 90 }, { 99, 0, 99 }, { 90, 0, 99 } } })
+            assert(table.getn(threads) == 2, "a readable tick forks the monitor again")
+        """)
 
 
 if __name__ == "__main__":

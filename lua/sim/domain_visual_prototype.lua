@@ -652,16 +652,56 @@ local function HasTrackedMoves()
 end
 
 local RosterMonitorActive = false
-local RosterLastSliceTick = 0     -- v19 watchdog heartbeat
-local RosterStaleTicks = RosterScanIntervalTicks * 6
+
+--- v34: everything the roster watchdog needs lives in one table. The main chunk
+--- of this file already sits on the Lua 5.0 limit of 200 locals, so new state
+--- cannot simply be another `local`.
+local RosterWatch = {
+    LastTick = 0,           -- v19 watchdog heartbeat
+    StaleTicks = RosterScanIntervalTicks * 6,
+    Misses = 0,             -- slices in a row without a readable tick
+    MissLimit = 6,          -- about three seconds of a dead simulation
+    Teardown = false,       -- the scan thread bowed out for good
+    TickFallbackOff = false,-- a plain read of GameTick already proved unavailable
+}
+
 local ReportScanError = false     -- defined with JobsMetrics; forward declared
 
-local function ReadGameTick()
-    -- Strict-globals safe read: the watchdog must never raise on its own.
-    local readOk, readTick = pcall(function()
-        return GameTick
+--- Reads a global without going through the strict-globals metatable.
+--- game_28259025 (v32) ended with 111 "access to nonexistent global variable
+--- GameTick" reports: after the match closed, every plain read of the vanished
+--- global raised, and the engine writes every raise to the log even when a
+--- pcall contains it. rawget never triggers that metatable, so a torn-down
+--- simulation stays quiet.
+RosterWatch.ReadRawGlobal = function(name)
+    local ok, value = pcall(function()
+        return rawget(getfenv(), name)
     end)
-    if not readOk or not IsEngineFunction(readTick) then
+    if ok then
+        return value
+    end
+
+    return nil
+end
+
+RosterWatch.ReadTick = function()
+    -- Strict-globals safe read: the watchdog must never raise on its own.
+    local readTick = RosterWatch.ReadRawGlobal("GameTick")
+    if readTick == nil and not RosterWatch.TickFallbackOff then
+        -- The engine may expose it through the globals metatable instead of a
+        -- plain key. That read raises once the match is gone, so one failure is
+        -- enough to switch the fallback off for good.
+        local readOk, fallback = pcall(function()
+            return GameTick
+        end)
+        if readOk then
+            readTick = fallback
+        else
+            RosterWatch.TickFallbackOff = true
+        end
+    end
+
+    if not IsEngineFunction(readTick) then
         return false
     end
 
@@ -671,6 +711,19 @@ local function ReadGameTick()
     end
 
     return false
+end
+
+--- v34: the match is gone (game over, teardown or a restart in progress), so
+--- the scan thread stops instead of touching units of a corpse. LOG itself may
+--- already be unavailable at teardown, hence the pcall.
+RosterWatch.StopForTeardown = function()
+    RosterMonitorActive = false
+    RosterCycle = false
+    RosterWatch.Misses = 0
+    RosterWatch.Teardown = true
+    pcall(function()
+        LOG("Supreme Commander Domain E4: simulation ended; roster monitor stopped")
+    end)
 end
 
 local function HasStaff()
@@ -740,9 +793,21 @@ local function MonitorRoster()
                 end
             end
 
-            local tick = ReadGameTick()
+            local tick = RosterWatch.ReadTick()
             if tick then
-                RosterLastSliceTick = tick
+                RosterWatch.LastTick = tick
+                RosterWatch.Misses = 0
+            else
+                if RosterWatch.LastTick > 0 then
+                    RosterWatch.Misses = RosterWatch.Misses + 1
+                end
+                if RosterWatch.Misses >= RosterWatch.MissLimit then
+                    -- v34: no tick for six slices means there is nothing left to
+                    -- scan. Reading units now is what raised 137 GetHealth
+                    -- errors in game_28259025 right before the crash report.
+                    RosterWatch.StopForTeardown()
+                    return
+                end
             end
 
             WaitTicks(RosterSliceTicks)
@@ -759,18 +824,30 @@ local function MonitorRoster()
 end
 
 local function EnsureRosterMonitor()
+    local currentTick = RosterWatch.ReadTick()
+    if currentTick then
+        -- A readable tick re-arms the monitor: a stop that was not a teardown
+        -- heals itself on the next user action.
+        RosterWatch.Teardown = false
+    elseif RosterWatch.Teardown or RosterWatch.LastTick > 0 then
+        -- v34: the tick disappeared together with the simulation. Forking
+        -- another scan thread here is exactly what flooded the v32 log.
+        RosterWatch.StopForTeardown()
+        return
+    end
+
     if RosterMonitorActive then
         -- Watchdog: a thread that died without clearing the flag used to stop
         -- every later scan (and therefore every rebuild) for the rest of the
         -- match. If the heartbeat is stale, restart the monitor.
-        local tick = ReadGameTick()
-        if tick and RosterLastSliceTick > 0
-            and (tick - RosterLastSliceTick) > RosterStaleTicks
+        local tick = currentTick
+        if tick and RosterWatch.LastTick > 0
+            and (tick - RosterWatch.LastTick) > RosterWatch.StaleTicks
         then
             if ReportScanError then
                 ReportScanError(
                     "roster monitor",
-                    "no scan for " .. tostring(tick - RosterLastSliceTick) .. " ticks; restarting"
+                    "no scan for " .. tostring(tick - RosterWatch.LastTick) .. " ticks; restarting"
                 )
             end
             RosterMonitorActive = false
@@ -782,7 +859,8 @@ local function EnsureRosterMonitor()
 
     RosterMonitorActive = true
     RosterCycle = false
-    RosterLastSliceTick = ReadGameTick() or 0
+    RosterWatch.Misses = 0
+    RosterWatch.LastTick = currentTick or 0
     ForkThread(MonitorRoster)
 end
 
@@ -1911,7 +1989,14 @@ function AssignSelected(data, selection, secureUnits)
 
     local domain = FindContainingDomain(owner, position)
     if not domain then
-        LOG(string.format("Supreme Commander Domain E2: no owned domain at staffing click for army %d", owner))
+        -- v34: the click point is what makes a missed Staff click diagnosable
+        -- (11 of them in game_28259025 were just empty ground).
+        LOG(string.format(
+            "Supreme Commander Domain E2: no owned domain at staffing click for army %d at (%.1f, %.1f)",
+            owner,
+            position[1],
+            position[3]
+        ))
         return
     end
 
