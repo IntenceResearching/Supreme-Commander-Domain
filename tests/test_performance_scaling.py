@@ -245,7 +245,7 @@ buildGrid = function(army, columns, rows, size, step, structuresPerDomain, engin
         for column = 0, columns - 1 do
             local x = 10 + column * step
             local z = 10 + row * step
-            Create({ Polygon = rectangleAt(x, z, size) })
+            Create({ Active = true, Polygon = rectangleAt(x, z, size) })
             for index = 1, structuresPerDomain do
                 local offset = (index - 1) * 1.5
                 local hp = 100
@@ -330,8 +330,8 @@ class PerformanceScalingTests(unittest.TestCase):
         lua = self.runtime()
         lua.execute(r"""
             sourceArmy = 1
-            Create({ Polygon = rectangleAt(10, 10, 20) })
-            Create({ Polygon = rectangleAt(20, 20, 20) })
+            Create({ Active = true, Polygon = rectangleAt(10, 10, 20) })
+            Create({ Active = true, Polygon = rectangleAt(20, 20, 20) })
 
             -- Four structures sit inside both rectangles.
             local overlap = {}
@@ -352,7 +352,7 @@ class PerformanceScalingTests(unittest.TestCase):
         lua = self.runtime()
         lua.execute(r"""
             sourceArmy = 1
-            Create({ Polygon = rectangleAt(10, 10, 8) })
+            Create({ Active = true, Polygon = rectangleAt(10, 10, 8) })
             local damaged = makeStructure({ 12, 0, 12 }, { Hp = 40 })
             local engineers = {}
             for index = 1, 40 do
@@ -377,7 +377,7 @@ class PerformanceScalingTests(unittest.TestCase):
         lua = self.runtime()
         lua.execute(r"""
             sourceArmy = 1
-            Create({ Polygon = rectangleAt(10, 10, 8) })
+            Create({ Active = true, Polygon = rectangleAt(10, 10, 8) })
             local damaged = makeStructure({ 12, 0, 12 }, { Hp = 40 })
             local engineers = {}
             for index = 1, 40 do
@@ -400,7 +400,7 @@ class PerformanceScalingTests(unittest.TestCase):
         lua = self.runtime()
         lua.execute(r"""
             sourceArmy = 1
-            Create({ Polygon = rectangleAt(10, 10, 8) })
+            Create({ Active = true, Polygon = rectangleAt(10, 10, 8) })
             local damaged = makeStructure({ 12, 0, 12 }, { Hp = 40 })
 
             -- The engineer looks idle to the (memoised) candidate scan and is

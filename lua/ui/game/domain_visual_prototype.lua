@@ -29,6 +29,10 @@ local BracketThickness = 0.42      -- thick corner brackets
 local TickThickness = 0.26         -- small mid-edge ticks
 local BracketFraction = 0.22       -- bracket length as a share of the edge
 local TickLength = 2.4             -- tick length in metres (points inward)
+-- How far a cold domain's border is washed towards white.
+local ColdOutlineWhiten = 0.45
+local ColdBracketWhiten = 0.55
+local ColdHighlightWhiten = 0.65
 local OutlineDimFactor = 0.55      -- multiplier applied to the army colour
 local HighlightMix = 0.55          -- mix towards white when hovered
 local PulseAmplitude = 0.28        -- bracket thickness wobble
@@ -87,7 +91,7 @@ local ApplyVisualVisibility = false
 local PanelPreferenceId = "supreme_commander_domain_panel_v3"
 local PanelDefaultLeft = 200
 local PanelDefaultTop = 124
-local PanelDefaultRight = 646
+local PanelDefaultRight = 800
 local PanelDefaultBottom = 464
 local PanelRowHeight = 15
 local PanelRowFontSize = 11
@@ -96,10 +100,10 @@ local PanelRowLimit = 32
 -- buttons, so a folded panel is still a usable block instead of two stray lines.
 local PanelCollapsedHeight = 120
 local PanelMinimumHeight = 150
-local PanelButtonWidth = 100
+local PanelButtonWidth = 112
 local PanelButtonHeight = 26
 local PanelButtonGap = 6
-local PanelMinimumWidth = 446
+local PanelMinimumWidth = 600
 -- Window height spent on the title bar and frame, and on the two header lines
 -- plus the button row: the remainder is the space the domain rows may use.
 local PanelWindowChrome = 40
@@ -345,17 +349,13 @@ end
 
 -- Hover feedback: the thin outline steps up to the owner colour and the thick
 -- brackets go bright, then back again - no extra shapes are created for it.
-local function ApplyVisualHighlight(visual, highlighted)
-    if not visual or visual.Highlighted == highlighted then
-        return
-    end
-
-    visual.Highlighted = highlighted
-    local colors = visual.Colors
+local function PaintVisual(visual)
+    local colors = visual and visual.Colors
     if not colors then
         return
     end
 
+    local highlighted = visual.Highlighted == true
     local outlineColor = highlighted and colors.Bracket or colors.Outline
     local bracketColor = highlighted and colors.Highlight or colors.Bracket
 
@@ -370,6 +370,16 @@ local function ApplyVisualHighlight(visual, highlighted)
         end)
     end
 end
+
+local function ApplyVisualHighlight(visual, highlighted)
+    if not visual or visual.Highlighted == highlighted then
+        return
+    end
+
+    visual.Highlighted = highlighted
+    PaintVisual(visual)
+end
+
 
 local function CreateAssistMarker(position)
     local assist = CommandMeshResources and CommandMeshResources.Guard
@@ -465,8 +475,19 @@ local function MixColor(value, factor, towardsWhite)
     )
 end
 
-local function GetVisualColors(ownerColor)
+-- v33: a cold domain keeps the owner's hue but is washed towards white, so a
+-- glance tells "this zone only remembers what was destroyed" from "this zone is
+-- working". Nothing else about the decoration changes.
+local function GetVisualColors(ownerColor, active)
     local hex = NormalizeColor(ownerColor)
+    if active == false then
+        return {
+            Outline = MixColor(hex, ColdOutlineWhiten, true),
+            Bracket = MixColor(hex, ColdBracketWhiten, true),
+            Highlight = MixColor(hex, ColdHighlightWhiten, true),
+        }
+    end
+
     return {
         Outline = MixColor(hex, OutlineDimFactor, false),
         Bracket = hex,
@@ -592,7 +613,9 @@ local function CreateVisual(domain)
 
     DestroyVisual(domain.Id)
 
-    local colors = GetVisualColors(GetOwnerColor(domain.Owner))
+    local ownerColor = GetOwnerColor(domain.Owner)
+    local cold = domain.Active ~= true
+    local colors = GetVisualColors(ownerColor, not cold)
     local center = GetPolygonCenter(domain.Polygon)
     local visual = {
         Shapes = {},        -- thin perimeter lines
@@ -600,6 +623,9 @@ local function CreateVisual(domain)
         Marker = false,
         StaffCount = IsFiniteNumber(domain.StaffCount) and domain.StaffCount or 0,
         Owner = domain.Owner,
+        OwnerColor = ownerColor,
+        Active = not cold,
+        Cold = cold,
         Polygon = CopyPolygon(domain.Polygon),
         Colors = colors,
         Detail = false,
@@ -683,6 +709,7 @@ local function EnsureDomainState(id)
             Unbuilt = 0,
             Pending = 0,
             Scanned = false,
+            Active = false,
         }
         DomainState[id] = state
     end
@@ -1102,6 +1129,7 @@ function ProcessSync(events)
                 if state then
                     state.Owner = event.Domain.Owner
                     state.Staff = Counter(event.Domain.StaffCount)
+                    state.Active = event.Domain.Active == true
                     changed = true
                 end
             end
@@ -1159,6 +1187,11 @@ local function RefreshButtons()
     if StaffButton and StaffButton.label then
         local label = CurrentMode == "staff" and "Staff ON" or "Staff"
         StaffButton.label:SetText(label)
+    end
+
+    if ActivityButton and ActivityButton.label then
+        local label = CurrentMode == "activity" and "Activity ON" or "Change Activity"
+        ActivityButton.label:SetText(label)
     end
 
     if ViewButton and ViewButton.label then
@@ -1410,6 +1443,8 @@ local function SetMode(mode)
         LOG("Supreme Commander Domain E2: delete mode enabled; left-click your domains to remove them")
     elseif CurrentMode == "staff" then
         LOG("Supreme Commander Domain E3: staff mode enabled; select engineers, then left-click inside a domain")
+    elseif CurrentMode == "activity" then
+        LOG("Supreme Commander Domain E4: activity mode enabled; left-click a domain to make it cold or hot")
     else
         LOG("Supreme Commander Domain E2: domain mode disabled")
     end
@@ -1420,6 +1455,14 @@ function ToggleCreateMode()
         SetMode(false)
     else
         SetMode("draw")
+    end
+end
+
+function ToggleActivityMode()
+    if CurrentMode == "activity" then
+        SetMode(false)
+    else
+        SetMode("activity")
     end
 end
 
@@ -1698,6 +1741,26 @@ function ShouldConsumeWorldEvent(event)
         and event.Modifiers.Left
 end
 
+-- v33 Change Activity: the click position picks the domain, Sim flips its state
+-- and publishes an upsert, so the border repaints from the sync event.
+local function SubmitActivityChange(worldView, mouseX, mouseY)
+    local position = GetWorldPosition(worldView, mouseX, mouseY)
+    if not position then
+        WARN("Supreme Commander Domain E4: click a domain on the map to change its activity")
+        return
+    end
+
+    local ok, errorMessage = pcall(function()
+        SimCallback({
+            Func = "FafBaseDomainsE4Activity",
+            Args = { Position = position },
+        })
+    end)
+    if not ok then
+        WARN("Supreme Commander Domain E4: could not submit activity change: " .. tostring(errorMessage))
+    end
+end
+
 -- v32 Staff button: the click position picks the domain, the engine attaches
 -- the current selection (`addUnitSelection` is a boolean, not a unit table -
 -- game_28250974). Sim resolves both through SecureUnits.
@@ -1755,6 +1818,9 @@ function HandleWorldViewEvent(worldView, event)
         return true
     elseif CurrentMode == "staff" then
         SubmitStaffAssignment(worldView, event.MouseX, event.MouseY)
+        return true
+    elseif CurrentMode == "activity" then
+        SubmitActivityChange(worldView, event.MouseX, event.MouseY)
         return true
     end
 
@@ -1889,13 +1955,18 @@ local function CreatePanelButtons(client)
     StaffButton = CreatePanelButton(client, "Staff", 4, function()
         ToggleStaffMode()
     end)
+    -- v33: cold <-> hot for the domain under the cursor. A cold domain only
+    -- remembers what was destroyed; a hot one hires and rebuilds as before.
+    ActivityButton = CreatePanelButton(client, "Change Activity", 5, function()
+        ToggleActivityMode()
+    end)
 end
 
 local function EnsurePanelWidthFitsButtons()
     -- A saved panel position from v19/v20 can be narrower than the three button
     -- columns, and CreateWindowStd restores that width. Widen it once, so the
     -- View button is never clipped off the panel.
-    local requiredWidth = 8 + 4 * PanelButtonWidth + 3 * PanelButtonGap + 8
+    local requiredWidth = 8 + 5 * PanelButtonWidth + 4 * PanelButtonGap + 8
     pcall(function()
         if Panel.Width() < requiredWidth then
             Panel.Right:Set(Panel.Left() + requiredWidth)

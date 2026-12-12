@@ -26,7 +26,7 @@ local rectangle%s = {
     { %d, 0, %d }, { %d, 0, %d }, { %d, 0, %d }, { %d, 0, %d },
 }
 sourceArmy = %d
-Create({ Polygon = rectangle%s })
+Create({ Active = true, Polygon = rectangle%s })
 sourceArmy = 1
 """
 
