@@ -608,6 +608,85 @@ class StaffingUiTests(unittest.TestCase):
             assert(visibleIn(33, 48) == false, "an enemy domain is hidden")
         """)
 
+    def test_ally_domains_behave_exactly_like_own_ones_in_every_view_mode(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "HandleWorldViewEvent = HandleWorldViewEvent"
+        )
+        lua.execute(r"""
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            enemyArmies = { [3] = true }
+            IsEnemy = function(army, focus) return enemyArmies[army] == true end
+            GetArmiesTable = function()
+                return { armiesTable = {
+                    [1] = { color = "3f8fd6", team = 1 },
+                    [2] = { color = "d6a13f", team = 1 },
+                    [3] = { color = "d63f3f", team = 2 },
+                } }
+            end
+
+            local function visibleIn(fromIndex, toIndex)
+                local count = 0
+                for index = fromIndex, toIndex do
+                    if not Shapes[index].hidden then count = count + 1 end
+                end
+                return count
+            end
+
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, StaffCount = 1,
+                    Polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} } } },
+                { Action = "upsert", Domain = { Id = 2, Owner = 2, StaffCount = 0,
+                    Polygon = { {40,0,40}, {60,0,40}, {60,0,60}, {40,0,60} } } },
+                { Action = "upsert", Domain = { Id = 3, Owner = 3, StaffCount = 0,
+                    Polygon = { {70,0,70}, {90,0,70}, {90,0,90}, {70,0,90} } } },
+            })
+            prototype.CreateButtons({})
+            local viewButton = Buttons[3]
+
+            -- all: own + ally drawn, enemy not.
+            assert(visibleIn(1, 16) == 16)
+            assert(visibleIn(17, 32) == 16, "an ally zone is drawn like an own one")
+            assert(visibleIn(33, 48) == 0)
+            assert(Shapes[17].Color ~= Shapes[1].Color,
+                "an ally keeps its own army colour, not the player's")
+
+            -- none: the ally zone disappears too.
+            viewButton.OnClick()
+            assert(visibleIn(1, 16) == 0 and visibleIn(17, 32) == 0)
+
+            -- cursor: hovering the ally zone shows it, own one hides.
+            viewButton.OnClick()
+            local worldView = setmetatable({
+                GetRootFrame = function() return {} end,
+            }, { __index = WorldView })
+            prototype.HandleWorldViewEvent(worldView, {
+                Type = "MouseMotion", MouseX = 50, MouseY = 50,
+            })
+            assert(visibleIn(1, 16) == 0)
+            assert(visibleIn(17, 32) == 16, "cursor mode reveals an ally zone")
+            assert(visibleIn(33, 48) == 0, "and still never an enemy one")
+
+            -- all + hover: the ally zone highlights like an own one.
+            viewButton.OnClick()
+            local allyOutlineBefore = Shapes[17].Color
+            local allyBracketBefore = Shapes[21].Color
+            prototype.HandleWorldViewEvent(worldView, {
+                Type = "MouseMotion", MouseX = 15, MouseY = 15,
+            })
+            assert(Shapes[17].Color == allyOutlineBefore,
+                "moving onto an own zone resets the ally highlight")
+            prototype.HandleWorldViewEvent(worldView, {
+                Type = "MouseMotion", MouseX = 50, MouseY = 50,
+            })
+            assert(Shapes[17].Color ~= allyOutlineBefore, "ally outline brightens on hover")
+            assert(Shapes[21].Color ~= allyBracketBefore, "ally brackets brighten on hover")
+
+            -- The ally beacon is shown exactly like the own one.
+            assert(Meshes[1].hidden == false and Meshes[2].hidden == false)
+            assert(Meshes[3].hidden == true)
+        """)
+
     def test_observers_see_every_domain(self):
         lua = self.runtime(
             "CreateButtons = CreateButtons, ProcessSync = ProcessSync",
