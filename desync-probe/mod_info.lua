@@ -1,0 +1,13 @@
+name = "Desync Probe"
+uid = "desync_probe_1"
+version = 1
+copyright = "Copyright © 2026 MacJoystick. Distributed under the FAF vault license."
+description = "Desync Probe is a passive diagnostic sim mod: it changes nothing in the game, it only writes one machine-readable snapshot of the simulation start into every client's log. Each client logs the sim mod mount order it actually used, then every unit alive at start with the blueprint values that decide whether two clients simulate the same game (max health, build cost mass and energy, build time, shield), plus per-army and total hashes. Two logs of one game can then be compared line by line, so a desync is attributed to a concrete difference - a different mount order, a different blueprint field, a different file - instead of guesswork. No options, no settings file, no UI, no units and no economy changes: install it in any lobby, alone or next to other mods, and nothing in the match behaves differently. The records are prefixed [SCD_MODFINGER] - that is only the log format name (kept compatible with the already published Supreme Commander Domain v29 and with the analysis scripts); the probe does not require that mod. Analysis: python3 tools/modfinger.py game_A.log game_B.log, or python3 tools/desync_verdict.py with any set of client logs. AI disclosure: produced with extensive AI assistance - an AI wrote and reviewed the code, tests and documentation, while a human designed the rules, supplied in-game test logs and verified gameplay. Attribution: original work by MacJoystick; hooked FAF/GPG game files stay under their original copyrights (Gas Powered Games / Forged Alliance Forever)."
+author = "MacJoystick"
+github = "https://github.com/IntenceResearching/Supreme-Commander-Domain"
+selectable = true
+enabled = true
+exclusive = false
+ui_only = false
+conflicts = {}
+requires = {}

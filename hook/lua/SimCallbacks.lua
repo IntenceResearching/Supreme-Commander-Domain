@@ -62,21 +62,9 @@ do
         WrapSelfDestruct("ToggleSelfDestruct")
         WrapSelfDestruct("SelfDestruct")
 
-        -- v29: write the mod fingerprint (mount order + initial unit state) so
-        -- any later desync can be attributed to a concrete difference between
-        -- two clients instead of guesswork. Import and start are contained: a
-        -- missing file or a broken dump must not disturb the callbacks above.
-        local fingerprintOk, fingerprint = pcall(function()
-            return import(modLocation .. "/lua/sim/mod_fingerprint.lua")
-        end)
-        if fingerprintOk and type(fingerprint) == "table" and type(fingerprint.Schedule) == "function" then
-            local startOk, startError = pcall(fingerprint.Schedule)
-            if not startOk then
-                WARN("Supreme Commander Domain E2: mod fingerprint did not start: " .. tostring(startError))
-            end
-        else
-            WARN("Supreme Commander Domain E2: mod fingerprint module unavailable")
-        end
+        -- v30: the desync fingerprint lives in its own passive mod
+        -- (`desync-probe/`), so this gameplay mod no longer writes diagnostic
+        -- records and works for everyone, whether or not the probe is loaded.
     else
         WARN("Supreme Commander Domain E2: mod location not found; visual callbacks were not registered")
     end
