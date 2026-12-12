@@ -309,3 +309,38 @@ ModBuildJournal[coordKey] = { BlueprintId, OrderedAtTick, State, Worker }  -- «
 - UI-панель метрик jobs: Sync-событие `Action="jobs"` уже публикуется,
   рендер — отдельная узкая задача.
 - Factory queue — вне объёма E4.
+
+## v20: E5 (owner-approved demolition) и E6 (factory queue) — как сделано
+
+**E5, запись намерения.** Ручного пути нет: намерение пишет hook, а не игрок.
+`hook/lua/SimCallbacks.lua` оборачивает `Callbacks.ToggleSelfDestruct` и
+`Callbacks.SelfDestruct`, вызывает `prototype.MarkOwnerSelfDestruct(units)` и
+возвращает результат оригинала. Симулятор хранит per-entity метки
+`{ Tick, Reason }` (потолок 256, TTL 600 тиков) в одной таблице `Approval`;
+`Approval.Key` читает `EntityId` через `pcall` (мок-юниты и non-entity значения
+не должны падать), `Approval.Validate` снимает метку у живого здания без
+`SelfDestructThread` на следующем проходе, `Approval.Consume` расходует метку в
+момент исчезновения здания из снапшота. Reclaim живого здания ловится
+`unit:AddUnitCallback(fn, "OnReclaimed")` — FAF вызывает его из
+`Unit:OnReclaimed(reclaimer)` до удаления Unit, поэтому veto ставится до `Destroy`.
+Условие owner-ности: `reclaimer.Army == claimedUnit.Army`. Сработка veto:
+`ForgetModBuild`, забывание queue-снимка и `OwnerDemolitions` в метриках,
+rebuild не заказывается даже если место и blueprint доступны.
+
+Почему не `OnKilled`: `OnKilled` одинаков для вражеского урона, окружения и
+Ctrl+K; различить их можно только по снятому намерению, а не по факту смерти.
+
+**E6, снимок очереди.** Фабрика определяется по blueprint (`CategoriesHash.FACTORY`
+или `Categories`), не по id. `GetCommandQueue()` → пары `{BlueprintId, Count}`
+(потолок 32 записи, порядок исходный), `UnitBeingBuilt` — отдельно.
+Снимок не обновляется у строящейся фабрики и у цели активной rebuild-задачи,
+чтобы пустая очередь фундамента не затирала запомненную. Reissue — один раз в
+`ProcessJob` перед `FinishJob`: `IssueBuildFactory(factory, bp, count)` сначала
+для незавершённого юнита, затем для ожидающих заказов; запись расходуется
+безусловно. `Repeat` не восстанавливается — в Sim этого поля нет (только
+`UserUnit:IsRepeatQueue` в UI), и это записано как ограничение, а не догадка.
+
+**Что осталось на runtime-тест:** реальные FAF-вызовы `ToggleSelfDestruct`
+(share ACU guardrail), multi-select и `InstantDeath`-ветка, внешняя гибель во
+время отсчёта, отмена reclaim при двух reclaimers, capture очереди по событиям
+`OnStartBuild`/`OnStopBuild` вместо пятисекундного скана, modded-фабрика.

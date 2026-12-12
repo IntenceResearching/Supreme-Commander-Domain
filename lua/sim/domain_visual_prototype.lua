@@ -2394,6 +2394,10 @@ local JobsMetrics = {
     ExternalRepair = 0,
     AbandonedAdopted = 0,
     DroughtCapRaises = 0,
+    OwnerDemolitions = 0,      -- E5: rebuilds suppressed by owner intent
+    FactoryQueuesCaptured = 0, -- E6: factory queues snapshotted
+    FactoryQueuesRestored = 0, -- E6: queues reissued after a rebuild
+    FactoryOrdersRestored = 0, -- E6: production orders reissued in total
     Errors = 0,          -- v19: contained scan failures (see ReportScanError)
     ErrorLogs = 0,
 }
@@ -2485,6 +2489,409 @@ local function ForgetModBuild(position)
     if ModBuildJournal[key] ~= nil then
         ModBuildJournal[key] = nil
     end
+end
+
+-- Factory detection is blueprint driven (no faction or unit id in this mod):
+-- every blueprint carries CategoriesHash/Categories, so a structure record
+-- already answers "is this a factory?" without another engine query.
+local function BlueprintIsFactory(blueprint)
+    if type(blueprint) ~= "table" then
+        return false
+    end
+
+    local hash = blueprint.CategoriesHash
+    if type(hash) == "table" and hash["FACTORY"] then
+        return true
+    end
+
+    local list = blueprint.Categories
+    if type(list) == "table" then
+        for index = 1, table.getn(list) do
+            if list[index] == "FACTORY" then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+-- E5 + E6 state lives in two tables on purpose: the Sim chunk is already close
+-- to Lua 5.0's 200-local limit and every namespace below would otherwise cost
+-- a dozen local slots.
+--
+-- E5: owner-approved demolition (Ctrl+K self-destruct, or reclaim of a live
+-- structure by its own army) must never be rebuilt. The intent is recorded the
+-- moment FAF starts the self-destruct countdown (hook/lua/SimCallbacks.lua calls
+-- MarkOwnerSelfDestruct before FAF's ToggleSelfDestruct) or the moment a reclaim
+-- completes on a tracked structure (Unit:AddUnitCallback "OnReclaimed"), and it
+-- is consumed when the structure disappears from the snapshot.
+--
+-- E6: factory queue snapshot and restore. The Sim side of FAF exposes the
+-- production queue as the factory's command queue (lua/sim/commands/
+-- copy-queue.lua reads it exactly this way) and reissuing is IssueBuildFactory.
+-- Repeat cannot be captured: only UserUnit (UI) has IsRepeatQueue, so a restored
+-- factory never pretends to know the old repeat state.
+local Approval = {
+    Cap = 256,              -- veto entries (owner-approved demolition)
+    Ticks = 600,            -- a veto older than 60 s is dropped
+    LogLimit = 5,
+    Logs = 0,
+    Entries = {},
+    QueueCap = 32,          -- production orders remembered per factory
+    QueueEntries = {},
+    QueueCount = 0,
+}
+
+function Approval.Key(unit)
+    if unit == nil then
+        return false
+    end
+
+    local readOk, id = pcall(function()
+        return unit.EntityId
+    end)
+    if not readOk or type(id) ~= "number" then
+        return false
+    end
+
+    return id
+end
+
+function Approval.Record(unit, reason)
+    local key = Approval.Key(unit)
+    if not key then
+        return false
+    end
+
+    -- Bounded memory: drop the oldest record when the table is full. Scans are
+    -- the only consumer, so this is a safety valve rather than normal traffic.
+    local count = 0
+    for _ in pairs(Approval.Entries) do
+        count = count + 1
+    end
+    if count >= Approval.Cap then
+        local oldestKey, oldestTick = false, false
+        for id, entry in pairs(Approval.Entries) do
+            if not oldestTick or entry.Tick < oldestTick then
+                oldestKey, oldestTick = id, entry.Tick
+            end
+        end
+        if oldestKey then
+            Approval.Entries[oldestKey] = nil
+        end
+    end
+
+    Approval.Entries[key] = { Tick = JobsTickCounter, Reason = reason }
+    return true
+end
+
+function Approval.Clear(unit)
+    local key = Approval.Key(unit)
+    if key and Approval.Entries[key] ~= nil then
+        Approval.Entries[key] = nil
+        return true
+    end
+
+    return false
+end
+
+function Approval.Consume(entityId)
+    if type(entityId) ~= "number" then
+        return false
+    end
+
+    if Approval.Entries[entityId] == nil then
+        return false
+    end
+
+    Approval.Entries[entityId] = nil
+    return true
+end
+
+-- A self-destruct mark is only valid while FAF's five second countdown runs: the
+-- unit dies inside that window, so a marked structure that is still alive on a
+-- later pass (cancelled, or filtered out of the selection by FAF) must lose the
+-- mark instead of vetoing an unrelated rebuild later.
+function Approval.Validate(unit)
+    local key = Approval.Key(unit)
+    if not key or Approval.Entries[key] == nil then
+        return
+    end
+
+    local pendingOk, pending = pcall(function()
+        return unit.SelfDestructThread
+    end)
+    if pendingOk and not pending then
+        Approval.Entries[key] = nil
+    end
+end
+
+function Approval.Prune()
+    for id, entry in pairs(Approval.Entries) do
+        if JobsTickCounter - entry.Tick > Approval.Ticks then
+            Approval.Entries[id] = nil
+        end
+    end
+end
+
+--- Records (or cancels) the owner-approved self-destruct of the given units.
+--- Called by the SimCallbacks hook *before* FAF's ToggleSelfDestruct runs: FAF
+--- keeps a live SelfDestructThread during its five second countdown, so a second
+--- Ctrl+K on the same unit cancels the demolition instead of repeating it
+--- (lua/selfdestruct.lua).
+---@param units Unit[]
+---@return number marked, number cleared
+function MarkOwnerSelfDestruct(units)
+    if type(units) ~= "table" then
+        return 0, 0
+    end
+
+    local marked, cleared = 0, 0
+    for index = 1, table.getn(units) do
+        local unit = units[index]
+        local aliveOk, alive = pcall(function()
+            return IsEntity(unit) and not unit.Dead
+        end)
+        if aliveOk and alive then
+            local pendingOk, pending = pcall(function()
+                return unit.SelfDestructThread
+            end)
+            if pendingOk and pending then
+                -- This click toggles an already running countdown off.
+                if Approval.Clear(unit) then
+                    cleared = cleared + 1
+                end
+            elseif Approval.Record(unit, "self-destruct") then
+                marked = marked + 1
+            end
+        end
+    end
+
+    return marked, cleared
+end
+
+-- Installs the reclaim veto once per tracked structure. FAF calls
+-- Unit:OnReclaimed(reclaimer) when a reclaim finishes (lua/sim/Unit.lua), which
+-- is exactly the "the owner took this building away on purpose" signal.
+function Approval.EnsureReclaimVeto(unit)
+    if unit == nil or unit.__supremeDomainReclaimVeto then
+        return
+    end
+
+    if not IsEngineFunction(unit.AddUnitCallback) then
+        return
+    end
+
+    unit.__supremeDomainReclaimVeto = true
+    pcall(function()
+        unit:AddUnitCallback(function(claimedUnit, reclaimer)
+            local sameArmy = false
+            local armyOk = pcall(function()
+                sameArmy = reclaimer ~= nil
+                    and claimedUnit ~= nil
+                    and reclaimer.Army == claimedUnit.Army
+            end)
+            if armyOk and sameArmy then
+                Approval.Record(claimedUnit, "owner reclaim")
+            end
+        end, "OnReclaimed")
+    end)
+end
+
+function Approval.ReadOrders(unit)
+    local ok, queue = pcall(function()
+        return unit:GetCommandQueue()
+    end)
+    if not ok or type(queue) ~= "table" then
+        return false
+    end
+
+    local orders = {}
+    local total = table.getn(queue)
+    for index = 1, total do
+        local order = queue[index]
+        if type(order) == "table" and type(order.blueprintId) == "string" then
+            local last = orders[table.getn(orders)]
+            if last ~= nil and last.BlueprintId == order.blueprintId then
+                last.Count = last.Count + 1
+            else
+                table.insert(orders, { BlueprintId = order.blueprintId, Count = 1 })
+                if table.getn(orders) >= Approval.QueueCap then
+                    break
+                end
+            end
+        end
+    end
+
+    return orders
+end
+
+function Approval.ReadInProgress(unit)
+    local ok, built = pcall(function()
+        return unit.UnitBeingBuilt
+    end)
+    if not ok or built == nil then
+        return false
+    end
+
+    local bpOk, blueprint = pcall(function()
+        return built:GetBlueprint()
+    end)
+    if not bpOk or type(blueprint) ~= "table" or not blueprint.BlueprintId then
+        return false
+    end
+
+    local progress = 0
+    local progressOk, fraction = pcall(function()
+        return built:GetFractionComplete()
+    end)
+    if progressOk and type(fraction) == "number" then
+        progress = fraction
+    end
+
+    return { BlueprintId = blueprint.BlueprintId, Progress = progress }
+end
+
+function Approval.EvictOldestQueue()
+    local oldestKey, oldestTick = false, false
+    for key, entry in pairs(Approval.QueueEntries) do
+        if not oldestTick or entry.Tick < oldestTick then
+            oldestKey, oldestTick = key, entry.Tick
+        end
+    end
+    if oldestKey then
+        Approval.QueueEntries[oldestKey] = nil
+        Approval.QueueCount = Approval.QueueCount - 1
+    end
+end
+
+function Approval.CaptureQueue(domain, unit, rec)
+    if rec.IsFactory ~= true then
+        return
+    end
+
+    -- Never snapshot a factory that is still being rebuilt (or is the target of
+    -- an active rebuild job): its empty queue would overwrite the remembered one
+    -- before Approval.RestoreQueue gets to reissue it.
+    if rec.BeingBuilt then
+        return
+    end
+    if DomainJobs(domain)["rebuild:" .. PositionKey(rec.Pos)] ~= nil then
+        return
+    end
+
+    local orders = Approval.ReadOrders(unit)
+    if orders == false then
+        return
+    end
+
+    local key = PositionKey(rec.Pos)
+    local had = Approval.QueueEntries[key] ~= nil
+
+    if table.getn(orders) == 0 then
+        -- The player emptied the queue: nothing to restore later.
+        if had then
+            Approval.QueueEntries[key] = nil
+            Approval.QueueCount = Approval.QueueCount - 1
+        end
+        return
+    end
+
+    local inProgress = Approval.ReadInProgress(unit)
+    if had then
+        Approval.QueueEntries[key].Orders = orders
+        Approval.QueueEntries[key].BeingBuilt = inProgress
+        Approval.QueueEntries[key].Tick = JobsTickCounter
+        return
+    end
+
+    if Approval.QueueCount >= 64 then
+        Approval.EvictOldestQueue()
+    end
+
+    Approval.QueueEntries[key] = {
+        Orders = orders,
+        BeingBuilt = inProgress,
+        BlueprintId = rec.Bp,
+        DomainId = domain.Id,
+        Tick = JobsTickCounter,
+    }
+    Approval.QueueCount = Approval.QueueCount + 1
+    JobsMetrics.FactoryQueuesCaptured = JobsMetrics.FactoryQueuesCaptured + 1
+end
+
+function Approval.ForgetQueue(position)
+    local key = PositionKey(position)
+    if Approval.QueueEntries[key] ~= nil then
+        Approval.QueueEntries[key] = nil
+        Approval.QueueCount = Approval.QueueCount - 1
+    end
+end
+
+function Approval.RestoreQueue(domain, job, target)
+    if not target or job == nil then
+        return false
+    end
+
+    local key = PositionKey(job.Pos)
+    local entry = Approval.QueueEntries[key]
+    if entry == nil then
+        return false
+    end
+
+    -- Consume the entry either way: a restore may happen at most once.
+    Approval.QueueEntries[key] = nil
+    Approval.QueueCount = Approval.QueueCount - 1
+
+    local readOk, blueprint = pcall(function()
+        return target:GetBlueprint()
+    end)
+    if not readOk or not BlueprintIsFactory(blueprint) then
+        return false
+    end
+
+    local issueOk, issue = pcall(function()
+        return IssueBuildFactory
+    end)
+    if not issueOk or not IsEngineFunction(issue) then
+        return false
+    end
+
+    local restored = 0
+    local built = entry.BeingBuilt
+    if built and built.BlueprintId then
+        if pcall(issue, { target }, built.BlueprintId, 1) then
+            restored = restored + 1
+        end
+    end
+
+    local orders = entry.Orders or {}
+    for index = 1, table.getn(orders) do
+        local order = orders[index]
+        if type(order.BlueprintId) == "string" then
+            local count = order.Count or 1
+            if pcall(issue, { target }, order.BlueprintId, count) then
+                restored = restored + count
+            end
+        end
+    end
+
+    JobsMetrics.FactoryQueuesRestored = JobsMetrics.FactoryQueuesRestored + 1
+    JobsMetrics.FactoryOrdersRestored = JobsMetrics.FactoryOrdersRestored + restored
+    if Approval.Logs < Approval.LogLimit then
+        Approval.Logs = Approval.Logs + 1
+        LOG(string.format(
+            "Supreme Commander Domain E6: restored %d production orders in rebuilt factory of domain %d at (%.1f, %.1f)%s",
+            restored,
+            domain.Id,
+            job.Pos[1],
+            job.Pos[3],
+            built and built.BlueprintId and " (in-progress unit restarted from 0%)" or ""
+        ))
+    end
+
+    return restored > 0
 end
 
 local function DomainPendingRebuilds(domain)
@@ -3608,6 +4015,7 @@ local function ProcessJob(domain, job)
             end
         else
             if not rec.BeingBuilt then
+                Approval.RestoreQueue(domain, job, job.Target)
                 FinishJob(domain, job, "construction finished", false)
                 return
             end
@@ -4096,13 +4504,23 @@ ReadStructureSnapshot = function(unit, knownPosition)
         BeingBuilt = false,
         Progress = 0,
         OriginalBuilder = false,
+        IsFactory = false,
+        EntityId = false,
     }
+
+    local idRead, entityId = pcall(function()
+        return unit.EntityId
+    end)
+    if idRead and type(entityId) == "number" then
+        snapshot.EntityId = entityId
+    end
 
     local bpRead, blueprint = pcall(function()
         return unit:GetBlueprint()
     end)
     if bpRead and type(blueprint) == "table" then
         snapshot.Bp = blueprint.BlueprintId or false
+        snapshot.IsFactory = BlueprintIsFactory(blueprint)
     end
 
     local healthRead, health, maxHealth = pcall(function()
@@ -4251,10 +4669,16 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
                     Hp = snapshot.Hp,
                     BeingBuilt = snapshot.BeingBuilt,
                     Progress = snapshot.Progress,
+                    IsFactory = snapshot.IsFactory and true or false,
+                    EntityId = snapshot.EntityId,
                     InitialBuilder = false,
                     AbandonedSinceTick = false,
                     AbandonedProgress = 0,
                 }
+
+                Approval.EnsureReclaimVeto(unit)
+                Approval.Validate(unit)
+                Approval.CaptureQueue(domain, unit, rec)
 
                 seen[unit] = rec
                 local pKey = PositionKey(rec.Pos)
@@ -4318,7 +4742,24 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
                 and buildingAtSpot.Rec.Bp
                 and BlueprintUpgradesFrom(buildingAtSpot.Rec.Bp, rec.Bp))
 
-        if not peacefulUpgrade then
+        if Approval.Consume(rec.EntityId) then
+            -- E5 hard rule: the owner destroyed this structure on purpose
+            -- (Ctrl+K countdown completed, or its own army reclaimed the live
+            -- building). It is not an accident, so it must not come back.
+            ForgetModBuild(position)
+            Approval.ForgetQueue(position)
+            JobsMetrics.OwnerDemolitions = JobsMetrics.OwnerDemolitions + 1
+            if Approval.Logs < Approval.LogLimit then
+                Approval.Logs = Approval.Logs + 1
+                LOG(string.format(
+                    "Supreme Commander Domain E5: rebuild suppressed for owner-demolished %s at (%.1f, %.1f) in domain %d",
+                    tostring(rec.Bp or "structure"),
+                    position[1],
+                    position[3],
+                    domain.Id
+                ))
+            end
+        elseif not peacefulUpgrade then
             local rebuildKey = "rebuild:" .. pKey
             local job = CreateJob(
                 domain,
@@ -4738,6 +5179,7 @@ end
 -- The per-pass plan shared by every slice of one scan pass.
 local function BeginRosterCycle()
     JobsTickCounter = JobsTickCounter + 1
+    Approval.Prune()
     local domains = CollectDomainList()
 
     return {
@@ -4800,6 +5242,7 @@ function JobsTick()
     -- by one-shot callers such as Create).
     local opened = MemoOpen()
     JobsTickCounter = JobsTickCounter + 1
+    Approval.Prune()
     if next(Domains) ~= nil then
         local domains = CollectDomainList()
         for index = 1, table.getn(domains) do

@@ -296,7 +296,7 @@ class StaffRosterTests(unittest.TestCase):
             assert(latest.Action == "staff" and latest.Id == 1 and latest.Count == 1)
         """)
 
-    def test_sim_callback_hook_registers_and_forwards_staff_selection(self):
+    def test_sim_callback_hook_registers_domain_callbacks_without_staff(self):
         lua = self.runtime()
         lua.globals().simPrototype = lua.table_from({
             "Create": lua.globals().Create,
@@ -305,7 +305,7 @@ class StaffRosterTests(unittest.TestCase):
         })
         lua.execute(r"""
             __active_mods = {
-                { uid = "supreme_commander_domain_12", location = "/mock-mod" },
+                { uid = "supreme_commander_domain_20", location = "/mock-mod" },
             }
             Callbacks = {}
             engineer = { Army = 1, Kind = "engineer" }
@@ -314,19 +314,49 @@ class StaffRosterTests(unittest.TestCase):
         lua.execute(r"""
             assert(type(Callbacks.FafBaseDomainsE2Create) == "function")
             assert(type(Callbacks.FafBaseDomainsE2Remove) == "function")
-            assert(type(Callbacks.FafBaseDomainsE3Staff) == "function")
+            -- Staffing is fully automatic: the manual entry point is gone, so a
+            -- stale client cannot assign engineers behind the engine's back.
+            assert(Callbacks.FafBaseDomainsE3Staff == nil)
 
             Callbacks.FafBaseDomainsE2Create({ Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
-            Callbacks.FafBaseDomainsE3Staff(
-                { Position = { 15, 0, 15 } },
-                { engineer }
-            )
 
             local latest = Sync.FafBaseDomainsE2[table.getn(Sync.FafBaseDomainsE2)]
-            assert(latest.Action == "staff" and latest.Id == 1 and latest.Count == 1)
+            assert(latest.Action == "upsert")
+            assert(latest.Domain.Id == 1)
         """)
+
+    def test_self_destruct_hook_records_intent_and_calls_the_original(self):
+        lua = self.runtime()
+        lua.execute(r"""
+            marks = 0
+            originals = 0
+            simPrototype = {
+                Create = function() end,
+                RemoveAtPosition = function() end,
+                MarkOwnerSelfDestruct = function(units)
+                    marks = marks + table.getn(units)
+                    return table.getn(units), 0
+                end,
+            }
+            __active_mods = {
+                { uid = "supreme_commander_domain_20", location = "/mock-mod" },
+            }
+            Callbacks = {}
+            Callbacks.ToggleSelfDestruct = function(data, units)
+                originals = originals + 1
+                return "faf-result"
+            end
+        """)
+        lua.execute(SIM_CALLBACK_SOURCE)
+        result = lua.execute(r"""
+            return Callbacks.ToggleSelfDestruct({ owner = 1 }, { {}, {} })
+        """)
+        self.assertEqual(result, "faf-result",
+                         "E5 must not swallow FAF's own self-destruct handling")
+        self.assertEqual(lua.globals().marks, 2)
+        self.assertEqual(lua.globals().originals, 1)
 
     def test_sim_callback_hook_matches_uid_prefix_only(self):
         lua = self.runtime()
@@ -362,7 +392,7 @@ class StaffRosterTests(unittest.TestCase):
         lua.execute(r"""
             assert(type(Callbacks.FafBaseDomainsE2Create) == "function")
             assert(type(Callbacks.FafBaseDomainsE2Remove) == "function")
-            assert(type(Callbacks.FafBaseDomainsE3Staff) == "function")
+            assert(Callbacks.FafBaseDomainsE3Staff == nil)
         """)
 
     def test_staff_validator_is_injected_when_global_is_unavailable(self):
