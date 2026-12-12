@@ -170,8 +170,6 @@ UnProject = function(worldView, screenPosition)
     return { screenPosition[1], 0, screenPosition[2] }
 end
 PostDragger = function(rootFrame, button, dragger) activeDragger = dragger end
-selectedUnits = { { Army = 1, Kind = "engineer" } }
-GetSelectedUnits = function() return selectedUnits end
 callbackCalls = {}
 SimCallback = function(data, addUnitSelection)
     table.insert(callbackCalls, { Data = data, AddUnitSelection = addUnitSelection })
@@ -190,7 +188,7 @@ class StaffingUiTests(unittest.TestCase):
         lua.globals().prototype = prototype
         return lua
 
-    def test_staff_button_routes_world_click_and_selection_to_sim(self):
+    def test_panel_buttons_route_draw_and_delete_modes(self):
         lua = self.runtime(
             "CreateButtons = CreateButtons, "
             "HandleWorldViewEvent = HandleWorldViewEvent, "
@@ -198,7 +196,7 @@ class StaffingUiTests(unittest.TestCase):
         )
         lua.execute(r"""
             __active_mods = {
-                { uid = "supreme_commander_domain_19", location = "/mock-mod" },
+                { uid = "supreme_commander_domain_20", location = "/mock-mod" },
             }
             baseWorldViewCalls = 0
             stockWorldView = {
@@ -212,53 +210,59 @@ class StaffingUiTests(unittest.TestCase):
         lua.execute(WORLDVIEW_HOOK_SOURCE)
         lua.execute(r"""
             prototype.CreateButtons({})
-            assert(table.getn(Buttons) == 3)
+            -- v20: the system is automatic, so the manual Staff button is gone:
+            -- only Draw and Delete remain.
+            assert(table.getn(Buttons) == 2)
+            assert(Buttons[1].label.text == "Draw")
+            assert(Buttons[2].label.text == "Delete")
 
-            -- The v19 panel is a real faction window: title, remembered
-            -- position id, translucent frame, and the three action buttons.
-            assert(table.getn(Windows) == 1)
             local window = Windows[1]
             assert(window.Title == "Supreme Commander Domains")
             assert(window.PreferenceId == "supreme_commander_domain_panel")
             assert(window.windowAlpha == 0.82)
             assert(window.Pinned == true)
             assert(window.minimumResize[1] == 240)
-            assert(Buttons[1].label.text == "Staff")
-            assert(Buttons[2].label.text == "Draw")
-            assert(Buttons[3].label.text == "Delete")
-            assert(Buttons[1].width == 76 and Buttons[1].height == 26)
+            assert(Buttons[1].width == 100 and Buttons[1].height == 26)
+            assert(Buttons[1].x == 8 and Buttons[2].x == 114)
 
-            -- The first created control is the new Staff button.
-            Buttons[1].OnClick()
             local worldView = setmetatable({
                 GetRootFrame = function() return {} end,
             }, { __index = WorldView })
-            local event = {
+            local press = {
                 Type = "ButtonPress",
                 Modifiers = { Left = true },
                 MouseX = 15,
                 MouseY = 15,
             }
 
-            -- Active-mode input is handled before FAF's stock selection/orders.
-            assert(WorldView.HandleEvent(worldView, event) == true)
+            -- Draw mode consumes the click before FAF's stock selection/orders
+            -- and submits the dragged rectangle to the Sim callback.
+            Buttons[1].OnClick()
+            assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 0)
             assert(activeDragger ~= nil)
-
-            -- Releasing the click must request the engine-attached selection:
-            -- FAF's second SimCallback argument is the boolean
-            -- addUnitSelection flag, never the unit table itself.
-            activeDragger:OnRelease()
+            activeDragger:OnRelease(30, 30)
             assert(table.getn(callbackCalls) == 1)
-            assert(callbackCalls[1].Data.Func == "FafBaseDomainsE3Staff")
-            assert(callbackCalls[1].Data.Args.Position[1] == 15)
-            assert(callbackCalls[1].Data.Args.Position[3] == 15)
-            assert(callbackCalls[1].AddUnitSelection == true)
-
-            -- With Staff mode disabled, the stock world view receives the click.
-            Buttons[1].OnClick()
-            assert(WorldView.HandleEvent(worldView, event) == true)
+            assert(callbackCalls[1].Data.Func == "FafBaseDomainsE2Create")
+            assert(table.getn(callbackCalls[1].Data.Args.Polygon) == 4)
+            -- Draw is a one-shot mode: it clears itself after the drag.
+            assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 1)
+
+            -- Delete mode routes a plain click to the removal callback.
+            Buttons[2].OnClick()
+            assert(WorldView.HandleEvent(worldView, press) == true)
+            assert(baseWorldViewCalls == 1)
+            activeDragger:OnRelease()
+            assert(table.getn(callbackCalls) == 2)
+            assert(callbackCalls[2].Data.Func == "FafBaseDomainsE2Remove")
+            assert(callbackCalls[2].Data.Args.Position[1] == 15)
+            assert(callbackCalls[2].Data.Args.Position[3] == 15)
+
+            -- Toggling the mode off hands the click back to the stock view.
+            Buttons[2].OnClick()
+            assert(WorldView.HandleEvent(worldView, press) == true)
+            assert(baseWorldViewCalls == 2)
         """)
 
     def test_domain_panel_lists_every_domain_and_keeps_its_state(self):

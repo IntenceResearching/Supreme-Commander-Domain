@@ -1,7 +1,6 @@
--- E2 owns the visual-domain callbacks; E3 also accepts an explicit staffing
--- action. The staffing path records membership and may issue only the
--- narrowly gated one-shot move; Sim-side auto-recruit fills domains that
--- have no explicit staff.
+-- E2 owns the visual-domain callbacks; staffing is fully automatic (E3), so
+-- there is no manual staff callback any more. The mod also observes FAF's
+-- self-destruct entry points to honour owner-approved demolition (E5).
 do
     -- Vault updates require a new uid per release (VAULT.md), so the mod is
     -- located by its stable uid prefix instead of an exact match.
@@ -19,18 +18,6 @@ do
 
     if modLocation then
         local prototype = import(modLocation .. "/lua/sim/domain_visual_prototype.lua")
-
-        -- The base SimCallbacks chunk defines SecureUnits in its own module
-        -- environment; the imported prototype cannot resolve it as a global
-        -- (FAF strict globals raise on unknown reads -- game_28251274), so
-        -- capture the validator here and pass it into the staffing path.
-        local okSecure, secureUnitsValidator = pcall(function()
-            return SecureUnits
-        end)
-        if not okSecure then
-            secureUnitsValidator = false
-            WARN("Supreme Commander Domain E2: game SecureUnits validator is unavailable")
-        end
 
         -- v19: a failed request must never break the caller's chunk. The mod
         -- contains its own scan work, but the entry points are guarded too.
@@ -53,11 +40,27 @@ do
             end)
         end
 
-        Callbacks.FafBaseDomainsE3Staff = function(data, selection)
-            GuardedRun("staff", function()
-                prototype.AssignSelected(data, selection, secureUnitsValidator)
-            end)
+        -- E5: a completed Ctrl+K must never be rebuilt. FAF routes the command
+        -- through Callbacks.ToggleSelfDestruct (lua/SimCallbacks.lua ->
+        -- lua/selfdestruct.lua), so the mod remembers the owner's intent before
+        -- the original handler starts its five second countdown. A second Ctrl+K
+        -- on the same units clears the mark again (toggle off).
+        local function WrapSelfDestruct(callbackName)
+            local previous = Callbacks[callbackName]
+            if type(previous) ~= "function" then
+                return
+            end
+
+            Callbacks[callbackName] = function(data, units)
+                GuardedRun("self-destruct intent", function()
+                    prototype.MarkOwnerSelfDestruct(units)
+                end)
+                return previous(data, units)
+            end
         end
+
+        WrapSelfDestruct("ToggleSelfDestruct")
+        WrapSelfDestruct("SelfDestruct")
     else
         WARN("Supreme Commander Domain E2: mod location not found; visual callbacks were not registered")
     end

@@ -10,9 +10,4 @@ if keyActions then
         action = 'UI_Lua import("/lua/keymap/misckeyactions.lua").FafBaseDomainsE2ToggleDeleteMode()',
         category = "mods",
     }
-
-    keyActions.faf_base_domains_e3_staff = {
-        action = 'UI_Lua import("/lua/keymap/misckeyactions.lua").FafBaseDomainsE3ToggleStaffMode()',
-        category = "mods",
-    }
 end

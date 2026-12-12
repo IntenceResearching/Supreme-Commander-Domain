@@ -36,10 +36,3 @@ function FafBaseDomainsE2ToggleDeleteMode()
         prototype.ToggleDeleteMode()
     end
 end
-
-function FafBaseDomainsE3ToggleStaffMode()
-    local prototype = GetFafBaseDomainsE2Ui()
-    if prototype then
-        prototype.ToggleStaffMode()
-    end
-end

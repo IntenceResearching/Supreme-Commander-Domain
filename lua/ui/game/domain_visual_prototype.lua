@@ -1,5 +1,6 @@
--- Local UI renderer and input modes for rectangular domains and E3 staffing.
--- Domain ownership and engineer membership remain Sim-owned.
+-- Local UI renderer and input modes for rectangular domains.
+-- Domain ownership and engineer membership remain Sim-owned and automatic:
+-- the UI exposes only Draw and Delete, the Sim keeps the roster filled.
 local Dragger = import("/lua/maui/dragger.lua").Dragger
 local DraggerInit = Dragger.__init
 local Group = import("/lua/maui/group.lua").Group
@@ -21,7 +22,7 @@ local PreviewThickness = 0.35
 local MaximumFiniteInput = 1000000000
 
 local Visuals = {}
-local CurrentMode = false -- false, "draw", "delete", or "staff"
+local CurrentMode = false -- false, "draw", or "delete"
 local ActiveDragger = false
 
 -- v19 domain panel: one movable, semi-transparent, collapsible window replaces
@@ -42,7 +43,6 @@ local DomainState = {}       -- domain id -> merged upsert/staff/jobs state
 local JobsSummaryText = "no scan data yet"
 local DrawButton = false
 local DeleteButton = false
-local StaffButton = false
 
 local PanelPreferenceId = "supreme_commander_domain_panel"
 local PanelDefaultLeft = 10
@@ -54,7 +54,7 @@ local PanelRowFontSize = 11
 local PanelRowLimit = 32
 local PanelCollapsedHeight = 96
 local PanelMinimumHeight = 150
-local PanelButtonWidth = 76
+local PanelButtonWidth = 100
 local PanelButtonHeight = 26
 local PanelColorNormal = "ffe3e3e3"
 local PanelColorDim = "ffb9b9b9"
@@ -655,10 +655,6 @@ local function RefreshButtons()
         DeleteButton.label:SetText(label)
     end
 
-    if StaffButton and StaffButton.label then
-        local label = CurrentMode == "staff" and "Staff ON" or "Staff"
-        StaffButton.label:SetText(label)
-    end
 end
 
 local function CancelActiveDragger()
@@ -714,8 +710,6 @@ local function SetMode(mode)
         LOG("Supreme Commander Domain E2: draw mode enabled; drag between opposite rectangle corners")
     elseif CurrentMode == "delete" then
         LOG("Supreme Commander Domain E2: delete mode enabled; left-click your domains to remove them")
-    elseif CurrentMode == "staff" then
-        LOG("Supreme Commander Domain E3: staffing mode enabled; left-click your domain to add/release selected engineers")
     else
         LOG("Supreme Commander Domain E2: domain mode disabled")
     end
@@ -737,13 +731,6 @@ function ToggleDeleteMode()
     end
 end
 
-function ToggleStaffMode()
-    if CurrentMode == "staff" then
-        SetMode(false)
-    else
-        SetMode("staff")
-    end
-end
 
 local function CopyPosition(position)
     return { position[1], position[2], position[3] }
@@ -978,32 +965,6 @@ local DeleteClickDragger = Class(Dragger) {
                     WARN("Supreme Commander Domain E2: could not submit domain removal: " .. tostring(errorMessage))
                 end
             end
-        elseif not self.Moved and CurrentMode == "staff" then
-            local position = GetWorldPosition(self.WorldView, self.StartX, self.StartY)
-            local selection = GetSelectedUnits()
-            if not position then
-                WARN("Supreme Commander Domain E3: click inside a domain on the map")
-            elseif type(selection) ~= "table" or table.getn(selection) == 0 then
-                WARN("Supreme Commander Domain E3: select one or more engineers before staffing a domain")
-            else
-                local ok, errorMessage = pcall(function()
-                    -- FAF's SimCallback second argument is the boolean
-                    -- addUnitSelection flag (lua/userInit.lua): passing true
-                    -- makes the engine attach the current selection, which Sim
-                    -- receives as the callback's second parameter. Passing the
-                    -- unit table itself fails with "boolean expected but got
-                    -- table" (seen in game_28250974 on FAF 3841).
-                    SimCallback({
-                        Func = "FafBaseDomainsE3Staff",
-                        Args = { Position = position },
-                    }, true)
-                end)
-                if not ok then
-                    WARN("Supreme Commander Domain E3: could not submit staffing request: " .. tostring(errorMessage))
-                else
-                    LOG("Supreme Commander Domain E3: staffing request submitted; waiting for Sim sync")
-                end
-            end
         end
 
         self:Destroy()
@@ -1047,7 +1008,7 @@ function HandleWorldViewEvent(worldView, event)
 
         RectangleDragger(worldView, startPoint)
         return true
-    elseif CurrentMode == "delete" or CurrentMode == "staff" then
+    elseif CurrentMode == "delete" then
         if ActiveDragger then
             return true
         end
@@ -1154,13 +1115,10 @@ function CreateButtons(parent)
         return math.max(client.Height() - (PanelButtonHeight + 28), 0)
     end)
 
-    StaffButton = CreatePanelButton(client, "Staff", 1, function()
-        ToggleStaffMode()
-    end)
-    DrawButton = CreatePanelButton(client, "Draw", 2, function()
+    DrawButton = CreatePanelButton(client, "Draw", 1, function()
         ToggleCreateMode()
     end)
-    DeleteButton = CreatePanelButton(client, "Delete", 3, function()
+    DeleteButton = CreatePanelButton(client, "Delete", 2, function()
         ToggleDeleteMode()
     end)
 
@@ -1219,5 +1177,4 @@ function OnUIDestroyed()
     JobsSummaryText = "no scan data yet"
     DrawButton = false
     DeleteButton = false
-    StaffButton = false
 end

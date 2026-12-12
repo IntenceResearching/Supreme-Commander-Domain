@@ -218,7 +218,20 @@ makeStructure = function(position, opts)
     function unit:GetMaxHealth() return self.MaxHealth end
     function unit:IsBeingBuilt() return self.Built end
     function unit:GetWorkProgress() return self.Work end
+    -- FAF Sim units expose AddUnitCallback/DoUnitCallbacks (lua/sim/Unit.lua);
+    -- the reuse-detection in E5 hangs off "OnReclaimed".
+    function unit:AddUnitCallback(fn, kind)
+        self.Callbacks = self.Callbacks or {}
+        self.Callbacks[kind] = self.Callbacks[kind] or {}
+        table.insert(self.Callbacks[kind], fn)
+    end
     return unit
+end
+
+fireUnitCallback = function(unit, kind, param)
+    for _, callback in pairs((unit.Callbacks or {})[kind] or {}) do
+        callback(unit, param)
+    end
 end
 
 jobSnapshot = function()
