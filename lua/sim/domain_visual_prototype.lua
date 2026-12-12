@@ -635,6 +635,26 @@ local function HasTrackedMoves()
 end
 
 local RosterMonitorActive = false
+local RosterLastSliceTick = 0     -- v19 watchdog heartbeat
+local RosterStaleTicks = RosterScanIntervalTicks * 6
+local ReportScanError = false     -- defined with JobsMetrics; forward declared
+
+local function ReadGameTick()
+    -- Strict-globals safe read: the watchdog must never raise on its own.
+    local readOk, readTick = pcall(function()
+        return GameTick
+    end)
+    if not readOk or not IsEngineFunction(readTick) then
+        return false
+    end
+
+    local ok, tick = pcall(readTick)
+    if ok and type(tick) == "number" and tick >= 0 then
+        return tick
+    end
+
+    return false
+end
 
 local function HasStaff()
     for _, domain in pairs(Domains) do
@@ -691,7 +711,23 @@ local function MonitorRoster()
                 return
             end
 
-            RosterTickSlice(sliceIndex)
+            local ok, err = pcall(RosterTickSlice, sliceIndex)
+            if not ok then
+                -- Contain the failure: drop the broken pass memo and start a
+                -- fresh pass, but keep the monitor thread alive.
+                RosterCycle = false
+                Memo = false
+                MemoDepth = 0
+                if ReportScanError then
+                    ReportScanError("roster slice " .. tostring(sliceIndex), err)
+                end
+            end
+
+            local tick = ReadGameTick()
+            if tick then
+                RosterLastSliceTick = tick
+            end
+
             WaitTicks(RosterSliceTicks)
         end
 
@@ -706,11 +742,31 @@ local function MonitorRoster()
 end
 
 local function EnsureRosterMonitor()
-    if not RosterMonitorActive then
-        RosterMonitorActive = true
-        RosterCycle = false
-        ForkThread(MonitorRoster)
+    if RosterMonitorActive then
+        -- Watchdog: a thread that died without clearing the flag used to stop
+        -- every later scan (and therefore every rebuild) for the rest of the
+        -- match. If the heartbeat is stale, restart the monitor.
+        local tick = ReadGameTick()
+        if tick and RosterLastSliceTick > 0
+            and (tick - RosterLastSliceTick) > RosterStaleTicks
+        then
+            if ReportScanError then
+                ReportScanError(
+                    "roster monitor",
+                    "no scan for " .. tostring(tick - RosterLastSliceTick) .. " ticks; restarting"
+                )
+            end
+            RosterMonitorActive = false
+            RosterCycle = false
+        else
+            return
+        end
     end
+
+    RosterMonitorActive = true
+    RosterCycle = false
+    RosterLastSliceTick = ReadGameTick() or 0
+    ForkThread(MonitorRoster)
 end
 
 function Create(data)
@@ -1047,6 +1103,13 @@ local function IsKnownAiManaged(unit, owner)
 end
 
 local function CheckFreeUnitState(unit, owner, forceLive)
+    -- The pass memo is keyed by unit: a nil unit would raise "table index is
+    -- nil" on the memo write below. Before v19 that error escaped the whole
+    -- roster slice and permanently stopped rebuilds (game_28256065, 00:14).
+    if unit == nil then
+        return false, "unit is unavailable"
+    end
+
     -- Scanning memoises the free state for the duration of one pass so a job
     -- never re-reads the queue of the whole army; the actual order is always
     -- preceded by a forced live re-read (forceLive), so the memo can never
@@ -1306,6 +1369,12 @@ end
 -- are asked lazily (only for candidates that may actually receive the order)
 -- and never for a whole army at once.
 local function CanUnitPathTo(unit, position)
+    -- The branch below dereferences the unit, so a missing candidate has to be
+    -- rejected before it can raise inside the scan (v19).
+    if not unit then
+        return false
+    end
+
     if not IsEngineFunction(unit.CanPathTo) then
         return true
     end
@@ -2325,7 +2394,27 @@ local JobsMetrics = {
     ExternalRepair = 0,
     AbandonedAdopted = 0,
     DroughtCapRaises = 0,
+    Errors = 0,          -- v19: contained scan failures (see ReportScanError)
+    ErrorLogs = 0,
 }
+
+-- v19: one bad domain must never take the whole scan down again. In
+-- game_28256065 a single "table index is nil" inside AssignJobWorker escaped
+-- RosterTickSlice, killed MonitorRoster at 00:14 and no structure in domains 2
+-- and 4-12 was ever rebuilt again. Every unit of scan work now runs under pcall
+-- and failures are counted and logged at a bounded rate.
+local ErrorLogLimit = 5
+ReportScanError = function(context, err)
+    JobsMetrics.Errors = JobsMetrics.Errors + 1
+    if JobsMetrics.ErrorLogs < ErrorLogLimit then
+        JobsMetrics.ErrorLogs = JobsMetrics.ErrorLogs + 1
+        WARN(string.format(
+            "Supreme Commander Domain E4: %s failed (contained): %s",
+            tostring(context),
+            tostring(err)
+        ))
+    end
+end
 
 local function GetStructureCategory()
     if not categories then
@@ -2658,6 +2747,9 @@ local function ExtractIssuedOrderToken(unit, returnedToken)
 end
 
 local function IssueJobOrder(domain, job, unit, resolvedBpId)
+    if unit == nil then
+        return false
+    end
     if JobByUnit[unit] ~= nil then
         return false
     end
@@ -3077,19 +3169,27 @@ local function AssignJobWorker(domain, job)
             end
             local probes = 0
             local step = 0
-            while probes < MaxPathProbesPerJob and step < total do
+            -- The window starts at PathProbeOffset, so the walk must stop at the
+            -- end of the list instead of counting to `total` from `offset`
+            -- (v18 read candidates[total + 1] here).
+            while probes < MaxPathProbesPerJob and offset + step < total do
                 local index = offset + step + 1
                 step = step + 1
                 local entry = candidates[index]
-                probes = probes + 1
-                if CanUnitPathTo(entry.Unit, job.Pos) then
-                    if IssueJobOrder(domain, job, entry.Unit, entry.ResolvedBp) then
-                        job.NoCapableBuilder = false
-                        job.PathProbeOffset = 0
-                        return true
+                if entry and entry.Unit then
+                    probes = probes + 1
+                    if CanUnitPathTo(entry.Unit, job.Pos) then
+                        if IssueJobOrder(domain, job, entry.Unit, entry.ResolvedBp) then
+                            job.NoCapableBuilder = false
+                            job.PathProbeOffset = 0
+                            return true
+                        end
+                    else
+                        NoteReject("no_path", entry.Unit, "cannot path to job target")
                     end
                 else
-                    NoteReject("no_path", entry.Unit, "cannot path to job target")
+                    -- A hole ends the window: nothing after it can be valid.
+                    step = total
                 end
             end
             job.PathProbeOffset = offset + probes
@@ -4669,11 +4769,17 @@ function RosterTickSlice(sliceIndex)
         for index = 1, table.getn(chunk) do
             local domain = chunk[index]
             if Domains[domain.Id] == domain then
-                if PruneStaleMembersFor(domain) then
-                    PublishStaff(domain)
+                -- One domain can never block the other domains of the pass.
+                local ok, err = pcall(function()
+                    if PruneStaleMembersFor(domain) then
+                        PublishStaff(domain)
+                    end
+                    AutoRecruitForDomain(domain)
+                    ProcessDomainJobsCycle(domain)
+                end)
+                if not ok and ReportScanError then
+                    ReportScanError("domain " .. tostring(domain.Id) .. " scan", err)
                 end
-                AutoRecruitForDomain(domain)
-                ProcessDomainJobsCycle(domain)
             end
         end
     end

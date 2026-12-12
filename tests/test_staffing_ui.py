@@ -1,4 +1,5 @@
-"""Lupa Lua 5.1 integration mock for the E3 Staff UI-to-Sim callback path."""
+"""Lupa Lua 5.1 integration mock for the E3 Staff UI-to-Sim callback path and
+for the v19 domain panel (window, rows, collapse, overlay lifecycle)."""
 from pathlib import Path
 import unittest
 
@@ -41,11 +42,15 @@ Dragger = {
     OnDestroy = function(self) end,
     Destroy = function(self) self:OnDestroy() end,
 }
+
 Groups = {}
 local function makeGroup()
     local group = {
         Depth = { Set = function(self, value) end },
-        DisableHitTest = function(self) end,
+        Width = { Set = function(self, value) self.value = value end },
+        Height = { Set = function(self, value) self.value = value end },
+        Bottom = { Set = function(self, value) self.value = value end },
+        DisableHitTest = function(self) self.hitTestDisabled = true end,
         Destroy = function(self) self.destroyed = true end,
         Hide = function(self) self.hidden = true end,
         Show = function(self) self.hidden = false end,
@@ -56,29 +61,78 @@ end
 
 Buttons = {}
 Texts = {}
+Windows = {}
+
+local function makeWindow(parent, title, icon, pin, config, lockSize, lockPosition, prefID, left, top, bottom, right)
+    local window = makeGroup()
+    window.Kind = "window"
+    window.Title = title
+    window.PreferenceId = prefID
+    window.Pinned = pin
+    window.Configurable = config
+    window.Left = left
+    window.Right = right
+    local geometry = { top = top, bottom = bottom }
+    window.Top = function(self) return geometry.top end
+    window.Height = function(self) return geometry.bottom - geometry.top end
+    window.Bottom = {
+        Set = function(self, value) geometry.bottom = value end,
+        Get = function(self) return geometry.bottom end,
+    }
+    window.SetWindowAlpha = function(self, alpha) self.windowAlpha = alpha end
+    window.SetMinimumResize = function(self, width, height)
+        self.minimumResize = { width, height }
+    end
+    window.SetPositionLock = function(self, locked) self.positionLocked = locked end
+    window.ClientGroup = makeGroup()
+    window.ClientGroup.Width = function() return 316 end
+    window.ClientGroup.Height = function() return 300 end
+    window.OnClose = false
+    window.OnPinCheck = false
+    window.OnConfigClick = false
+    table.insert(Windows, window)
+    return window
+end
+
 UIUtil = {
     bodyFont = "body",
+    fontColor = "font",
+    titleFont = "title",
     CreateText = function(parent, text, size, font, shadow)
         local row = {
-            parent = parent, text = text,
+            parent = parent, text = text, size = size,
+            visible = true,
             Destroy = function(self) self.destroyed = true end,
             DisableHitTest = function(self) self.hitTestDisabled = true end,
+            SetText = function(self, value) self.text = value end,
+            SetColor = function(self, value) self.color = value end,
+            Show = function(self) self.visible = true end,
+            Hide = function(self) self.visible = false end,
         }
         table.insert(Texts, row)
         return row
     end,
     CreateButtonStd = function(parent, style, text, size)
         local button = {
+            Style = style,
+            visible = true,
             label = { text = text, SetText = function(self, value) self.text = value end },
+            Show = function(self) self.visible = true end,
+            Hide = function(self) self.visible = false end,
         }
         table.insert(Buttons, button)
         return button
     end,
+    CreateWindowStd = makeWindow,
 }
 LayoutHelpers = {
     FillParent = function(...) end,
-    SetDimensions = function(...) end,
+    SetDimensions = function(control, width, height)
+        control.width = width
+        control.height = height
+    end,
     AtLeftBottomIn = function(control, parent, x, y) control.x = x; control.y = y end,
+    AtLeftTopIn = function(control, parent, x, y) control.x = x; control.y = y end,
     DepthOverParent = function(...) end,
 }
 WorldViewManager = { IsInputLocked = function() return false end, GetWorldViews = function() return {} end }
@@ -123,24 +177,28 @@ SimCallback = function(data, addUnitSelection)
     table.insert(callbackCalls, { Data = data, AddUnitSelection = addUnitSelection })
 end
 LOG = function(message) end
-WARN = function(message) end
+WARN = function(message) table.insert(warnings, message) end
+warnings = {}
 """
 
 
 class StaffingUiTests(unittest.TestCase):
-    def test_staff_button_routes_world_click_and_selection_to_sim(self):
+    def runtime(self, exported):
         lua = LuaRuntime(unpack_returned_tuples=True)
         lua.execute(MOCKS)
-        prototype = lua.execute(
-            UI_SOURCE
-            + "\nreturn { CreateButtons = CreateButtons, "
-            + "HandleWorldViewEvent = HandleWorldViewEvent, "
-            + "ShouldConsumeWorldEvent = ShouldConsumeWorldEvent }"
-        )
+        prototype = lua.execute(UI_SOURCE + "\nreturn { " + exported + " }")
         lua.globals().prototype = prototype
+        return lua
+
+    def test_staff_button_routes_world_click_and_selection_to_sim(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, "
+            "HandleWorldViewEvent = HandleWorldViewEvent, "
+            "ShouldConsumeWorldEvent = ShouldConsumeWorldEvent"
+        )
         lua.execute(r"""
             __active_mods = {
-                { uid = "supreme_commander_domain_12", location = "/mock-mod" },
+                { uid = "supreme_commander_domain_19", location = "/mock-mod" },
             }
             baseWorldViewCalls = 0
             stockWorldView = {
@@ -155,6 +213,20 @@ class StaffingUiTests(unittest.TestCase):
         lua.execute(r"""
             prototype.CreateButtons({})
             assert(table.getn(Buttons) == 3)
+
+            -- The v19 panel is a real faction window: title, remembered
+            -- position id, translucent frame, and the three action buttons.
+            assert(table.getn(Windows) == 1)
+            local window = Windows[1]
+            assert(window.Title == "Supreme Commander Domains")
+            assert(window.PreferenceId == "supreme_commander_domain_panel")
+            assert(window.windowAlpha == 0.82)
+            assert(window.Pinned == true)
+            assert(window.minimumResize[1] == 240)
+            assert(Buttons[1].label.text == "Staff")
+            assert(Buttons[2].label.text == "Draw")
+            assert(Buttons[3].label.text == "Delete")
+            assert(Buttons[1].width == 76 and Buttons[1].height == 26)
 
             -- The first created control is the new Staff button.
             Buttons[1].OnClick()
@@ -189,82 +261,121 @@ class StaffingUiTests(unittest.TestCase):
             assert(baseWorldViewCalls == 1)
         """)
 
-
-    def test_jobs_snapshot_panel_tracks_owned_domains_and_overlay_lifecycle(self):
-        lua = LuaRuntime(unpack_returned_tuples=True)
-        lua.execute(MOCKS)
-        prototype = lua.execute(
-            UI_SOURCE
-            + "\nreturn { CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
-            + "SetOverlayHidden = SetOverlayHidden, OnUIDestroyed = OnUIDestroyed }"
+    def test_domain_panel_lists_every_domain_and_keeps_its_state(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "SetOverlayHidden = SetOverlayHidden, OnUIDestroyed = OnUIDestroyed"
         )
-        lua.globals().prototype = prototype
         lua.execute(r"""
             local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
-            local function upsert(id, owner)
-                return { Action = "upsert", Domain = { Id = id, Owner = owner, Polygon = polygon } }
+            local function upsert(id, owner, staff)
+                return { Action = "upsert", Domain = {
+                    Id = id, Owner = owner, Polygon = polygon, StaffCount = staff } }
             end
             local snapshot = {
                 Action = "jobs",
                 Metrics = { Assigned = 14, Completed = 9, Escalations = 2, BudgetHits = 3 },
                 Domains = {
-                    ["1"] = { Id = 1, JobWorkers = 4, Jobs = {
+                    ["1"] = { Id = 1, JobWorkers = 4, JobWorkerCap = 6, UnrebuiltStructures = 7, Jobs = {
                         { Kind = "repair" }, { Kind = "repair", Anchor = true },
                         { Kind = "rebuild" }, { Kind = "assist" },
                     } },
-                    ["2"] = { Id = 2, JobWorkers = 6, Jobs = { { Kind = "assist" } } },
-                    ["3"] = { Id = 3, JobWorkers = 0, Jobs = {} },
-                    ["4"] = { Id = 4, JobWorkers = 1, Jobs = {} },
+                    ["2"] = { Id = 2, JobWorkers = 6, JobWorkerCap = 6, Jobs = { { Kind = "assist" } } },
+                    ["3"] = { Id = 3, JobWorkers = 0, JobWorkerCap = 5, Jobs = {} },
+                    ["4"] = { Id = 4, JobWorkers = 1, JobWorkerCap = 9, Jobs = {} },
                 },
             }
 
-            -- Sync may precede UI creation; owner information can appear later
-            -- in the same batch. Foreign and unknown owners must be excluded.
-            prototype.ProcessSync({ snapshot, upsert(3, 1), upsert(2, 2), upsert(1, 1) })
-            assert(table.getn(Texts) == 0)
+            -- Sync precedes UI creation and carries owner information later in
+            -- the same batch. Domain 4 has no upsert yet, so its owner is
+            -- unknown: it must still be listed instead of silently dropped, and
+            -- foreign owners must be excluded.
+            prototype.ProcessSync({ snapshot, upsert(3, 1, 0), upsert(2, 2, 4), upsert(1, 1, 3) })
+            assert(table.getn(Texts) == 0, "no panel before CreateButtons")
+
             prototype.CreateButtons({})
-            assert(table.getn(Texts) == 3)
-            assert(Texts[1].text == "Jobs global: Assigned 14  Completed 9  Escalations 2  BudgetHits 3  ExtRepair 0  Rejects 0")
-            assert(Texts[2].text == "Domain 1: repair 2  rebuild 1  assist 1  workers 4/6  anchor yes")
-            assert(Texts[3].text == "Domain 3: repair 0  rebuild 0  assist 0  workers 0/6  anchor no")
+            local window = Windows[1]
+            assert(table.getn(Texts) == 5)
+
+            -- Summary counts only the domains of the focused army (1, 3, 4).
+            assert(Texts[1].text == "3 domains | 3 eng | rep 2 reb 1 | unbuilt 7")
+            assert(Texts[2].text == "jobs 14 | done 9 | rejects 0 | errors 0")
+            assert(Texts[2].color == "ffb9b9b9")
             assert(Texts[1].hitTestDisabled and Texts[2].hitTestDisabled)
-            assert(Texts[1].x == 80 and Texts[1].y > Texts[2].y)
-            assert(table.getn(callbackCalls) == 0)
+
+            -- One row per listed domain, including the jobless ones (v18
+            -- dropped exactly those) and the not-yet-known-owner domain.
+            assert(Texts[3].text == "#1  eng 3  rep 2  reb 1  unbuilt 7  wrk 4/6")
+            assert(Texts[3].color == "ffffd479")
+            assert(Texts[4].text == "#3  eng 0  rep 0  reb 0  unbuilt 0  wrk 0/5")
+            assert(Texts[4].color == "ffb9b9b9")
+            assert(Texts[5].text == "#4  eng 0  rep 0  reb 0  unbuilt 0  wrk 1/9")
+            assert(Texts[5].visible)
+
+            -- A domain with no staff but unbuilt structures is the alarm case
+            -- the player must be able to see at a glance.
+            prototype.ProcessSync({ {
+                Action = "jobs", Metrics = { Assigned = 15 },
+                Domains = { ["1"] = { Id = 1, JobWorkers = 0, JobWorkerCap = 6,
+                    UnrebuiltStructures = 2, Jobs = {} } },
+            } })
+            assert(Texts[3].text == "#1  eng 3  rep 0  reb 0  unbuilt 2  wrk 0/6")
+            prototype.ProcessSync({ { Action = "staff", Id = 1, Count = 0 } })
+            assert(Texts[3].text == "#1  eng 0  rep 0  reb 0  unbuilt 2  wrk 0/6")
+            assert(Texts[3].color == "ffff8a7a")
+
+            -- Rows are pooled: no new Text objects for the same domain count.
+            assert(table.getn(Texts) == 5)
+
+            -- Staff and remove events now refresh the list, and a removed
+            -- domain leaves no row behind.
+            prototype.ProcessSync({ { Action = "staff", Id = 3, Count = 2 } })
+            assert(Texts[4].text == "#3  eng 2  rep 0  reb 0  unbuilt 0  wrk 0/5")
+            prototype.ProcessSync({ { Action = "remove", Id = 3 } })
+            assert(Texts[4].text == "#4  eng 0  rep 0  reb 0  unbuilt 0  wrk 1/9")
+            assert(not Texts[5].visible)
+
+            -- The window close button collapses the list instead of destroying
+            -- the panel: the buttons and totals stay reachable.
+            -- (Groups[1] is the window, [2] its client group, [3] the row list.)
+            local rowsGroup = Groups[3]
+            local top = window.Top()
+            window.OnClose()
+            assert(rowsGroup.hidden == true)
+            assert(window.Bottom.Get() == top + 96)
+            window.OnClose()
+            assert(rowsGroup.hidden == false)
+            assert(window.Bottom.Get() == top + 340)
 
             prototype.SetOverlayHidden(true)
-            assert(Groups[1].hidden)
+            assert(window.hidden)
             prototype.SetOverlayHidden(false)
-            assert(not Groups[1].hidden)
+            assert(not window.hidden)
 
-            -- Staff/upsert/remove events alone do not refresh the jobs panel.
-            prototype.ProcessSync({ { Action = "staff", Id = 1, Count = 2 },
-                { Action = "remove", Id = 3 } })
-            assert(table.getn(Texts) == 3 and not Texts[2].destroyed)
-
-            -- A later full snapshot replaces old rows, including deleted domains.
-            -- If several snapshots arrive together, the last one wins.
-            prototype.ProcessSync({ snapshot, {
-                Action = "jobs", Metrics = { Assigned = 15 },
-                Domains = { ["1"] = { Id = 1, JobWorkers = 0, Jobs = {} } },
-            } })
-            assert(Texts[1].destroyed and Texts[2].destroyed and Texts[3].destroyed)
-            assert(table.getn(Texts) == 5)
-            assert(Texts[4].text == "Jobs global: Assigned 15  Completed 0  Escalations 0  BudgetHits 0  ExtRepair 0  Rejects 0")
-            assert(Texts[5].text == "Domain 1: repair 0  rebuild 0  assist 0  workers 0/6  anchor no")
-
-            -- Recreating the UI restores the last snapshot; destruction clears it.
-            prototype.CreateButtons({})
-            assert(Groups[1].destroyed and table.getn(Texts) == 7)
-            assert(Texts[7].text == Texts[5].text)
-            -- Dynamic drought cap renders live on the HUD (e.g. 9/11):
-            prototype.ProcessSync({ {
-                Action = "jobs", Metrics = { Assigned = 20 },
-                Domains = { ["1"] = { Id = 1, JobWorkers = 9, JobWorkerCap = 11, Jobs = {} } },
-            } })
-            assert(Texts[table.getn(Texts)].text == "Domain 1: repair 0  rebuild 0  assist 0  workers 9/11  anchor no")
             prototype.OnUIDestroyed()
+            assert(window.destroyed)
             prototype.CreateButtons({})
-            assert(table.getn(Texts) == 9)
+            assert(table.getn(Windows) == 2)
+            -- A fresh panel starts empty: OnUIDestroyed clears the sync state.
+            assert(Texts[table.getn(Texts)].text == "no domains yet - press Draw, then drag two corners")
+        """)
+
+    def test_panel_pin_locks_the_position_and_missing_window_api_is_survivable(self):
+        lua = self.runtime("CreateButtons = CreateButtons")
+        lua.execute(r"""
+            prototype.CreateButtons({})
+            local window = Windows[1]
+            window.OnPinCheck(window, true)
+            assert(window.positionLocked == true)
+            window.OnPinCheck(window, false)
+            assert(window.positionLocked == false)
+
+            -- Older/newer UI builds without CreateWindowStd must not break the
+            -- rest of the mod UI.
+            UIUtil.CreateWindowStd = nil
+            prototype.CreateButtons({})
+            assert(table.getn(warnings) == 1)
+            assert(string.find(warnings[1], "no window API", 1, true) ~= nil)
         """)
 
 
