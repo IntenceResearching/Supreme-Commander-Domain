@@ -738,6 +738,77 @@ local function ReadFocusArmy()
     return false
 end
 
+-- ---------------------------------------------------------------------------
+-- E7: an enemy must never see someone else's domain. The engine offers no
+-- per-client sync channel - the whole simulation is replicated and the Sim
+-- `Sync` table is broadcast to every client - so the only place where the
+-- requirement can actually be enforced is the overlay itself: a hostile domain
+-- is never drawn, never highlighted and never revealed by the cursor mode.
+-- Own army, allies on the same team and observers keep the full view.
+-- ---------------------------------------------------------------------------
+local FocusArmyCache = false
+local OwnerVisibilityCache = {}
+
+local function IsOwnerVisible(owner)
+    if not IsFiniteNumber(owner) then
+        return false
+    end
+
+    local cached = OwnerVisibilityCache[owner]
+    if cached ~= nil then
+        return cached
+    end
+
+    local focusArmy = FocusArmyCache
+    if not IsFiniteNumber(focusArmy) or focusArmy <= 0 then
+        -- Observer, replay or an engine without a focus army: show everything.
+        OwnerVisibilityCache[owner] = true
+        return true
+    end
+
+    if owner == focusArmy then
+        OwnerVisibilityCache[owner] = true
+        return true
+    end
+
+    -- FAF ships IsEnemy for exactly this relation (lua/ui/override/
+    -- ArmiesTable.lua calls IsEnemy(other, focusArmy)).
+    local visible = false
+    local ok, enemy = pcall(function()
+        return IsEnemy(owner, focusArmy)
+    end)
+    if ok then
+        visible = not enemy
+    else
+        -- Fallback: armies sharing a team share vision.
+        local armies = GetArmiesTable()
+        local table_ = armies and armies.armiesTable
+        local mine = table_ and table_[focusArmy]
+        local theirs = table_ and table_[owner]
+        visible = mine ~= nil
+            and theirs ~= nil
+            and mine.team ~= nil
+            and mine.team == theirs.team
+    end
+
+    OwnerVisibilityCache[owner] = visible
+    return visible
+end
+
+-- Re-reads the controlled army. Returns true when it changed, so the caller can
+-- re-apply the overlay: a campaign cheat that puts the player on a bot's side
+-- must immediately hide the domains that are hostile to that side.
+local function RefreshFocusArmy()
+    local focusArmy = ReadFocusArmy()
+    if focusArmy ~= FocusArmyCache then
+        FocusArmyCache = focusArmy
+        OwnerVisibilityCache = {}
+        return true
+    end
+
+    return false
+end
+
 -- Sorted ids of the domains this panel should list: the focused player's own
 -- domains, plus any domain whose owner is still unknown (a snapshot can arrive
 -- before its upsert). With no focused army (observer/replay) every domain is
@@ -1048,10 +1119,15 @@ end
 -- Recomputes which visuals are drawn. `cursorPosition` is the world position of
 -- the mouse (or false when it is off the map); it is only used by "hover".
 ApplyVisualVisibility = function(cursorPosition)
+    RefreshFocusArmy()
+
     local hoveredId = false
     if ViewMode ~= "none" and IsValidPosition(cursorPosition) then
         for id, visual in pairs(Visuals) do
-            if visual.Polygon and PolygonContainsPosition(visual.Polygon, cursorPosition) then
+            if visual.Polygon
+                and IsOwnerVisible(visual.Owner)
+                and PolygonContainsPosition(visual.Polygon, cursorPosition)
+            then
                 hoveredId = id
                 break
             end
@@ -1059,16 +1135,24 @@ ApplyVisualVisibility = function(cursorPosition)
     end
 
     for id, visual in pairs(Visuals) do
-        if ViewMode == "none" then
+        if not IsOwnerVisible(visual.Owner) then
+            -- E7: never shown, in any view mode and not even under the cursor.
             SetVisualHidden(visual, true)
-        elseif ViewMode == "hover" then
-            SetVisualHidden(visual, id ~= hoveredId)
+            if ApplyVisualHighlight then
+                ApplyVisualHighlight(visual, false)
+            end
         else
-            SetVisualHidden(visual, false)
-        end
+            if ViewMode == "none" then
+                SetVisualHidden(visual, true)
+            elseif ViewMode == "hover" then
+                SetVisualHidden(visual, id ~= hoveredId)
+            else
+                SetVisualHidden(visual, false)
+            end
 
-        if ApplyVisualHighlight then
-            ApplyVisualHighlight(visual, id == hoveredId)
+            if ApplyVisualHighlight then
+                ApplyVisualHighlight(visual, id == hoveredId)
+            end
         end
     end
 end
@@ -1079,6 +1163,12 @@ end
 local function AnimateVisuals(delta)
     if not IsFiniteNumber(delta) or delta <= 0 then
         delta = 0.016
+    end
+
+    -- The frame driver is also the cheap place to notice that the player was
+    -- moved to another side (campaign cheat): visibility is re-applied at once.
+    if RefreshFocusArmy() and ApplyVisualVisibility then
+        ApplyVisualVisibility(LastCursorPosition)
     end
 
     AnimationClock = AnimationClock + delta

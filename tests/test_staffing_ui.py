@@ -525,6 +525,113 @@ class StaffingUiTests(unittest.TestCase):
             assert(Buttons[3].label.text == "View: all")
         """)
 
+    def test_hostile_domains_are_never_drawn_and_follow_the_controlled_side(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "HandleWorldViewEvent = HandleWorldViewEvent, AnimateVisuals = AnimateVisuals"
+        )
+        lua.execute(r"""
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            enemyArmies = { [2] = true }
+            IsEnemy = function(army, focus) return enemyArmies[army] == true end
+
+            local function visibleIn(fromIndex, toIndex)
+                for index = fromIndex, toIndex do
+                    if not Shapes[index].hidden then return true end
+                end
+                return false
+            end
+
+            local polygonA = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
+            local polygonB = { {40,0,40}, {50,0,40}, {50,0,50}, {40,0,50} }
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 2 } },
+                { Action = "upsert", Domain = { Id = 2, Owner = 2, Polygon = polygonB, StaffCount = 0 } },
+            })
+
+            assert(table.getn(Shapes) == 32)
+            assert(visibleIn(1, 16) == true, "the player's own domain is drawn")
+            assert(visibleIn(17, 32) == false, "an enemy domain is not drawn at all")
+            assert(Meshes[2].hidden == true, "and its beacon stays hidden")
+
+            -- The cursor cannot reveal it either.
+            prototype.CreateButtons({})
+            local viewButton = Buttons[3]
+            viewButton.OnClick()   -- none
+            viewButton.OnClick()   -- cursor
+            local worldView = setmetatable({
+                GetRootFrame = function() return {} end,
+            }, { __index = WorldView })
+            prototype.HandleWorldViewEvent(worldView, {
+                Type = "MouseMotion", MouseX = 45, MouseY = 45,
+            })
+            assert(visibleIn(1, 32) == false,
+                "hovering an enemy domain must not reveal it")
+
+            -- Sides swap (campaign cheat): the filter follows without new sync.
+            enemyArmies = { [1] = true }
+            GetFocusArmy = function() return 2 end
+            prototype.AnimateVisuals(0.1)
+            viewButton.OnClick()   -- all
+            assert(visibleIn(17, 32) == true, "the new side's own domain is drawn")
+            assert(visibleIn(1, 16) == false, "the former side's domain is now hidden")
+        """)
+
+    def test_allied_domains_stay_visible_and_unknown_relations_are_hidden(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync"
+        )
+        lua.execute(r"""
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            enemyArmies = { [3] = true }
+            IsEnemy = function(army, focus) return enemyArmies[army] == true end
+
+            local function visibleIn(fromIndex, toIndex)
+                for index = fromIndex, toIndex do
+                    if not Shapes[index].hidden then return true end
+                end
+                return false
+            end
+
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, StaffCount = 1,
+                    Polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} } } },
+                { Action = "upsert", Domain = { Id = 2, Owner = 2, StaffCount = 0,
+                    Polygon = { {30,0,30}, {40,0,30}, {40,0,40}, {30,0,40} } } },
+                { Action = "upsert", Domain = { Id = 3, Owner = 3, StaffCount = 0,
+                    Polygon = { {50,0,50}, {60,0,50}, {60,0,60}, {50,0,60} } } },
+            })
+
+            prototype.CreateButtons({})
+            assert(visibleIn(1, 16) == true, "own domain")
+            assert(visibleIn(17, 32) == true, "an ally on the same side is visible")
+            assert(visibleIn(33, 48) == false, "an enemy domain is hidden")
+        """)
+
+    def test_observers_see_every_domain(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync",
+            prelude="GetFocusArmy = function() return -1 end"
+        )
+        lua.execute(r"""
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            IsEnemy = function(army, focus) return true end
+
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, StaffCount = 0,
+                    Polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} } } },
+                { Action = "upsert", Domain = { Id = 2, Owner = 2, StaffCount = 0,
+                    Polygon = { {30,0,30}, {40,0,30}, {40,0,40}, {30,0,40} } } },
+            })
+            prototype.CreateButtons({})
+
+            local visible = 0
+            for _, shape in pairs(Shapes) do
+                if not shape.hidden then visible = visible + 1 end
+            end
+            assert(visible == 32, "an observer keeps the full picture")
+        """)
+
     def test_domain_panel_lists_every_domain_and_keeps_its_state(self):
         lua = self.runtime(
             "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
