@@ -296,12 +296,14 @@ class StaffRosterTests(unittest.TestCase):
             assert(latest.Action == "staff" and latest.Id == 1 and latest.Count == 1)
         """)
 
-    def test_sim_callback_hook_registers_domain_callbacks_without_staff(self):
+    def test_sim_callback_hook_registers_domain_and_staff_callbacks(self):
         lua = self.runtime()
         lua.globals().simPrototype = lua.table_from({
             "Create": lua.globals().Create,
             "RemoveAtPosition": lua.globals().RemoveAtPosition,
             "AssignSelected": lua.globals().AssignSelected,
+            # v32: the panel's Staff button routes through this entry point.
+            "AssignSelectionToDomain": lua.globals().AssignSelected,
         })
         lua.execute(r"""
             __active_mods = {
@@ -314,9 +316,9 @@ class StaffRosterTests(unittest.TestCase):
         lua.execute(r"""
             assert(type(Callbacks.FafBaseDomainsE2Create) == "function")
             assert(type(Callbacks.FafBaseDomainsE2Remove) == "function")
-            -- Staffing is fully automatic: the manual entry point is gone, so a
-            -- stale client cannot assign engineers behind the engine's back.
-            assert(Callbacks.FafBaseDomainsE3Staff == nil)
+            -- v32: manual staffing is back on top of the automatic roster, so
+            -- the hook registers the entry point again.
+            assert(type(Callbacks.FafBaseDomainsE3Staff) == "function")
 
             Callbacks.FafBaseDomainsE2Create({ Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
@@ -325,6 +327,18 @@ class StaffRosterTests(unittest.TestCase):
             local latest = Sync.FafBaseDomainsE2[table.getn(Sync.FafBaseDomainsE2)]
             assert(latest.Action == "upsert")
             assert(latest.Domain.Id == 1)
+
+            -- The engine appends the selection as the second callback argument;
+            -- the hook hands it to Sim together with SecureUnits.
+            Callbacks.FafBaseDomainsE3Staff({ Position = { 15, 0, 15 } }, { engineer })
+            local staffed = false
+            for index = 1, table.getn(Sync.FafBaseDomainsE2) do
+                local event = Sync.FafBaseDomainsE2[index]
+                if event.Action == "staff" and event.Id == 1 and event.Count == 1 then
+                    staffed = true
+                end
+            end
+            assert(staffed, "the Staff callback must assign the selection to the domain")
         """)
 
     def test_self_destruct_hook_records_intent_and_calls_the_original(self):
@@ -392,7 +406,7 @@ class StaffRosterTests(unittest.TestCase):
         lua.execute(r"""
             assert(type(Callbacks.FafBaseDomainsE2Create) == "function")
             assert(type(Callbacks.FafBaseDomainsE2Remove) == "function")
-            assert(Callbacks.FafBaseDomainsE3Staff == nil)
+            assert(type(Callbacks.FafBaseDomainsE3Staff) == "function")
         """)
 
     def test_staff_validator_is_injected_when_global_is_unavailable(self):
