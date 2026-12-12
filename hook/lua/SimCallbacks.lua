@@ -32,16 +32,31 @@ do
             WARN("Supreme Commander Domain E2: game SecureUnits validator is unavailable")
         end
 
+        -- v19: a failed request must never break the caller's chunk. The mod
+        -- contains its own scan work, but the entry points are guarded too.
+        local function GuardedRun(label, action)
+            local ok, err = pcall(action)
+            if not ok then
+                WARN("Supreme Commander Domain E2: " .. label .. " failed: " .. tostring(err))
+            end
+        end
+
         Callbacks.FafBaseDomainsE2Create = function(data)
-            prototype.Create(data)
+            GuardedRun("create", function()
+                prototype.Create(data)
+            end)
         end
 
         Callbacks.FafBaseDomainsE2Remove = function(data)
-            prototype.RemoveAtPosition(data)
+            GuardedRun("remove", function()
+                prototype.RemoveAtPosition(data)
+            end)
         end
 
         Callbacks.FafBaseDomainsE3Staff = function(data, selection)
-            prototype.AssignSelected(data, selection, secureUnitsValidator)
+            GuardedRun("staff", function()
+                prototype.AssignSelected(data, selection, secureUnitsValidator)
+            end)
         end
     else
         WARN("Supreme Commander Domain E2: mod location not found; visual callbacks were not registered")

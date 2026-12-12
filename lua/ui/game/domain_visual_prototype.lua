@@ -23,12 +23,43 @@ local MaximumFiniteInput = 1000000000
 local Visuals = {}
 local CurrentMode = false -- false, "draw", "delete", or "staff"
 local ActiveDragger = false
-local ControlsGroup = false
+
+-- v19 domain panel: one movable, semi-transparent, collapsible window replaces
+-- the old fixed left-bottom button stack and the HUD text lines. The window
+-- keeps its own position in the preference file, so a player can move it away
+-- from other mods' UI instead of fighting over fixed screen offsets, and it
+-- lists every domain from the sync stream (including domains with no jobs)
+-- instead of only the ones present in the last jobs snapshot.
+local Panel = false
+local PanelRowsGroup = false
+local PanelSummary = false
+local PanelJobsLine = false
+local PanelRows = {}
+local PanelActions = {}
+local PanelCollapsed = false
+local PanelExpandedHeight = false
+local DomainState = {}       -- domain id -> merged upsert/staff/jobs state
+local JobsSummaryText = "no scan data yet"
 local DrawButton = false
 local DeleteButton = false
 local StaffButton = false
-local JobsRows = {}
-local JobsLines = false
+
+local PanelPreferenceId = "supreme_commander_domain_panel"
+local PanelDefaultLeft = 10
+local PanelDefaultTop = 200
+local PanelDefaultRight = 344
+local PanelDefaultBottom = 540
+local PanelRowHeight = 15
+local PanelRowFontSize = 11
+local PanelRowLimit = 32
+local PanelCollapsedHeight = 96
+local PanelMinimumHeight = 150
+local PanelButtonWidth = 76
+local PanelButtonHeight = 26
+local PanelColorNormal = "ffe3e3e3"
+local PanelColorDim = "ffb9b9b9"
+local PanelColorWarn = "ffffd479"
+local PanelColorAlarm = "ffff8a7a"
 
 local function IsFiniteNumber(value)
     return type(value) == "number"
@@ -251,84 +282,308 @@ local function CreateVisual(domain)
     visual.Marker = CreateAssistMarker(GetPolygonCenter(domain.Polygon))
 end
 
--- Jobs snapshots contain all armies; ownership comes from the upsert stream.
--- The four cumulative counters are global Sim metrics, not per-army counters.
-local function UpdateJobsLines(event)
-    local metrics = type(event.Metrics) == "table" and event.Metrics or {}
-    local function Counter(value)
-        if IsFiniteNumber(value) and value >= 0 then
-            return value
-        end
-        return 0
+local function Counter(value)
+    if IsFiniteNumber(value) and value >= 0 then
+        return math.floor(value)
+    end
+    return 0
+end
+
+local function EnsureDomainState(id)
+    if not IsFiniteNumber(id) then
+        return false
     end
 
-    local lines = {
-        "Jobs global: Assigned " .. Counter(metrics.Assigned)
-            .. "  Completed " .. Counter(metrics.Completed)
-            .. "  Escalations " .. Counter(metrics.Escalations)
-            .. "  BudgetHits " .. Counter(metrics.BudgetHits)
-            .. "  ExtRepair " .. Counter(metrics.ExternalRepair)
-            .. "  Rejects " .. Counter(metrics.Rejects),
-    }
-    local domains = {}
-    local focusArmy = GetFocusArmy()
+    local state = DomainState[id]
+    if not state then
+        state = {
+            Id = id,
+            Owner = false,
+            Staff = 0,
+            Repair = 0,
+            Rebuild = 0,
+            Assist = 0,
+            Workers = 0,
+            Cap = 0,
+            Anchor = false,
+            Unbuilt = 0,
+            Pending = 0,
+            Scanned = false,
+        }
+        DomainState[id] = state
+    end
+
+    return state
+end
+
+-- Open a panel row: rows are pooled, because a full snapshot arrives every
+-- five seconds and recreating one Text control per domain would churn the UI.
+local function GetPanelRow(index)
+    local row = PanelRows[index]
+    if row then
+        return row
+    end
+
+    if not PanelRowsGroup then
+        return false
+    end
+
+    row = UIUtil.CreateText(PanelRowsGroup, "", PanelRowFontSize, UIUtil.bodyFont, true)
+    row:DisableHitTest()
+    LayoutHelpers.AtLeftTopIn(row, PanelRowsGroup, 2, (index - 1) * PanelRowHeight)
+    LayoutHelpers.DepthOverParent(row, PanelRowsGroup, 1)
+    PanelRows[index] = row
+    return row
+end
+
+-- Jobs snapshots contain every army and carry no ownership, so they are merged
+-- into the domain state instead of rebuilding the panel: a domain that merely
+-- has no jobs (the v18 panel hid exactly those) still keeps its row.
+local function ApplyJobsSnapshot(event)
+    local metrics = type(event.Metrics) == "table" and event.Metrics or {}
+
     if type(event.Domains) == "table" then
         for _, domain in pairs(event.Domains) do
             if type(domain) == "table" and IsFiniteNumber(domain.Id) then
-                local visual = Visuals[domain.Id]
-                if visual and visual.Owner == focusArmy then
-                    table.insert(domains, domain)
+                local state = EnsureDomainState(domain.Id)
+                if state then
+                    state.Scanned = true
+                    state.Workers = Counter(domain.JobWorkers)
+                    local cap = Counter(domain.JobWorkerCap)
+                    if cap <= 0 then
+                        -- Older snapshots could omit the cap; fall back to the
+                        -- Sim default instead of rendering "wrk 4/0".
+                        cap = state.Cap > 0 and state.Cap or 6
+                    end
+                    state.Cap = cap
+                    state.Unbuilt = Counter(domain.UnrebuiltStructures)
+                    state.Pending = Counter(domain.PendingRebuilds)
+                    state.Repair = 0
+                    state.Rebuild = 0
+                    state.Assist = 0
+                    state.Anchor = false
+                    if type(domain.Jobs) == "table" then
+                        for _, job in pairs(domain.Jobs) do
+                            if type(job) == "table" then
+                                if job.Kind == "repair" then
+                                    state.Repair = state.Repair + 1
+                                elseif job.Kind == "rebuild" then
+                                    state.Rebuild = state.Rebuild + 1
+                                elseif job.Kind == "assist" then
+                                    state.Assist = state.Assist + 1
+                                end
+                                if job.Anchor then
+                                    state.Anchor = true
+                                end
+                            end
+                        end
+                    end
                 end
             end
         end
     end
-    table.sort(domains, function(a, b) return a.Id < b.Id end)
-    for _, domain in ipairs(domains) do
-        local repair, rebuild, assist = 0, 0, 0
-        local anchor = false
-        if type(domain.Jobs) == "table" then
-            for _, job in pairs(domain.Jobs) do
-                if type(job) == "table" then
-                    if job.Kind == "repair" then
-                        repair = repair + 1
-                    elseif job.Kind == "rebuild" then
-                        rebuild = rebuild + 1
-                    elseif job.Kind == "assist" then
-                        assist = assist + 1
-                    end
-                    if job.Anchor then
-                        anchor = true
-                    end
-                end
-            end
-        end
-        local workerCap = (IsFiniteNumber(domain.JobWorkerCap) and domain.JobWorkerCap > 0)
-            and math.floor(domain.JobWorkerCap)
-            or 6
-        table.insert(lines, "Domain " .. tostring(domain.Id)
-            .. ": repair " .. repair .. "  rebuild " .. rebuild .. "  assist " .. assist
-            .. "  workers " .. Counter(domain.JobWorkers) .. "/" .. tostring(workerCap)
-            .. "  anchor " .. (anchor and "yes" or "no"))
-    end
-    JobsLines = lines
+
+    JobsSummaryText = string.format(
+        "jobs %d | done %d | rejects %d | errors %d",
+        Counter(metrics.Assigned),
+        Counter(metrics.Completed),
+        Counter(metrics.Rejects),
+        Counter(metrics.Errors)
+    )
 end
 
-local function RenderJobsLines()
-    for _, row in pairs(JobsRows) do
-        row:Destroy()
+local function ReadFocusArmy()
+    local ok, army = pcall(GetFocusArmy)
+    if ok and IsFiniteNumber(army) then
+        return math.floor(army)
     end
-    JobsRows = {}
-    if not ControlsGroup or not JobsLines then
+
+    return false
+end
+
+-- Sorted ids of the domains this panel should list: the focused player's own
+-- domains, plus any domain whose owner is still unknown (a snapshot can arrive
+-- before its upsert). With no focused army (observer/replay) every domain is
+-- listed and tagged with its owner.
+local function GetPanelDomainIds()
+    local focusArmy = ReadFocusArmy()
+    local showOthers = (not focusArmy) or focusArmy <= 0
+    local ids = {}
+
+    for id, state in pairs(DomainState) do
+        local include = true
+        if not showOthers and state.Owner ~= false and state.Owner ~= focusArmy then
+            include = false
+        end
+        if include then
+            table.insert(ids, id)
+        end
+    end
+
+    table.sort(ids, function(a, b) return a < b end)
+    return ids, showOthers
+end
+
+local function BuildRowText(state, showOwner)
+    local text = string.format(
+        "#%d  eng %d  rep %d  reb %d  unbuilt %d  wrk %d/%d",
+        state.Id,
+        state.Staff,
+        state.Repair,
+        state.Rebuild,
+        state.Unbuilt,
+        state.Workers,
+        state.Cap
+    )
+
+    if state.Pending > 0 then
+        text = text .. "  queued " .. tostring(state.Pending)
+    end
+
+    if showOwner and IsFiniteNumber(state.Owner) then
+        text = "[" .. tostring(state.Owner) .. "] " .. text
+    end
+
+    return text
+end
+
+local function GetRowColor(state)
+    if state.Staff == 0 then
+        if state.Unbuilt > 0 or state.Rebuild > 0 or state.Repair > 0 then
+            -- Work exists but no engineer is assigned: exactly the state the
+            -- stress test showed and a player has to see at a glance.
+            return PanelColorAlarm
+        end
+
+        -- An idle domain needs no attention, but "eng 0" is dimmed so the
+        -- staffed domains stand out.
+        return PanelColorDim
+    end
+
+    if state.Unbuilt > 0 then
+        return PanelColorWarn
+    end
+
+    return PanelColorNormal
+end
+
+local function RenderPanel()
+    local ids, showOthers = GetPanelDomainIds()
+    local count = table.getn(ids)
+    local staffTotal, repairTotal, rebuildTotal, unbuiltTotal = 0, 0, 0, 0
+    local idleDomains = 0
+
+    for index = 1, count do
+        local state = DomainState[ids[index]]
+        staffTotal = staffTotal + state.Staff
+        repairTotal = repairTotal + state.Repair
+        rebuildTotal = rebuildTotal + state.Rebuild
+        unbuiltTotal = unbuiltTotal + state.Unbuilt
+        if state.Unbuilt > 0 and state.Staff == 0 then
+            idleDomains = idleDomains + 1
+        end
+    end
+
+    if PanelSummary then
+        local summary = string.format(
+            "%d domains | %d eng | rep %d reb %d | unbuilt %d",
+            count,
+            staffTotal,
+            repairTotal,
+            rebuildTotal,
+            unbuiltTotal
+        )
+        if idleDomains > 0 then
+            summary = summary .. " | " .. idleDomains .. " unstaffed"
+        end
+        PanelSummary:SetText(summary)
+    end
+
+    if PanelJobsLine then
+        PanelJobsLine:SetText(JobsSummaryText)
+    end
+
+    if not PanelRowsGroup then
         return
     end
 
-    for index, line in ipairs(JobsLines) do
-        local row = UIUtil.CreateText(ControlsGroup, line, 12, UIUtil.bodyFont, true)
-        row:DisableHitTest()
-        LayoutHelpers.AtLeftBottomIn(row, ControlsGroup, 80, 405 + (table.getn(JobsLines) - index) * 15)
-        LayoutHelpers.DepthOverParent(row, ControlsGroup, 1)
-        table.insert(JobsRows, row)
+    local shown = count
+    if shown > PanelRowLimit then
+        shown = PanelRowLimit
     end
+
+    if shown == 0 then
+        local row = GetPanelRow(1)
+        if row then
+            row:SetText("no domains yet - press Draw, then drag two corners")
+            row:SetColor(PanelColorDim)
+            row:Show()
+        end
+        shown = 1
+    else
+        for index = 1, shown do
+            local state = DomainState[ids[index]]
+            local row = GetPanelRow(index)
+            if row then
+                row:SetText(BuildRowText(state, showOthers))
+                row:SetColor(GetRowColor(state))
+                row:Show()
+            end
+        end
+    end
+
+    for index = shown + 1, table.getn(PanelRows) do
+        PanelRows[index]:Hide()
+    end
+end
+
+local function ApplyCollapsedState()
+    if not Panel then
+        return
+    end
+
+    if PanelRowsGroup then
+        if PanelCollapsed then
+            PanelRowsGroup:Hide()
+        else
+            PanelRowsGroup:Show()
+        end
+    end
+
+    local expanded = PanelExpandedHeight or (PanelDefaultBottom - PanelDefaultTop)
+    if PanelCollapsed then
+        Panel.Bottom:Set(Panel.Top() + PanelCollapsedHeight)
+    else
+        Panel.Bottom:Set(Panel.Top() + expanded)
+    end
+end
+
+-- The window close button collapses the list instead of destroying the panel:
+-- the three action buttons and the totals stay reachable, and the position is
+-- never lost.
+local function TogglePanelCollapsed()
+    if not Panel then
+        return
+    end
+
+    if not PanelCollapsed then
+        PanelExpandedHeight = math.max(Panel.Height(), PanelMinimumHeight)
+        PanelCollapsed = true
+    else
+        PanelCollapsed = false
+    end
+
+    ApplyCollapsedState()
+end
+
+local function CreatePanelButton(parent, label, column, onClick)
+    local button = UIUtil.CreateButtonStd(parent, "/game/medium-btn/medium", label, 10)
+    LayoutHelpers.SetDimensions(button, PanelButtonWidth, PanelButtonHeight)
+    LayoutHelpers.AtLeftBottomIn(button, parent, 8 + (column - 1) * (PanelButtonWidth + 6), 8)
+    LayoutHelpers.DepthOverParent(button, parent, 1)
+    button.OnClick = onClick
+    table.insert(PanelActions, button)
+    return button
 end
 
 function ProcessSync(events)
@@ -337,28 +592,55 @@ function ProcessSync(events)
     end
 
     local jobsEvent = false
+    local changed = false
     for _, event in ipairs(events) do
         if type(event) == "table" and event.Action == "upsert" then
             CreateVisual(event.Domain)
+            if type(event.Domain) == "table" then
+                local state = EnsureDomainState(event.Domain.Id)
+                if state then
+                    state.Owner = event.Domain.Owner
+                    state.Staff = Counter(event.Domain.StaffCount)
+                    changed = true
+                end
+            end
         elseif type(event) == "table" and event.Action == "staff" then
+            local state = EnsureDomainState(event.Id)
+            if state and IsFiniteNumber(event.Count) and event.Count >= 0 then
+                if state.Staff ~= Counter(event.Count) then
+                    LOG(string.format(
+                        "Supreme Commander Domain E2: domain %s staffing synced (%d engineers)",
+                        tostring(event.Id),
+                        Counter(event.Count)
+                    ))
+                end
+                state.Staff = Counter(event.Count)
+                changed = true
+            end
             local visual = Visuals[event.Id]
             if visual and IsFiniteNumber(event.Count) and event.Count >= 0 then
                 visual.StaffCount = event.Count
-                LOG(string.format(
-                    "Supreme Commander Domain E2: domain %s staffing synced (%d engineers)",
-                    tostring(event.Id),
-                    event.Count
-                ))
             end
         elseif type(event) == "table" and event.Action == "remove" then
             DestroyVisual(event.Id)
+            if IsFiniteNumber(event.Id) then
+                DomainState[event.Id] = nil
+                changed = true
+            end
         elseif type(event) == "table" and event.Action == "jobs" then
             jobsEvent = event
         end
     end
+
     if jobsEvent then
-        UpdateJobsLines(jobsEvent)
-        RenderJobsLines()
+        ApplyJobsSnapshot(jobsEvent)
+        changed = true
+    end
+
+    -- Sync can arrive before the UI exists; the state is kept and rendered by
+    -- CreateButtons, so no event is ever lost in the first seconds of a match.
+    if changed and Panel then
+        RenderPanel()
     end
 end
 
@@ -782,61 +1064,109 @@ function CreateButtons(parent)
         CancelActiveDragger()
     end
 
-    if ControlsGroup then
+    if Panel then
         pcall(function()
-            ControlsGroup:Destroy()
+            Panel:Destroy()
         end)
+        Panel = false
     end
 
-    JobsRows = {}
+    PanelRows = {}
+    PanelActions = {}
+    PanelRowsGroup = false
+    PanelSummary = false
+    PanelJobsLine = false
     CurrentMode = false
-    ControlsGroup = Group(parent, "Supreme Commander Domain E2 controls")
-    LayoutHelpers.FillParent(ControlsGroup, parent)
-    ControlsGroup:DisableHitTest()
-    ControlsGroup.Depth:Set(GetFrame(0):GetTopmostDepth() + 20)
 
-    StaffButton = UIUtil.CreateButtonStd(
-        ControlsGroup,
-        "/game/medium-btn/medium",
-        "Staff",
-        10
+    if not parent or UIUtil.CreateWindowStd == nil then
+        WARN("Supreme Commander Domain E2: no window API available; the domain panel was not created")
+        return
+    end
+
+    -- CreateWindowStd gives the faction window frame, a draggable title bar, a
+    -- pin button that locks the position, and per-player position memory. This
+    -- is what makes the panel adaptive: it can be parked anywhere and it comes
+    -- back there next session instead of covering another mod's fixed UI.
+    local ok, panel = pcall(
+        UIUtil.CreateWindowStd,
+        parent,
+        "Supreme Commander Domains",
+        false,   -- icon
+        true,    -- pin button locks the position
+        false,   -- no config button
+        false,   -- size stays adjustable
+        false,   -- position starts unlocked
+        PanelPreferenceId,
+        PanelDefaultLeft,
+        PanelDefaultTop,
+        PanelDefaultBottom,
+        PanelDefaultRight
     )
-    LayoutHelpers.SetDimensions(StaffButton, 64, 42)
-    LayoutHelpers.AtLeftBottomIn(StaffButton, ControlsGroup, 8, 346)
-    LayoutHelpers.DepthOverParent(StaffButton, ControlsGroup, 1)
-    StaffButton.OnClick = function()
+    if not ok or not panel then
+        WARN("Supreme Commander Domain E2: could not create the domain panel: " .. tostring(panel))
+        return
+    end
+
+    Panel = panel
+    if type(Panel.SetWindowAlpha) == "function" then
+        -- Only the frame becomes translucent: text and buttons stay readable.
+        Panel:SetWindowAlpha(0.82)
+    end
+    if type(Panel.SetMinimumResize) == "function" then
+        Panel:SetMinimumResize(240, PanelCollapsedHeight)
+    end
+
+    PanelExpandedHeight = math.max(Panel.Height(), PanelMinimumHeight)
+    PanelCollapsed = false
+
+    Panel.OnClose = function(self)
+        TogglePanelCollapsed()
+    end
+
+    Panel.OnPinCheck = function(self, checked)
+        if type(self.SetPositionLock) == "function" then
+            self:SetPositionLock(checked)
+        end
+    end
+
+    local client = Panel.ClientGroup
+    if not client then
+        WARN("Supreme Commander Domain E2: domain panel has no client group")
+        return
+    end
+
+    PanelSummary = UIUtil.CreateText(client, "Domains 0", PanelRowFontSize, UIUtil.bodyFont, true)
+    PanelSummary:DisableHitTest()
+    LayoutHelpers.AtLeftTopIn(PanelSummary, client, 8, 4)
+
+    PanelJobsLine = UIUtil.CreateText(client, JobsSummaryText, PanelRowFontSize - 1, UIUtil.bodyFont, true)
+    PanelJobsLine:DisableHitTest()
+    PanelJobsLine:SetColor(PanelColorDim)
+    LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, 8, 4 + PanelRowHeight)
+
+    PanelRowsGroup = Group(client, "Supreme Commander Domain rows")
+    LayoutHelpers.AtLeftTopIn(PanelRowsGroup, client, 6, 4 + PanelRowHeight * 2 + 2)
+    PanelRowsGroup:DisableHitTest()
+    PanelRowsGroup.Width:Set(function()
+        return math.max(client.Width() - 12, 0)
+    end)
+    PanelRowsGroup.Height:Set(function()
+        return math.max(client.Height() - (PanelButtonHeight + 28), 0)
+    end)
+
+    StaffButton = CreatePanelButton(client, "Staff", 1, function()
         ToggleStaffMode()
-    end
-
-    DrawButton = UIUtil.CreateButtonStd(
-        ControlsGroup,
-        "/game/medium-btn/medium",
-        "Draw",
-        10
-    )
-    LayoutHelpers.SetDimensions(DrawButton, 64, 42)
-    -- Lift the stack slightly so it clears the selected-unit panel.
-    LayoutHelpers.AtLeftBottomIn(DrawButton, ControlsGroup, 8, 287)
-    LayoutHelpers.DepthOverParent(DrawButton, ControlsGroup, 1)
-    DrawButton.OnClick = function()
+    end)
+    DrawButton = CreatePanelButton(client, "Draw", 2, function()
         ToggleCreateMode()
-    end
-
-    DeleteButton = UIUtil.CreateButtonStd(
-        ControlsGroup,
-        "/game/medium-btn/medium",
-        "Delete",
-        10
-    )
-    LayoutHelpers.SetDimensions(DeleteButton, 64, 42)
-    LayoutHelpers.AtLeftBottomIn(DeleteButton, ControlsGroup, 8, 228)
-    LayoutHelpers.DepthOverParent(DeleteButton, ControlsGroup, 1)
-    DeleteButton.OnClick = function()
+    end)
+    DeleteButton = CreatePanelButton(client, "Delete", 3, function()
         ToggleDeleteMode()
-    end
+    end)
 
     RefreshButtons()
-    RenderJobsLines()
+    ApplyCollapsedState()
+    RenderPanel()
 end
 
 function SetOverlayHidden(hidden)
@@ -848,11 +1178,11 @@ function SetOverlayHidden(hidden)
         RefreshButtons()
     end
 
-    if ControlsGroup then
+    if Panel then
         if hidden then
-            ControlsGroup:Hide()
+            Panel:Hide()
         else
-            ControlsGroup:Show()
+            Panel:Show()
         end
     end
 end
@@ -870,11 +1200,24 @@ function OnUIDestroyed()
         DestroyVisual(id)
     end
 
+    if Panel then
+        pcall(function()
+            Panel:Destroy()
+        end)
+        Panel = false
+    end
+
     CurrentMode = false
-    ControlsGroup = false
+    PanelRowsGroup = false
+    PanelSummary = false
+    PanelJobsLine = false
+    PanelRows = {}
+    PanelActions = {}
+    PanelCollapsed = false
+    PanelExpandedHeight = false
+    DomainState = {}
+    JobsSummaryText = "no scan data yet"
     DrawButton = false
     DeleteButton = false
     StaffButton = false
-    JobsRows = {}
-    JobsLines = false
 end
