@@ -5,6 +5,7 @@
 local Dragger = import("/lua/maui/dragger.lua").Dragger
 local DraggerInit = Dragger.__init
 local Group = import("/lua/maui/group.lua").Group
+local Bitmap = import("/lua/maui/bitmap.lua").Bitmap
 local UIUtil = import("/lua/ui/uiutil.lua")
 local LayoutHelpers = import("/lua/maui/layouthelpers.lua")
 local LineShapeClass = import("/lua/ui/game/shapes/LineShape.lua").LineShape
@@ -50,6 +51,8 @@ local ActiveDragger = false
 -- lists every domain from the sync stream (including domains with no jobs)
 -- instead of only the ones present in the last jobs snapshot.
 local Panel = false
+local PanelBackdrop = false
+local PanelFrame = false
 local PanelRowsGroup = false
 local PanelSummary = false
 local PanelJobsLine = false
@@ -73,25 +76,34 @@ local LastCursorScreenY = false
 -- must re-apply the current mode to the shapes it just created.
 local ApplyVisualVisibility = false
 
--- v26 default position (user's suggestion in game_28256372): the panel opens
--- just under the resource bar and to the right of the left-hand unit card, so
--- it does not sit on top of the selected-units column. The preference id gains
--- a suffix because a stored v19-v25 position would otherwise win over the new
--- default; the panel stays freely draggable and remembers where it is put.
-local PanelPreferenceId = "supreme_commander_domain_panel_v2"
-local PanelDefaultLeft = 64
-local PanelDefaultTop = 92
-local PanelDefaultRight = 398
-local PanelDefaultBottom = 432
+-- v27 default position, measured against the player's own screenshots
+-- (image-4.png, image-5.png): the stock top-left corner stacks the resource bar
+-- (about 66 px tall) and the selected-unit order row (about 120 px tall, roughly
+-- 265 px wide), plus a column of unit icons down the left edge. The panel opens
+-- right of and below all three, and it starts collapsed so it covers no map
+-- until the player wants the list. The preference id gains a suffix because a
+-- stored v19-v26 position would otherwise win over the new default; the panel
+-- stays freely draggable and remembers where it is put.
+local PanelPreferenceId = "supreme_commander_domain_panel_v3"
+local PanelDefaultLeft = 200
+local PanelDefaultTop = 124
+local PanelDefaultRight = 534
+local PanelDefaultBottom = 464
 local PanelRowHeight = 15
 local PanelRowFontSize = 11
 local PanelRowLimit = 32
-local PanelCollapsedHeight = 96
+-- Folded height: room for the title bar, the two totals lines and the three
+-- buttons, so a folded panel is still a usable block instead of two stray lines.
+local PanelCollapsedHeight = 120
 local PanelMinimumHeight = 150
 local PanelButtonWidth = 100
 local PanelButtonHeight = 26
 local PanelButtonGap = 6
 local PanelMinimumWidth = 330
+-- Window height spent on the title bar and frame, and on the two header lines
+-- plus the button row: the remainder is the space the domain rows may use.
+local PanelWindowChrome = 40
+local PanelRowsOverhead = PanelButtonHeight + 28
 
 -- v21 view modes: which domains are drawn in the world at all.
 --   "all"   - every synced domain (previous behaviour)
@@ -105,6 +117,12 @@ local PanelColorNormal = "ffe3e3e3"
 local PanelColorDim = "ffb9b9b9"
 local PanelColorWarn = "ffffd479"
 local PanelColorAlarm = "ffff8a7a"
+-- Our own backdrop: the stock window frame comes from skinnable textures, and
+-- with some UI mods they are almost invisible, which left the panel as floating
+-- text without edges. A solid 1px frame plus a 90% dark fill always reads as a
+-- panel, and the fill keeps it "slightly" translucent instead of see-through.
+local PanelFrameColor = "ff5e7c8c"
+local PanelBackdropColor = "e60b0f12"
 
 local function IsFiniteNumber(value)
     return type(value) == "number"
@@ -884,6 +902,40 @@ local function GetRowColor(state)
     return PanelColorNormal
 end
 
+-- Rows are plain Text controls: they do not clip, so a long list used to paint
+-- over the buttons (game_28256372 screenshot). Only as many rows as fit between
+-- the jobs line and the buttons are shown; the rest is reported in the summary.
+-- The capacity is taken from the expanded height, not from the live group: the
+-- panel opens collapsed, and a folded group would otherwise report every row as
+-- hidden.
+local function GetPanelRowsHeight()
+    if PanelRowsGroup and not PanelCollapsed then
+        local ok, value = pcall(PanelRowsGroup.Height, PanelRowsGroup)
+        if ok and type(value) == "number" and value > 0 then
+            return value
+        end
+    end
+
+    local expanded = PanelExpandedHeight or (PanelDefaultBottom - PanelDefaultTop)
+    return expanded - PanelWindowChrome - PanelRowsOverhead
+end
+
+local function GetVisibleRowCount()
+    local height = GetPanelRowsHeight()
+    if height < PanelRowHeight then
+        height = PanelRowHeight
+    end
+
+    local capacity = math.floor(height / PanelRowHeight)
+    if capacity < 1 then
+        capacity = 1
+    end
+    if capacity > PanelRowLimit then
+        capacity = PanelRowLimit
+    end
+    return capacity
+end
+
 local function RenderPanel()
     local ids, showOthers = GetPanelDomainIds()
     local count = table.getn(ids)
@@ -913,6 +965,10 @@ local function RenderPanel()
         if idleDomains > 0 then
             summary = summary .. " | " .. idleDomains .. " unstaffed"
         end
+        local hidden = count - GetVisibleRowCount()
+        if hidden > 0 then
+            summary = summary .. " | +" .. hidden .. " below"
+        end
         PanelSummary:SetText(summary)
     end
 
@@ -924,9 +980,10 @@ local function RenderPanel()
         return
     end
 
+    local capacity = GetVisibleRowCount()
     local shown = count
-    if shown > PanelRowLimit then
-        shown = PanelRowLimit
+    if shown > capacity then
+        shown = capacity
     end
 
     if shown == 0 then
@@ -1666,15 +1723,18 @@ local function CreatePanelWindow(parent)
 
     Panel = panel
     if type(Panel.SetWindowAlpha) == "function" then
-        -- Only the frame becomes translucent: text and buttons stay readable.
-        Panel:SetWindowAlpha(0.82)
+        -- The stock frame stays fully opaque; the "slightly translucent" look
+        -- comes from our own backdrop, which is drawn over the client area.
+        Panel:SetWindowAlpha(1)
     end
     if type(Panel.SetMinimumResize) == "function" then
         Panel:SetMinimumResize(PanelMinimumWidth, PanelCollapsedHeight)
     end
 
     PanelExpandedHeight = math.max(Panel.Height(), PanelMinimumHeight)
-    PanelCollapsed = false
+    -- v27: the panel opens collapsed (title, totals, three buttons). The map
+    -- stays clear until the player asks for the list by clicking the title bar.
+    PanelCollapsed = true
 
     Panel.OnClose = function(self)
         TogglePanelCollapsed()
@@ -1687,6 +1747,33 @@ local function CreatePanelWindow(parent)
     end
 
     return true
+end
+
+local function CreatePanelBackdrop(client)
+    -- Created before every other child of the client group: MAUI draws siblings
+    -- at the same depth in creation order, so this stays behind the content.
+    local ok, frame, fill = pcall(function()
+        local frame = Bitmap(client)
+        frame:SetSolidColor(PanelFrameColor)
+        LayoutHelpers.FillParent(frame, client)
+        frame:DisableHitTest()
+
+        local fill = Bitmap(client)
+        fill:SetSolidColor(PanelBackdropColor)
+        fill.Left:Set(function() return client.Left() + 1 end)
+        fill.Top:Set(function() return client.Top() + 1 end)
+        fill.Right:Set(function() return client.Right() - 1 end)
+        fill.Bottom:Set(function() return client.Bottom() - 1 end)
+        fill:DisableHitTest()
+        return frame, fill
+    end)
+    if not ok then
+        WARN("Supreme Commander Domain E2: panel backdrop is unavailable: " .. tostring(frame))
+        return
+    end
+
+    PanelFrame = frame
+    PanelBackdrop = fill
 end
 
 local function CreatePanelTexts(client)
@@ -1773,6 +1860,8 @@ function CreateButtons(parent)
     PanelRowsGroup = false
     PanelSummary = false
     PanelJobsLine = false
+    PanelFrame = false
+    PanelBackdrop = false
     CurrentMode = false
 
     if not CreatePanelWindow(parent) then
@@ -1785,6 +1874,7 @@ function CreateButtons(parent)
         return
     end
 
+    CreatePanelBackdrop(client)
     CreatePanelTexts(client)
     CreatePanelRowsGroup(client)
     CreatePanelButtons(client)
@@ -1846,6 +1936,10 @@ function OnUIDestroyed()
 
     CurrentMode = false
     PanelRowsGroup = false
+    -- The backdrop bitmaps are children of the client group, so destroying the
+    -- window disposes of them; the references only have to be released.
+    PanelFrame = false
+    PanelBackdrop = false
     PanelSummary = false
     PanelJobsLine = false
     PanelRows = {}
