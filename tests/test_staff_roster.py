@@ -120,8 +120,8 @@ class StaffRosterTests(unittest.TestCase):
             local rectangleB = {
                 { 40, 0, 40 }, { 60, 0, 40 }, { 60, 0, 60 }, { 40, 0, 60 },
             }
-            Create({ Polygon = rectangleA })
-            Create({ Polygon = rectangleB })
+            Create({ Active = true, Polygon = rectangleA })
+            Create({ Active = true, Polygon = rectangleB })
 
             engineerA = { Army = 1, Kind = "engineer" }
             engineerB = { Army = 1, Kind = "subcommander" }
@@ -169,7 +169,7 @@ class StaffRosterTests(unittest.TestCase):
         lua = self.runtime()
         lua.execute(SAFE_MOVE_MOCKS)
         lua.execute(r"""
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             engineer = makeMoveTestEngineer({ 80, 0, 80 })
@@ -214,7 +214,7 @@ class StaffRosterTests(unittest.TestCase):
                 }
             end
 
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             engineer = makeMoveTestEngineer({ 80, 0, 80 })
@@ -234,7 +234,7 @@ class StaffRosterTests(unittest.TestCase):
         lua = self.runtime()
         lua.execute(SAFE_MOVE_MOCKS)
         lua.execute(r"""
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             engineer = makeMoveTestEngineer({ 80, 0, 80 })
@@ -257,7 +257,7 @@ class StaffRosterTests(unittest.TestCase):
         lua = self.runtime()
         lua.execute(SAFE_MOVE_MOCKS)
         lua.execute(r"""
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             engineer = makeMoveTestEngineer({ 80, 0, 80 })
@@ -280,7 +280,7 @@ class StaffRosterTests(unittest.TestCase):
         lua = self.runtime()
         lua.execute(SAFE_MOVE_MOCKS)
         lua.execute(r"""
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             engineer = makeMoveTestEngineer({ 80, 0, 80 })
@@ -320,7 +320,7 @@ class StaffRosterTests(unittest.TestCase):
             -- the hook registers the entry point again.
             assert(type(Callbacks.FafBaseDomainsE3Staff) == "function")
 
-            Callbacks.FafBaseDomainsE2Create({ Polygon = {
+            Callbacks.FafBaseDomainsE2Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
 
@@ -419,7 +419,7 @@ class StaffRosterTests(unittest.TestCase):
             local rectangle = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             }
-            Create({ Polygon = rectangle })
+            Create({ Active = true, Polygon = rectangle })
             engineer = { Army = 1, Kind = "engineer" }
 
             local function latestStaffCount(domainId)
@@ -466,7 +466,7 @@ class StaffRosterTests(unittest.TestCase):
         lua = self.runtime()
         lua.execute(SAFE_MOVE_MOCKS)
         lua.execute(r"""
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
 
@@ -489,7 +489,7 @@ class StaffRosterTests(unittest.TestCase):
     def test_removing_domain_releases_its_roster_without_issuing_orders(self):
         lua = self.runtime()
         lua.execute(r"""
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             engineer = { Army = 1, Kind = "engineer" }
@@ -501,7 +501,7 @@ class StaffRosterTests(unittest.TestCase):
             assert(events[table.getn(events)].Action == "remove")
 
             -- A fresh domain can take the same selected engineer after deletion.
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 40, 0, 40 }, { 60, 0, 40 }, { 60, 0, 60 }, { 40, 0, 60 },
             } })
             AssignSelected({ Position = { 45, 0, 45 } }, { engineer })
@@ -512,7 +512,7 @@ class StaffRosterTests(unittest.TestCase):
     def test_dead_member_is_pruned_and_synced(self):
         lua = self.runtime()
         lua.execute(r"""
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             engineer = { Army = 1, Kind = "engineer" }
@@ -528,7 +528,7 @@ class StaffRosterTests(unittest.TestCase):
     def test_captured_member_is_released_from_previous_owner_roster(self):
         lua = self.runtime()
         lua.execute(r"""
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             engineer = { Army = 1, Kind = "engineer" }

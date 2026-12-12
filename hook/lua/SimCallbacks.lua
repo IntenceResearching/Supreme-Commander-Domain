@@ -52,6 +52,14 @@ do
             end)
         end
 
+        -- v33 "Change Activity": the domain under the cursor flips between cold
+        -- (records requests, never hires, waits) and hot (works as before).
+        Callbacks.FafBaseDomainsE4Activity = function(data)
+            GuardedRun("activity", function()
+                prototype.ToggleDomainActivityAt(data)
+            end)
+        end
+
         Callbacks.FafBaseDomainsE2Remove = function(data)
             GuardedRun("remove", function()
                 prototype.RemoveAtPosition(data)

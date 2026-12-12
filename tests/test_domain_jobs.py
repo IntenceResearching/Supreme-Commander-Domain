@@ -250,7 +250,7 @@ RECT = """
 local rectangle = {
     { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
 }
-Create({ Polygon = rectangle })
+Create({ Active = true, Polygon = rectangle })
 """
 
 
@@ -444,7 +444,7 @@ class DomainJobsTests(unittest.TestCase):
             sourceArmy = 1
             for index = 1, expected do
                 local x = 5 + (index - 1) * 4
-                Create({ Polygon = {
+                Create({ Active = true, Polygon = {
                     { x, 0, 5 }, { x + 4, 0, 5 }, { x + 4, 0, 9 }, { x, 0, 9 },
                 } })
             end
@@ -452,7 +452,7 @@ class DomainJobsTests(unittest.TestCase):
             sourceArmy = 2
             for index = 1, expected do
                 local x = 5 + (index - 1) * 4
-                Create({ Polygon = {
+                Create({ Active = true, Polygon = {
                     { x, 0, 20 }, { x + 4, 0, 20 }, { x + 4, 0, 24 }, { x, 0, 24 },
                 } })
             end
@@ -853,7 +853,7 @@ class DomainJobsTests(unittest.TestCase):
             -- Even if 12 repairs already fill MaxJobsPerDomain, a vanished
             -- structure evicts a repair slot so rebuild is never starved.
             RemoveAtPosition({ Position = { 15, 0, 15 } })
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             local twelveDamaged = {}
@@ -930,7 +930,7 @@ class DomainJobsTests(unittest.TestCase):
             -- BOTH are already repairing damaged structures, a newly destroyed
             -- turret preempts one repair worker onto rebuild!
             RemoveAtPosition({ Position = { 15, 0, 15 } })
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             local wallA = makeStructure({ 14, 0, 14 }, { Hp = 60 })
@@ -1150,7 +1150,7 @@ class DomainJobsTests(unittest.TestCase):
             -- Also verify foreign unbuildable blueprints (e.g. 8 gifted Aeon
             -- shields in a Cybran-only army) rotate behind buildable walls:
             RemoveAtPosition({ Position = { 15, 0, 15 } })
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             local mixed = {}

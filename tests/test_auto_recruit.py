@@ -208,7 +208,7 @@ class AutoRecruitTests(unittest.TestCase):
             local otherT2 = makeEngineer({ EntityId = 20, Tech = 2 })
             worldUnits = { freeT1, otherT2, freeT3, sacu, insideT2, busyT3 }
 
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
 
@@ -247,7 +247,7 @@ class AutoRecruitTests(unittest.TestCase):
     def test_auto_recruit_skips_unavailable_units_while_explicit_staff_exists(self):
         lua = self.runtime()
         lua.execute(r"""
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
 
@@ -311,7 +311,7 @@ class AutoRecruitTests(unittest.TestCase):
             local second = makeEngineer({ EntityId = 52, Tech = 1 })
             worldUnits = { first, second }
 
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             assert(latestStaffCount(1) == 2)
@@ -360,7 +360,7 @@ class AutoRecruitTests(unittest.TestCase):
             local engT2 = makeEngineer({ EntityId = 16, Tech = "TECH2" })
             worldUnits = { acu, sacu, hive, pod, engT1, engT3, engT2 }
 
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
 
@@ -377,7 +377,7 @@ class AutoRecruitTests(unittest.TestCase):
             RemoveAtPosition({ Position = { 15, 0, 15 } })
             local extraT3 = makeEngineer({ EntityId = 17, Tech = "TECH3" })
             worldUnits = { acu, sacu, engT1, engT3, engT2, extraT3 }
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             assert(table.getn(engT3.Queue) == 1)
@@ -440,7 +440,7 @@ class AutoRecruitTests(unittest.TestCase):
             -- the domain bounds steer auto-recruit to own-faction engineers
             -- capable of rebuilding those structures (Cybran T3, T2, T1),
             -- skipping foreign T3 engineers that cannot rebuild Cybran buildings.
-            Create({ Polygon = {
+            Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
 

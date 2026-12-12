@@ -468,11 +468,29 @@ local function CountMembers(domain)
     return count
 end
 
+local function HasExplicitStaff(domain)
+    return next(domain.ExplicitMembers or {}) ~= nil
+end
+
+--- v33 cold / hot domain. A fresh domain is cold: it draws slightly whiter
+--- borders, never hires engineers and never works on its own - it only records
+--- what was destroyed. It starts working when the player assigns an engineer by
+--- hand ("postponed until an engineer is assigned") or when it is switched to
+--- hot, where everything runs as before.
+local function CanWorkDomain(domain)
+    return domain.Active == true or HasExplicitStaff(domain)
+end
+
 local function IsAutoRecruitAllowed(domain)
     -- PLAN: explicit (manually assigned) staff separates manual intent from
     -- auto-recruit; auto-fill runs only while no explicit member remains. The
     -- v32 Staff button restores the manual entry point without touching this
     -- rule: a pinned roster is the player's, an empty one is hired for you.
+    -- v33: only a hot domain asks for engineers at all; a cold one never does.
+    if domain.Active ~= true then
+        return false
+    end
+
     return next(domain.ExplicitMembers or {}) == nil
 end
 
@@ -498,6 +516,7 @@ local function PublishUpsert(domain)
             Owner = domain.Owner,
             Polygon = polygon,
             StaffCount = CountMembers(domain),
+            Active = domain.Active and true or false,
         },
     })
 end
@@ -800,6 +819,10 @@ function Create(data)
         Area = area,
         Members = {},
         ExplicitMembers = {},
+        -- v33: cold by default. A cold domain records destroyed structures and
+        -- waits; a hot domain hires and works automatically. `Active` in the
+        -- create payload is only used by tests and by save-game style callers.
+        Active = (type(data) == "table" and data.Active == true) or false,
         AutoExcluded = {},
         Jobs = {},                  -- key -> job record (E4)
         PendingRebuilds = {},       -- FIFO backlog of vanished structures awaiting a rebuild slot
@@ -4781,6 +4804,12 @@ local function DrainPendingRebuilds(domain, seenCompletedByKey)
         return
     end
 
+    -- v33: a cold domain keeps its queue as it is; the entries are promoted when
+    -- the domain goes hot or an engineer is assigned to it.
+    if not CanWorkDomain(domain) then
+        return
+    end
+
     local claims = ScanMemory.RebuildClaims(domain.Owner)
     local remaining = {}
     for index = 1, table.getn(pending) do
@@ -4819,6 +4848,114 @@ local function DrainPendingRebuilds(domain, seenCompletedByKey)
     end
 
     domain.PendingRebuilds = remaining
+end
+
+--- Auto-recruited engineers are the domain's own request, so a cold domain lets
+--- them go: only engineers the player pinned stay. They are hired again the
+--- moment the domain is switched hot.
+local function ReleaseAutoMembers(domain)
+    local members = {}
+    for unit in pairs(domain.Members) do
+        if domain.ExplicitMembers[unit] ~= true then
+            table.insert(members, unit)
+        end
+    end
+
+    for index = 1, table.getn(members) do
+        local unit = members[index]
+        domain.Members[unit] = nil
+        domain.AutoExcluded[unit] = nil
+        if EngineerDomainByUnit[unit] == domain.Id then
+            EngineerDomainByUnit[unit] = nil
+        end
+        CancelOwnedMove(domain.Id, unit)
+    end
+
+    return table.getn(members)
+end
+
+--- "All rebuild requests are interrupted, not deleted": every rebuild job is
+--- turned back into a queued entry on its own cell, everything else is closed,
+--- and the workers are released.
+local function SuspendDomainJobs(domain)
+    local jobs = DomainJobs(domain)
+    local keys = {}
+    for key in pairs(jobs) do
+        table.insert(keys, key)
+    end
+
+    local queued = 0
+    for index = 1, table.getn(keys) do
+        local job = jobs[keys[index]]
+        if job then
+            local key, pos, bpId, kind = job.Key, job.Pos, job.BlueprintId, job.Kind
+            FinishJob(domain, job, "domain cold", true)
+            if kind == "rebuild" and bpId then
+                if EnqueuePendingRebuild(domain, key, pos, bpId) then
+                    queued = queued + 1
+                end
+            end
+        end
+    end
+
+    return queued
+end
+
+--- Switches a domain between cold and hot. Returns true when anything changed.
+function SetDomainActivity(domain, active)
+    if type(domain) ~= "table" then
+        return false
+    end
+
+    local hot = active and true or false
+    if (domain.Active == true) == hot then
+        return false
+    end
+
+    domain.Active = hot
+    local queued, released = 0, 0
+    if not hot then
+        queued = SuspendDomainJobs(domain)
+        released = ReleaseAutoMembers(domain)
+    end
+
+    JobsDirty = true
+    PublishUpsert(domain)
+    if queued > 0 or released > 0 then
+        PublishStaff(domain)
+    end
+
+    LOG(string.format(
+        "Supreme Commander Domain E4: domain %d is now %s (%d rebuild requests postponed, %d auto engineers released)",
+        domain.Id,
+        hot and "hot" or "cold",
+        queued,
+        released
+    ))
+
+    return true
+end
+
+--- "Change Activity" click: the domain under the cursor flips its activity.
+function ToggleDomainActivityAt(data)
+    local owner = GetRequestingArmy()
+    if not owner then
+        return false
+    end
+
+    local position = ReadPosition(data)
+    if not position then
+        LOG(string.format("Supreme Commander Domain E4: rejected invalid activity click from army %d", owner))
+        return false
+    end
+
+    local domain = FindContainingDomain(owner, position)
+    if not domain then
+        LOG(string.format("Supreme Commander Domain E4: no owned domain at activity click for army %d", owner))
+        return false
+    end
+
+    return SetDomainActivity(domain, domain.Active ~= true)
 end
 
 local function UpdateDomainRebuildDrought(domain, seenCompletedByKey)
@@ -5238,15 +5375,20 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
             if claimedBy ~= nil and claimedBy ~= domain.Id then
                 ScanMemory.NoteCrossDomainSkip(domain, rec, position, claimedBy)
             else
-                local job = CreateJob(
-                    domain,
-                    rebuildKey,
-                    "rebuild",
-                    position,
-                    rec.Bp,
-                    false,
-                    false
-                )
+                -- v33: a cold domain without a manually assigned engineer does
+                -- not act - the request is only queued and waits there.
+                local job = false
+                if CanWorkDomain(domain) then
+                    job = CreateJob(
+                        domain,
+                        rebuildKey,
+                        "rebuild",
+                        position,
+                        rec.Bp,
+                        false,
+                        false
+                    )
+                end
                 if job then
                     claims[pKey] = domain.Id
                     if job.CreatedTick == JobsTickCounter then
@@ -5438,15 +5580,19 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
         local entry = damagedList[index]
         local unit = entry.Unit
         local rec = entry.Rec
-        CreateJob(
-            domain,
-            "repair:" .. tostring(unit.EntityId or PositionKey(rec.Pos)),
-            "repair",
-            rec.Pos,
-            rec.Bp,
-            unit,
-            false
-        )
+        -- v33: a cold domain does not order repairs either; the damage stays in
+        -- the structure snapshot and the job appears as soon as it is hot.
+        if CanWorkDomain(domain) then
+            CreateJob(
+                domain,
+                "repair:" .. tostring(unit.EntityId or PositionKey(rec.Pos)),
+                "repair",
+                rec.Pos,
+                rec.Bp,
+                unit,
+                false
+            )
+        end
     end
 
     -- prune bookkeeping for units that left the snapshot
@@ -5570,6 +5716,12 @@ local function ProcessDomainJobsCycle(domain)
     local seenCompletedByKey = ScanStructuresForDomain(domain, candidates, builderFocus)
     if seenCompletedByKey ~= false then
         UpdateDomainRebuildDrought(domain, seenCompletedByKey)
+    end
+
+    -- v33: a cold domain keeps scanning (so nothing is lost) but orders nothing.
+    -- Existing workers are released when the domain is switched cold.
+    if not CanWorkDomain(domain) then
+        return
     end
 
     local budget = 0

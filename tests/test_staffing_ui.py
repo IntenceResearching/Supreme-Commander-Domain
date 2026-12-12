@@ -292,13 +292,14 @@ class StaffingUiTests(unittest.TestCase):
         lua.execute(WORLDVIEW_HOOK_SOURCE)
         lua.execute(r"""
             prototype.CreateButtons({})
-            -- v21 adds the view button; v32 brings the manual Staff button back
-            -- next to Draw/Delete/View, without touching the automatic roster.
-            assert(table.getn(Buttons) == 4)
+            -- v21 adds the view button, v32 the manual Staff button, v33 the
+            -- cold/hot switch - five columns in the bottom row of the panel.
+            assert(table.getn(Buttons) == 5)
             assert(Buttons[1].label.text == "Draw")
             assert(Buttons[2].label.text == "Delete")
             assert(Buttons[3].label.text == "View: all")
             assert(Buttons[4].label.text == "Staff")
+            assert(Buttons[5].label.text == "Change Activity")
 
             local window = Windows[1]
             assert(window.Title == "Supreme Commander Domains")
@@ -306,7 +307,7 @@ class StaffingUiTests(unittest.TestCase):
             -- v27 default: under the resource bar, right of the icon column.
             assert(window.PreferenceId == "supreme_commander_domain_panel_v3")
             assert(window.Left == 200 and window.Top() == 124)
-            assert(window.Right == 646)
+            assert(window.Right == 800)
             -- The stock frame stays opaque; our own backdrop carries the look.
             assert(window.windowAlpha == 1)
             assert(table.getn(Bitmaps) == 2, "a frame and a translucent fill")
@@ -315,10 +316,11 @@ class StaffingUiTests(unittest.TestCase):
             -- v27 opens collapsed: no list until the player asks for it.
             assert(Groups[3].hidden == true)
             assert(window.Pinned == true)
-            assert(window.minimumResize[1] == 446)
-            assert(Buttons[1].width == 100 and Buttons[1].height == 26)
-            assert(Buttons[1].x == 8 and Buttons[2].x == 114)
-            assert(Buttons[3].x == 220 and Buttons[4].x == 326)
+            assert(window.minimumResize[1] == 600)
+            assert(Buttons[1].width == 112 and Buttons[1].height == 26)
+            assert(Buttons[1].x == 8 and Buttons[2].x == 126)
+            assert(Buttons[3].x == 244 and Buttons[4].x == 362)
+            assert(Buttons[5].x == 480)
 
             local worldView = setmetatable({
                 GetRootFrame = function() return {} end,
@@ -378,6 +380,17 @@ class StaffingUiTests(unittest.TestCase):
             assert(Buttons[4].label.text == "Staff")
             assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 3)
+
+            -- v33: Change Activity asks Sim to flip the domain under the click
+            -- between cold and hot; the border repaints from the sync upsert.
+            Buttons[5].OnClick()
+            assert(Buttons[5].label.text == "Activity ON")
+            assert(WorldView.HandleEvent(worldView, press) == true)
+            assert(baseWorldViewCalls == 3)
+            assert(table.getn(callbackCalls) == 4)
+            assert(callbackCalls[4].Data.Func == "FafBaseDomainsE4Activity")
+            assert(callbackCalls[4].Data.Args.Position[1] == 15)
+            assert(callbackCalls[4].Data.Args.Position[3] == 15)
         """)
 
     def test_view_button_cycles_all_none_and_cursor_modes(self):
@@ -562,6 +575,53 @@ class StaffingUiTests(unittest.TestCase):
                 if Shapes[5].Thickness ~= beforePulse then pulseSeen = true end
             end
             assert(pulseSeen, "bracket thickness breathes")
+        """)
+
+    def test_cold_domain_is_drawn_whiter_than_the_owner_colour(self):
+        lua = self.runtime("ProcessSync = ProcessSync")
+        lua.execute(r"""
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            GetArmiesTable = function()
+                return { armiesTable = { [1] = { color = "3f8fd6" } } }
+            end
+            local polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
+
+            -- Every upsert recreates the decoration, so read the bracket of the
+            -- newest batch: 4 outlines first, then the first bracket.
+            local function bracketColor()
+                local base = table.getn(Shapes) - 16
+                return Shapes[base + 5].Color
+            end
+            local function parse(hex)
+                return tonumber(string.sub(hex, 1, 2), 16),
+                    tonumber(string.sub(hex, 3, 4), 16),
+                    tonumber(string.sub(hex, 5, 6), 16)
+            end
+
+            -- Hot (the default publish for an active domain): the owner colour
+            -- itself draws the brackets, so the border reads "mine".
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 0, Active = true } },
+            })
+            local hotR, hotG, hotB = parse(bracketColor())
+
+            -- Cold: same hue, washed towards white - "this zone only waits".
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 0, Active = false } },
+            })
+            local coldHex = bracketColor()
+            local coldR, coldG, coldB = parse(coldHex)
+
+            assert(coldHex ~= "3f8fd6", "a cold border must not use the raw owner colour")
+            assert(coldR > hotR and coldG > hotG and coldB > hotB,
+                "a cold border must be lighter on every channel, got " .. tostring(coldHex))
+            assert(coldHex ~= "ffffff", "washed towards white, not bleached")
+
+            -- Switching back restores the exact owner colour.
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 0, Active = true } },
+            })
+            assert(bracketColor() == "3f8fd6", "a hot border returns to the owner colour")
         """)
 
     def test_decoration_detail_falls_back_for_many_domains(self):

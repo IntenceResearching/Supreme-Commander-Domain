@@ -22,8 +22,8 @@ from test_domain_jobs import JOB_MOCKS, MOCKS, SIM_SOURCE
 # stands inside both of them, which is exactly what overlapping stress-test
 # domains do.
 OVERLAPPING_RECTS = r"""
-Create({ Polygon = { { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 } } })
-Create({ Polygon = { { 20, 0, 20 }, { 40, 0, 20 }, { 40, 0, 40 }, { 20, 0, 40 } } })
+Create({ Active = true, Polygon = { { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 } } })
+Create({ Active = true, Polygon = { { 20, 0, 20 }, { 40, 0, 20 }, { 40, 0, 40 }, { 20, 0, 40 } } })
 """
 
 
@@ -45,7 +45,7 @@ class RebuildTargetingTests(unittest.TestCase):
         """
         lua = self.runtime()
         lua.execute(r"""
-            Create({ Polygon = { { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 } } })
+            Create({ Active = true, Polygon = { { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 } } })
 
             __blueprints = {
                 -- UEF command centre: T2 upgrades the T1 in place.
@@ -127,7 +127,7 @@ class RebuildTargetingTests(unittest.TestCase):
         """
         lua = self.runtime()
         lua.execute(r"""
-            Create({ Polygon = { { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 } } })
+            Create({ Active = true, Polygon = { { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 } } })
 
             local engineer = makeJobEngineer({ 15, 0, 15 })
             ArmyBrains[1].Engineers = { engineer }
