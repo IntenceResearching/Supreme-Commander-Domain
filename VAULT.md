@@ -55,6 +55,43 @@
 3. Пересобрать ZIP для репозитория, зафиксировать SHA-256 в `README.md` и `PLAN.md`.
 4. Загрузить папку `faf-base-domains/` через FAF-клиент (Mods → Upload).
 
+## 3a. Что Vault обновляет, а что берёт только при первой загрузке
+
+Проверено по исходникам бэкенда `FAForever/faf-java-api`
+(`src/main/java/com/faforever/api/mod/ModService.java`, метод `store`):
+
+```java
+Mod mod = modRepository.findOneByDisplayName(modInfo.getName())
+  .orElse(new Mod()
+    .setAuthor(modInfo.getAuthor())   // <-- только при создании записи
+    .setDisplayName(modInfo.getName())
+    .setUploader(uploader) ...);
+...
+mod.setRepositoryUrl(repositoryUrl);  // обновляется каждым релизом
+mod.addVersion(modVersion);           // description/version/uid живут в mod_version
+```
+
+Отсюда практические следствия:
+
+| Поле | Поведение при загрузке новой версии |
+| --- | --- |
+| `description`, `version`, `uid`, `icon`, `type` | перезаписываются каждой загрузкой (это поля `mod_version`) |
+| `name` | идентификатор мода: по нему клиент считает версии одним модом |
+| `author` | **фиксируется навсегда при создании записи**; правка `author` в `mod_info.lua` на страницу Vault не влияет |
+| `github` (`repositoryUrl`) | обновляется каждой загрузкой |
+| `copyright`/лицензия | только через сервер (смена на менее свободную запрещена) |
+
+Поэтому «Authored by» на странице Vault у v17/v18 всё ещё показывал старое
+значение `PrivateStuff`: это поле было записано при **первой** загрузке v16, когда
+в `mod_info.lua` стоял плейсхолдер. Варианты исправления:
+
+1. попросить модерацию Vault (Discord FAF) поправить поле `mod.author` — одна
+   правка записи, история/отзывы/UID-версии сохраняются; **рекомендуется**;
+2. загрузить мод под новым `name` — создастся новая запись с правильным `author`,
+   но потеряются текущая страница, статистика и отзывы;
+3. `PATCH /data/mod/{id}` своим токеном (Elide), если API разрешит владельцу
+   менять это поле — не гарантируется.
+
 ## 4. Открытые вопросы
 
 - Название содержит «Supreme Commander» — это описание мода для игры, для которой он
