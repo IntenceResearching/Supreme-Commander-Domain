@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Определяет виновника десинка по отпечаткам клиентов (`[SCD_MODFINGER]`).
 
-Отпечаток пишет сам мод (lua/sim/mod_fingerprint.lua, с v29): порядок загрузки
+Отпечаток пишет отдельный пассивный мод `desync-probe/` (lua/sim/desync_probe.lua;
+те же строки писал наш мод v29): порядок загрузки
 сим-модов и состояние каждого юнита на старте. Два лога одной игры сравниваются
 строка в строку, поэтому вместо рассуждений получается конкретика:
 
@@ -294,8 +295,9 @@ def describe(verdict):
     lines.append("игра {}: клиенты {}".format(verdict["game"], ", ".join(verdict["clients"])))
     if not verdict["fingerprint"]:
         lines.append(
-            "  отпечатка нет: логи сняты модом ниже v29. Порядок модов можно сравнить по "
-            "`Active game mods for blueprint loading`, но состояние юнитов — только с v29."
+            "  отпечатка нет: в игре не было мода-пробы (desync-probe) и мод ниже v29. "
+            "Порядок модов можно сравнить по `Active game mods for blueprint loading`, "
+            "но состояние юнитов — только с пробой."
         )
     if verdict["desync_beats"]:
         lines.append("  десинки на beat: {}".format(", ".join(str(beat) for beat in verdict["desync_beats"])))
@@ -360,7 +362,7 @@ def inspect(log):
     lines = ["игра {}: клиент {}".format(log["game"], log["file"])]
     if not log["has_fingerprint"]:
         lines.append(
-            "  отпечатка нет: мод ниже v29 либо вызов не дошёл. Проверьте, что в логе есть "
+            "  отпечатка нет: пробы в игре не было либо вызов не дошёл. Проверьте, что в логе есть "
             "строки `[SCD_MODFINGER]` и что версия мода — 29 или новее."
         )
     else:

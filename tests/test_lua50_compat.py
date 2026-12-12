@@ -11,16 +11,17 @@ comment-aware) so the mistake cannot come back.
 """
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-SOURCE_FILES = (
-    sorted((REPO_ROOT / "lua").rglob("*.lua"))
-    + sorted((REPO_ROOT / "hook").rglob("*.lua"))
-    + [REPO_ROOT / "mod_info.lua"]
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from mod_sources import source_paths  # noqa: E402
+
+SOURCE_FILES = source_paths()
 
 _LENGTH_OPERATOR = re.compile(r"#[A-Za-z_(]")
 _MODULO_OPERATOR = re.compile(r"%")

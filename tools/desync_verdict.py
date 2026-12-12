@@ -10,7 +10,8 @@
   2. МАНИФЕСТЫ (`desync_manifest`) — опционально: если игроки сняли манифесты
      своих папок `mods`, доказывается «одинаковый uid, разные файлы».
   3. ОТПЕЧАТОК (`modfinger`) — опционально: если в логах есть `[SCD_MODFINGER]`
-     (мод v29+), доказывается конкретное поле конкретного blueprint.
+     (мод-проба desync-probe или наш мод v29+), доказывается конкретное поле
+     конкретного blueprint.
 
     python3 tools/desync_verdict.py A.log B.log [C.log]
     python3 tools/desync_verdict.py A.log B.log --manifest mine.json his.json
@@ -80,7 +81,7 @@ def analyse_logs(paths):
             if len(entry["targets"]) < 5:
                 entry["targets"].append(target)
 
-    # Набор и порядок сим-модов: сначала отпечаток (v29+), иначе блок
+    # Набор и порядок сим-модов: сначала отпечаток (проба или v29+), иначе блок
     # `Active game mods for blueprint loading` — он есть в любом логе.
     comparison = modfinger.compare(logs) if len(logs) > 1 else None
     order_detail = comparison["order"] if comparison else {}
@@ -270,7 +271,7 @@ def describe(verdict):
 
     fingerprint = verdict.get("fingerprint")
     if fingerprint is None:
-        lines.append("  отпечаток [SCD_MODFINGER]: нет (мод ниже v29 или его нет в игре)")
+        lines.append("  отпечаток [SCD_MODFINGER]: нет (пробы в игре не было или мод ниже v29)")
     elif fingerprint["unit_differences"]:
         lines.append("  отпечаток: состояние юнитов РАЗОШЛОСЬ ({} записей)".format(len(fingerprint["unit_differences"])))
         for difference in fingerprint["unit_differences"][:5]:
@@ -293,7 +294,7 @@ def describe(verdict):
     else:
         lines.append(
             "ВИНОВНИК НЕ НАЗВАН: данных не хватает. Минимум — логи двух клиентов одной игры; "
-            "для точного ответа нужны манифесты (desync_manifest) или отпечаток v29."
+            "для точного ответа нужны манифесты (desync_manifest) или мод-проба desync-probe."
         )
     return lines
 
@@ -305,7 +306,7 @@ def next_steps(verdict):
         return steps
     steps.append("1) снять манифесты на обеих машинах: python3 tools/desync_manifest.py make --mods <mods> --out manifest.json")
     steps.append("2) сравнить: python3 tools/desync_manifest.py compare mine.json his.json")
-    steps.append("3) прогнать игру с v29 и прислать логи: отпечаток назовёт юнит и поле")
+    steps.append("3) поставить всем пассивный мод desync-probe (без опций) и прислать логи: отпечаток назовёт юнит и поле")
     if verdict["application"]["pairs"]:
         top = verdict["application"]["pairs"][0]
         steps.append(

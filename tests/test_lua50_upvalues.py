@@ -20,16 +20,17 @@ overestimate -- a green result cannot hide a real overflow of that shape.
 """
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-SOURCE_FILES = (
-    sorted((REPO_ROOT / "lua").rglob("*.lua"))
-    + sorted((REPO_ROOT / "hook").rglob("*.lua"))
-    + [REPO_ROOT / "mod_info.lua"]
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from mod_sources import source_paths  # noqa: E402
+
+SOURCE_FILES = source_paths()
 
 LUA50_UPVALUE_LIMIT = 32
 

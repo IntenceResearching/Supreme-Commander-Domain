@@ -1,10 +1,13 @@
-"""Isolated Lupa tests for the v29 mod fingerprint (lua/sim/mod_fingerprint.lua).
+"""Isolated Lupa tests for the Desync Probe fingerprint (desync-probe/lua/sim/desync_probe.lua).
 
 The fingerprint is what turns "Desync at beat 1" into a named difference: it
 records the sim-mod mount order and the state of every unit alive at start, so
 two client logs can be compared line by line. These tests pin the properties the
 comparator relies on: stable order, sorted units, order-independent output for
 identical state, and a different hash as soon as one blueprint value changes.
+
+Since v30 the fingerprint lives in its own passive mod (`desync-probe/`), so the
+tests read the probe's module and hook, not the gameplay mod's.
 """
 
 from pathlib import Path
@@ -14,8 +17,9 @@ from lupa.lua51 import LuaRuntime
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = (ROOT / "lua/sim/mod_fingerprint.lua").read_text()
-HOOK_SOURCE = (ROOT / "hook/lua/SimCallbacks.lua").read_text()
+PROBE = ROOT / "desync-probe"
+SOURCE = (PROBE / "lua/sim/desync_probe.lua").read_text()
+HOOK_SOURCE = (PROBE / "hook/lua/SimCallbacks.lua").read_text()
 
 MOCKS = r"""
 table.getn = table.getn or function(values) return #values end
@@ -201,8 +205,8 @@ class ModFingerprintTests(unittest.TestCase):
         self.assertIn("[SCD_MODFINGER] state t300 tick=2 units=3 h=", text)
 
     def test_hook_starts_the_fingerprint_and_contains_failures(self):
-        self.assertIn("/lua/sim/mod_fingerprint.lua", HOOK_SOURCE)
-        self.assertIn("pcall(fingerprint.Schedule)", HOOK_SOURCE)
+        self.assertIn("/lua/sim/desync_probe.lua", HOOK_SOURCE)
+        self.assertIn("pcall(probe.Schedule)", HOOK_SOURCE)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ so ``local x = x`` is reported as well.
 """
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
@@ -26,11 +27,11 @@ LUA_KEYWORDS = frozenset(
     "repeat return then true until while".split()
 )
 
-SOURCE_FILES = (
-    sorted((REPO_ROOT / "lua").rglob("*.lua"))
-    + sorted((REPO_ROOT / "hook").rglob("*.lua"))
-    + [REPO_ROOT / "mod_info.lua"]
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from mod_sources import source_paths  # noqa: E402
+
+SOURCE_FILES = source_paths()
 
 
 def strip_comments_and_strings(line):
