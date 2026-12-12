@@ -313,6 +313,9 @@ class StaffingUiTests(unittest.TestCase):
             assert(table.getn(Bitmaps) == 2, "a frame and a translucent fill")
             assert(Bitmaps[1].color == "ff5e7c8c" and Bitmaps[2].color == "e60b0f12")
             assert(Bitmaps[2].hitTestDisabled, "the backdrop never eats clicks")
+            -- v35: the wheel goes through the stock window hook (FAF delivers it
+            -- as WheelRotation), so only the window itself changes.
+            assert(type(window.OnMouseWheel) == "function", "the list must catch the wheel")
             -- v27 opens collapsed: no list until the player asks for it.
             assert(Groups[3].hidden == true)
             assert(window.Pinned == true)
@@ -1059,6 +1062,98 @@ class StaffingUiTests(unittest.TestCase):
             assert(Texts[3].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 1/6")
             assert(Texts[18].text == "#16  eng 1  rep 0  reb 0  unbuilt 0  wrk 1/6")
             assert(table.getn(Texts) == 18)
+        """)
+
+    def test_the_domain_list_grows_and_scrolls(self):
+        """v35: a base with dozens of domains is a list, not a wall of "+N below".
+
+        game_28259025 had fifteen domains: the panel only painted as many rows as
+        the window happened to fit and offered no way to reach the rest.
+        """
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "ScrollPanel = ScrollPanel, AnimateVisuals = AnimateVisuals"
+        )
+        lua.execute(r"""
+            prototype.CreateButtons({})
+            local window = Windows[1]
+            -- The real client group follows the window; the stock mock is fixed.
+            window.ClientGroup.Height = function() return window.Height() - 40 end
+            window.ClientGroup.Width = function() return 316 end
+            window.OnClose()   -- expand: v27 opens collapsed
+            assert(Groups[3].hidden == false)
+
+            local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
+            local batch = {}
+            for id = 1, 40 do
+                table.insert(batch, { Action = "upsert", Domain = {
+                    Id = id, Owner = 1, Polygon = polygon, StaffCount = 1 } })
+            end
+            local snapshot = { Action = "jobs", Metrics = { Assigned = 40 }, Domains = {} }
+            for id = 1, 40 do
+                snapshot.Domains[tostring(id)] = {
+                    Id = id, JobWorkers = 0, JobWorkerCap = 6, Jobs = {} }
+            end
+            table.insert(batch, snapshot)
+            prototype.ProcessSync(batch)
+
+            -- The window grows itself to fit the rows it has, up to 32 of them.
+            assert(window.Height() == 40 + 54 + 32 * 15,
+                "the panel grows to its row limit, got " .. tostring(window.Height()))
+            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | +8 below",
+                "summary, got " .. tostring(Texts[1].text))
+            assert(Texts[3].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+            assert(Texts[34].text == "#32  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+
+            -- Scrolling by hand.
+            assert(prototype.ScrollPanel(4) == true)
+            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | 4 above | +4 below",
+                "scrolled summary, got " .. tostring(Texts[1].text))
+            assert(Texts[3].text == "#5  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+
+            -- The mouse wheel moves the same list: FAF reports one notch as
+            -- +/-120 and the stock window forwards it to OnMouseWheel.
+            window.OnMouseWheel(window, 120)
+            assert(Texts[3].text == "#2  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6",
+                "wheel up scrolls back, got " .. tostring(Texts[3].text))
+            window.OnMouseWheel(window, -120)
+            assert(Texts[3].text == "#5  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+            window.OnMouseWheel(window, 600)    -- a fast flick is bounded
+            assert(Texts[3].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6",
+                "one event scrolls at most four notches and stops at the top, got "
+                    .. tostring(Texts[3].text))
+            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | +8 below")
+            window.OnMouseWheel(window, 0)      -- noise is ignored
+            assert(Texts[3].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+
+            -- The ends clamp instead of scrolling into empty space.
+            assert(prototype.ScrollPanel(1000) == true)
+            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | 8 above",
+                "bottom summary, got " .. tostring(Texts[1].text))
+            assert(Texts[34].text == "#40  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+            assert(prototype.ScrollPanel(5) == false, "already at the bottom")
+
+            -- A new domain keeps the end in view while the list is at the end.
+            prototype.ProcessSync({ { Action = "upsert", Domain = {
+                Id = 41, Owner = 1, Polygon = polygon, StaffCount = 1 } } })
+            assert(string.sub(Texts[34].text, 1, 3) == "#41",
+                "the newest domain stays visible, got " .. tostring(Texts[34].text))
+
+            -- Dragging the window shorter shows fewer rows without a new sync.
+            prototype.ScrollPanel(-1000)
+            window.Bottom:Set(window.Top() + 40 + 54 + 10 * 15)
+            prototype.AnimateVisuals(0.016)
+            assert(Texts[1].text == "41 domains | 41 eng | rep 0 reb 0 | unbuilt 0 | +31 below",
+                "a short window, got " .. tostring(Texts[1].text))
+            assert(Texts[12].visible == true and Texts[13].visible == false,
+                "the short window shows exactly ten rows")
+
+            -- A very tall window still stops at the row pool limit, so the row
+            -- list can never grow without bound.
+            window.Bottom:Set(window.Top() + 40 + 54 + 60 * 15)
+            prototype.AnimateVisuals(0.016)
+            assert(Texts[34].visible == true and table.getn(Texts) == 34,
+                "the row list stops at PanelRowLimit, got " .. tostring(table.getn(Texts)))
         """)
 
     def test_panel_pin_locks_the_position_and_missing_window_api_is_survivable(self):
