@@ -8,6 +8,13 @@ do
     local domainUi = false
     local lookupAttempted = false
 
+    -- FAF hands back an (empty) module table even when the UI file failed to
+    -- compile, and reading a missing member of that table raises the strict
+    -- globals error "access to nonexistent global variable ...". In
+    -- game_28256324 that produced 4 765 errors, one per mouse event, because
+    -- this hook read `prototype.HandleWorldViewEvent` on every event. Ask the
+    -- module for the function we actually need, inside pcall, and degrade to
+    -- the stock handler when it is not there.
     local function GetDomainUi()
         if lookupAttempted then
             return domainUi
@@ -22,11 +29,20 @@ do
                     import,
                     activeMod.location .. "/lua/ui/game/domain_visual_prototype.lua"
                 )
-                if ok then
-                    domainUi = result
-                else
+                if not ok then
                     WARN("Supreme Commander Domain E2: could not load domain input handler: " .. tostring(result))
+                    return domainUi
                 end
+
+                local memberOk, handleEvent = pcall(function()
+                    return result.HandleWorldViewEvent
+                end)
+                if not memberOk or type(handleEvent) ~= "function" then
+                    WARN("Supreme Commander Domain E2: the domain UI module has no HandleWorldViewEvent - it probably failed to compile (see the SCR_LuaDoFileConcat warning above); world-view input stays stock this session")
+                    return domainUi
+                end
+
+                domainUi = result
                 break
             end
         end
