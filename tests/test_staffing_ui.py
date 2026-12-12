@@ -439,7 +439,26 @@ class StaffingUiTests(unittest.TestCase):
             assert(allHidden(perDomain + 1, perDomain * 2) == false)
             assert(Meshes[1].hidden == true and Meshes[2].hidden == false)
 
-            -- cursor -> all.
+            -- cursor -> own: every own zone, the cursor no longer filters.
+            viewButton.OnClick()
+            assert(viewButton.label.text == "View: own")
+            assert(storedPreferences["supreme_commander_domain_view"] == "own")
+            assert(visibleCount() == perDomain * 2,
+                "both zones belong to the player, so own mode draws both")
+
+            -- own -> own cursor: only the own zone under the mouse.
+            viewButton.OnClick()
+            assert(viewButton.label.text == "View: own cursor")
+            assert(storedPreferences["supreme_commander_domain_view"] == "ownHover")
+            assert(visibleCount() == 0, "nothing is hovered yet")
+            prototype.HandleWorldViewEvent(worldView, {
+                Type = "MouseMotion", MouseX = 12, MouseY = 12,
+            })
+            assert(visibleCount() == perDomain)
+            assert(allHidden(1, perDomain) == false)
+            assert(allHidden(perDomain + 1, perDomain * 2) == true)
+
+            -- own cursor -> all.
             viewButton.OnClick()
             assert(viewButton.label.text == "View: all")
             assert(visibleCount() == perDomain * 2)
@@ -578,6 +597,10 @@ class StaffingUiTests(unittest.TestCase):
             assert(Buttons[3].label.text == "View: none")
             Buttons[3].OnClick()
             assert(Buttons[3].label.text == "View: cursor")
+            Buttons[3].OnClick()
+            assert(Buttons[3].label.text == "View: own")
+            Buttons[3].OnClick()
+            assert(Buttons[3].label.text == "View: own cursor")
             Buttons[3].OnClick()
             assert(Buttons[3].label.text == "View: all")
         """)
@@ -724,8 +747,31 @@ class StaffingUiTests(unittest.TestCase):
             assert(visibleIn(17, 32) == 16, "cursor mode reveals an ally zone")
             assert(visibleIn(33, 48) == 0, "and still never an enemy one")
 
-            -- all + hover: the ally zone highlights like an own one.
+            -- own: the ally zone is filtered out, an own one stays.
             viewButton.OnClick()
+            assert(viewButton.label.text == "View: own")
+            assert(visibleIn(1, 16) == 16)
+            assert(visibleIn(17, 32) == 0, "own mode hides an allied zone")
+            assert(visibleIn(33, 48) == 0)
+
+            -- own cursor: hovering the ally zone does not reveal it.
+            viewButton.OnClick()
+            assert(viewButton.label.text == "View: own cursor")
+            prototype.HandleWorldViewEvent(worldView, {
+                Type = "MouseMotion", MouseX = 50, MouseY = 50,
+            })
+            assert(visibleIn(1, 16) == 0, "the cursor is over the ally zone, not an own one")
+            assert(visibleIn(17, 32) == 0, "own cursor never reveals an ally zone")
+            prototype.HandleWorldViewEvent(worldView, {
+                Type = "MouseMotion", MouseX = 15, MouseY = 15,
+            })
+            assert(visibleIn(1, 16) == 16, "own cursor shows the own zone under the mouse")
+            assert(visibleIn(17, 32) == 0)
+
+            -- back to all; the ally zone highlights like an own one.
+            viewButton.OnClick()
+            assert(viewButton.label.text == "View: all")
+            assert(visibleIn(17, 32) == 16)
             local allyOutlineBefore = Shapes[17].Color
             local allyBracketBefore = Shapes[21].Color
             prototype.HandleWorldViewEvent(worldView, {

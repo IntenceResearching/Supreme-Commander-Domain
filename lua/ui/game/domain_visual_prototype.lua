@@ -105,13 +105,23 @@ local PanelMinimumWidth = 330
 local PanelWindowChrome = 40
 local PanelRowsOverhead = PanelButtonHeight + 28
 
--- v21 view modes: which domains are drawn in the world at all.
---   "all"   - every synced domain (previous behaviour)
---   "none"  - no borders and no beacons, the panel stays untouched
---   "hover" - only the domain whose walls contain the mouse cursor
+-- v21 view modes: which domains are drawn in the world at all. v28 adds the
+-- two "own" modes, so one button now walks five states in this order:
+--   "all"      - every synced domain the client may see (own + allies)
+--   "none"     - no borders and no beacons, the panel stays untouched
+--   "hover"    - only the domain whose walls contain the mouse cursor
+--   "own"      - only the zones of the controlled army, allies excluded
+--   "ownHover" - the same filter, but only the own zone under the cursor
 local ViewModePreferenceId = "supreme_commander_domain_view"
-local ViewModeOrder = { "all", "none", "hover" }
-local ViewModeLabels = { all = "all", none = "none", hover = "cursor" }
+local ViewModeOrder = { "all", "none", "hover", "own", "ownHover" }
+-- Labels stay short: the button is 100 px wide.
+local ViewModeLabels = {
+    all = "all",
+    none = "none",
+    hover = "cursor",
+    own = "own",
+    ownHover = "own cursor",
+}
 local ViewMode = "all"
 local PanelColorNormal = "ffe3e3e3"
 local PanelColorDim = "ffb9b9b9"
@@ -822,6 +832,18 @@ local function IsOwnerVisible(owner)
     return visible
 end
 
+-- v28: the two "own" modes drop allied zones as well. With no controlled army
+-- (observer, replay) there is nothing to call "own", so the filter falls back
+-- to the regular visibility rule instead of blanking the whole map.
+local function IsOwnArmyDomain(owner)
+    local focusArmy = FocusArmyCache
+    if not IsFiniteNumber(focusArmy) or focusArmy <= 0 then
+        return true
+    end
+
+    return owner == focusArmy
+end
+
 -- Re-reads the controlled army. Returns true when it changed, so the caller can
 -- re-apply the overlay: a campaign cheat that puts the player on a bot's side
 -- must immediately hide the domains that are hostile to that side.
@@ -1187,11 +1209,16 @@ end
 ApplyVisualVisibility = function(cursorPosition)
     RefreshFocusArmy()
 
+    -- "own" and "ownHover" keep the enemy rule (E7) and additionally hide the
+    -- zones of allied armies.
+    local restrictToOwn = (ViewMode == "own" or ViewMode == "ownHover")
+
     local hoveredId = false
     if ViewMode ~= "none" and IsValidPosition(cursorPosition) then
         for id, visual in pairs(Visuals) do
             if visual.Polygon
                 and IsOwnerVisible(visual.Owner)
+                and (not restrictToOwn or IsOwnArmyDomain(visual.Owner))
                 and PolygonContainsPosition(visual.Polygon, cursorPosition)
             then
                 hoveredId = id
@@ -1201,7 +1228,12 @@ ApplyVisualVisibility = function(cursorPosition)
     end
 
     for id, visual in pairs(Visuals) do
-        if not IsOwnerVisible(visual.Owner) then
+        local allowed = IsOwnerVisible(visual.Owner)
+        if allowed and restrictToOwn then
+            allowed = IsOwnArmyDomain(visual.Owner)
+        end
+
+        if not allowed then
             -- E7: never shown, in any view mode and not even under the cursor.
             SetVisualHidden(visual, true)
             if ApplyVisualHighlight then
@@ -1210,7 +1242,7 @@ ApplyVisualVisibility = function(cursorPosition)
         else
             if ViewMode == "none" then
                 SetVisualHidden(visual, true)
-            elseif ViewMode == "hover" then
+            elseif ViewMode == "hover" or ViewMode == "ownHover" then
                 SetVisualHidden(visual, id ~= hoveredId)
             else
                 SetVisualHidden(visual, false)
@@ -1278,7 +1310,8 @@ local function CycleViewMode()
 
     ViewMode = ViewModeOrder[nextIndex]
     SaveViewModePreference(ViewMode)
-    if ViewMode ~= "hover" then
+    -- The cursor modes need the stored position; the others start clean.
+    if ViewMode ~= "hover" and ViewMode ~= "ownHover" then
         LastCursorPosition = false
     end
 
