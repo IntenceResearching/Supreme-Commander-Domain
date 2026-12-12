@@ -1621,28 +1621,14 @@ function HandleWorldViewEvent(worldView, event)
     return false
 end
 
-function CreateButtons(parent)
-    if ActiveDragger then
-        CancelActiveDragger()
-    end
-
-    if Panel then
-        pcall(function()
-            Panel:Destroy()
-        end)
-        Panel = false
-    end
-
-    PanelRows = {}
-    PanelActions = {}
-    PanelRowsGroup = false
-    PanelSummary = false
-    PanelJobsLine = false
-    CurrentMode = false
-
+-- Lua 5.0 allows at most 32 upvalues per function. CreateButtons used to touch
+-- every panel local at once and crossed that limit, so the whole UI file failed
+-- to load with "too many upvalues (limit=32)" and the mod silently did nothing.
+-- The work is split into small builders; each one stays far below the limit.
+local function CreatePanelWindow(parent)
     if not parent or UIUtil.CreateWindowStd == nil then
         WARN("Supreme Commander Domain E2: no window API available; the domain panel was not created")
-        return
+        return false
     end
 
     -- CreateWindowStd gives the faction window frame, a draggable title bar, a
@@ -1666,7 +1652,7 @@ function CreateButtons(parent)
     )
     if not ok or not panel then
         WARN("Supreme Commander Domain E2: could not create the domain panel: " .. tostring(panel))
-        return
+        return false
     end
 
     Panel = panel
@@ -1691,12 +1677,10 @@ function CreateButtons(parent)
         end
     end
 
-    local client = Panel.ClientGroup
-    if not client then
-        WARN("Supreme Commander Domain E2: domain panel has no client group")
-        return
-    end
+    return true
+end
 
+local function CreatePanelTexts(client)
     PanelSummary = UIUtil.CreateText(client, "Domains 0", PanelRowFontSize, UIUtil.bodyFont, true)
     PanelSummary:DisableHitTest()
     LayoutHelpers.AtLeftTopIn(PanelSummary, client, 8, 4)
@@ -1705,7 +1689,9 @@ function CreateButtons(parent)
     PanelJobsLine:DisableHitTest()
     PanelJobsLine:SetColor(PanelColorDim)
     LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, 8, 4 + PanelRowHeight)
+end
 
+local function CreatePanelRowsGroup(client)
     PanelRowsGroup = Group(client, "Supreme Commander Domain rows")
     LayoutHelpers.AtLeftTopIn(PanelRowsGroup, client, 6, 4 + PanelRowHeight * 2 + 2)
     PanelRowsGroup:DisableHitTest()
@@ -1715,7 +1701,9 @@ function CreateButtons(parent)
     PanelRowsGroup.Height:Set(function()
         return math.max(client.Height() - (PanelButtonHeight + 28), 0)
     end)
+end
 
+local function CreatePanelButtons(client)
     DrawButton = CreatePanelButton(client, "Draw", 1, function()
         ToggleCreateMode()
     end)
@@ -1725,7 +1713,9 @@ function CreateButtons(parent)
     ViewButton = CreatePanelButton(client, "View: all", 3, function()
         CycleViewMode()
     end)
+end
 
+local function EnsurePanelWidthFitsButtons()
     -- A saved panel position from v19/v20 can be narrower than the three button
     -- columns, and CreateWindowStd restores that width. Widen it once, so the
     -- View button is never clipped off the panel.
@@ -1735,24 +1725,62 @@ function CreateButtons(parent)
             Panel.Right:Set(Panel.Left() + requiredWidth)
         end
     end)
+end
 
+local function CreateDecorationDriver(parent)
     -- One invisible control drives the decoration pulse. It is created together
     -- with the panel and destroyed with the UI, so the mod never runs frame work
     -- when it has no interface (replays, hidden overlays).
-    local frameOk, frameDriver = pcall(function()
-        local driver = Group(parent, "Supreme Commander Domain decoration driver")
-        LayoutHelpers.SetDimensions(driver, 1, 1)
-        driver:DisableHitTest()
-        driver.OnFrame = function(self, delta)
+    local frameOk, driver = pcall(function()
+        local control = Group(parent, "Supreme Commander Domain decoration driver")
+        LayoutHelpers.SetDimensions(control, 1, 1)
+        control:DisableHitTest()
+        control.OnFrame = function(self, delta)
             AnimateVisuals(delta)
         end
-        return driver
+        return control
     end)
     if frameOk then
-        FrameDriver = frameDriver
+        FrameDriver = driver
     else
-        WARN("Supreme Commander Domain E2: decoration pulse is unavailable: " .. tostring(frameDriver))
+        WARN("Supreme Commander Domain E2: decoration pulse is unavailable: " .. tostring(driver))
     end
+end
+
+function CreateButtons(parent)
+    if ActiveDragger then
+        CancelActiveDragger()
+    end
+
+    if Panel then
+        pcall(function()
+            Panel:Destroy()
+        end)
+        Panel = false
+    end
+
+    PanelRows = {}
+    PanelActions = {}
+    PanelRowsGroup = false
+    PanelSummary = false
+    PanelJobsLine = false
+    CurrentMode = false
+
+    if not CreatePanelWindow(parent) then
+        return
+    end
+
+    local client = Panel.ClientGroup
+    if not client then
+        WARN("Supreme Commander Domain E2: domain panel has no client group")
+        return
+    end
+
+    CreatePanelTexts(client)
+    CreatePanelRowsGroup(client)
+    CreatePanelButtons(client)
+    EnsurePanelWidthFitsButtons()
+    CreateDecorationDriver(parent)
 
     RefreshButtons()
     if ApplyVisualVisibility then
