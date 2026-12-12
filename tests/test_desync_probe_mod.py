@@ -24,7 +24,16 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 from modfinger import FINGER_PREFIX  # noqa: E402
 
-FINGERPRINT = "[SCD_MODFINGER]"
+FINGERPRINT = "[DESYNC_PROBE]"
+
+#: Ни одного упоминания другого мода: ни имени, ни аббревиатуры, ни его uid.
+FOREIGN_MARKERS = (
+    "SCD",
+    "Supreme Commander",
+    "supreme_commander_domain",
+    "faf-base-domains",
+    "oopreme",  # ловит случайные опечатки/перестановки в имени
+)
 
 # Anything that would make the probe more than an observer.
 FORBIDDEN_API = (
@@ -117,6 +126,18 @@ class DesyncProbeModTests(unittest.TestCase):
         self.assertIn('"' + FINGERPRINT + " \"", self.module)
         self.assertIn("order %d %s v%s %s", self.module)
         self.assertIn("unit a=%d id=%d bp=%s", self.module)
+
+    def test_mentions_no_other_mod(self):
+        """Мод не аффилирован: ни имени, ни аббревиатуры, ни ссылки на чужой репозиторий."""
+        for path in probe_files():
+            text = path.read_text(encoding="utf-8")
+            for marker in FOREIGN_MARKERS:
+                self.assertNotIn(marker, text, "{} mentions {}".format(path.relative_to(ROOT), marker))
+            self.assertNotIn("github.com", text, "{} links to an unrelated repository".format(path.relative_to(ROOT)))
+
+    def test_writes_only_its_own_tag(self):
+        self.assertNotIn("[SCD_MODFINGER]", self.module + self.hook)
+        self.assertEqual(self.module.count('"' + FINGERPRINT + " \""), 1)
 
     def test_gameplay_mod_no_longer_writes_diagnostics(self):
         for folder in ("lua", "hook"):

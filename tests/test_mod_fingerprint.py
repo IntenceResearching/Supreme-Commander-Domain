@@ -112,7 +112,7 @@ def records(lua):
 
 
 def unit_lines(lua):
-    return [line for line in records(lua) if line.startswith("[SCD_MODFINGER] unit ")]
+    return [line for line in records(lua) if line.startswith("[DESYNC_PROBE] unit ")]
 
 
 class ModFingerprintTests(unittest.TestCase):
@@ -134,11 +134,11 @@ class ModFingerprintTests(unittest.TestCase):
     def test_records_the_mount_order_the_engine_used(self):
         lua = make_runtime(self.ARMIES, self.MODS)
         lua.execute("Run()")
-        order = [line for line in records(lua) if line.startswith("[SCD_MODFINGER] order ")]
+        order = [line for line in records(lua) if line.startswith("[DESYNC_PROBE] order ")]
         self.assertEqual(len(order), 3)
-        self.assertTrue(order[0].startswith("[SCD_MODFINGER] order 1 roguelike-mode-v31 v31 /mods/roguelikemode"))
-        self.assertTrue(order[2].startswith("[SCD_MODFINGER] order 3 9e8ea941-c306-aaaf-b367-u00000026000 v26"))
-        self.assertIn("[SCD_MODFINGER] order-total n=3 h=", "\n".join(records(lua)))
+        self.assertTrue(order[0].startswith("[DESYNC_PROBE] order 1 roguelike-mode-v31 v31 /mods/roguelikemode"))
+        self.assertTrue(order[2].startswith("[DESYNC_PROBE] order 3 9e8ea941-c306-aaaf-b367-u00000026000 v26"))
+        self.assertIn("[DESYNC_PROBE] order-total n=3 h=", "\n".join(records(lua)))
 
     def test_units_are_sorted_by_entity_id_not_by_engine_order(self):
         lua = make_runtime(self.ARMIES, self.MODS)
@@ -185,7 +185,7 @@ class ModFingerprintTests(unittest.TestCase):
         lua.execute(SOURCE)
         lua.execute("Run()")
         text = "\n".join(records(lua))
-        self.assertIn("[SCD_MODFINGER] end mods=0 units=0 h=0 reason=api", text)
+        self.assertIn("[DESYNC_PROBE] end mods=0 units=0 h=0 reason=api", text)
 
     def test_strangely_shaped_units_are_skipped_without_raising(self):
         lua = make_runtime(self.ARMIES, self.MODS)
@@ -193,7 +193,7 @@ class ModFingerprintTests(unittest.TestCase):
             "ArmyBrains[3] = { GetListOfUnits = function() return { { Army = 3 }, 'junk' } end }"
         )
         lua.execute("Run()")
-        self.assertIn("[SCD_MODFINGER] end mods=3 units=3", "\n".join(records(lua)))
+        self.assertIn("[DESYNC_PROBE] end mods=3 units=3", "\n".join(records(lua)))
 
     def test_schedule_forks_one_thread_and_runs_both_samples(self):
         lua = make_runtime(self.ARMIES, self.MODS)
@@ -201,8 +201,8 @@ class ModFingerprintTests(unittest.TestCase):
         self.assertEqual(lua.execute("return table.getn(threads)"), 1)
         lua.execute("threads[1]()")
         text = "\n".join(records(lua))
-        self.assertIn("[SCD_MODFINGER] begin v=1 tick=2", text)
-        self.assertIn("[SCD_MODFINGER] state t300 tick=2 units=3 h=", text)
+        self.assertIn("[DESYNC_PROBE] begin v=1 tick=2", text)
+        self.assertIn("[DESYNC_PROBE] state t300 tick=2 units=3 h=", text)
 
     def test_hook_starts_the_fingerprint_and_contains_failures(self):
         self.assertIn("/lua/sim/desync_probe.lua", HOOK_SOURCE)

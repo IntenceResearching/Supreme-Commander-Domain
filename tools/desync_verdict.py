@@ -10,7 +10,8 @@
   2. МАНИФЕСТЫ (`desync_manifest`) — опционально: если игроки сняли манифесты
      своих папок `mods`, доказывается «одинаковый uid, разные файлы».
   3. ОТПЕЧАТОК (`modfinger`) — опционально: если в логах есть `[SCD_MODFINGER]`
-     (мод-проба desync-probe или наш мод v29+), доказывается конкретное поле
+     (пассивный мод Desync Probe, тег `[DESYNC_PROBE]`; старые логи с тегом
+     `[SCD_MODFINGER]` читаются так же), доказывается конкретное поле
      конкретного blueprint.
 
     python3 tools/desync_verdict.py A.log B.log [C.log]
@@ -162,7 +163,7 @@ def culprits(verdict):
             {
                 "mods": fingerprint["culprits_with_relative_shift"],
                 "reason": "состояние blueprint разошлось И моды применяются в разном порядке",
-                "proof": "отпечаток [SCD_MODFINGER] + строки Hooked",
+                "proof": "отпечаток [DESYNC_PROBE] + строки Hooked",
             }
         )
 
@@ -271,7 +272,7 @@ def describe(verdict):
 
     fingerprint = verdict.get("fingerprint")
     if fingerprint is None:
-        lines.append("  отпечаток [SCD_MODFINGER]: нет (пробы в игре не было или мод ниже v29)")
+        lines.append("  отпечаток [DESYNC_PROBE]: нет (пробы в игре не было)")
     elif fingerprint["unit_differences"]:
         lines.append("  отпечаток: состояние юнитов РАЗОШЛОСЬ ({} записей)".format(len(fingerprint["unit_differences"])))
         for difference in fingerprint["unit_differences"][:5]:

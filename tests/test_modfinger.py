@@ -25,14 +25,14 @@ DOMAIN = ("supreme_commander_domain_29", "29", "/mods/faf-base-domains")
 
 def order_lines(mods):
     return [
-        "[SCD_MODFINGER] order {} {} v{} {}".format(index, uid, version, location)
+        "[DESYNC_PROBE] order {} {} v{} {}".format(index, uid, version, location)
         for index, (uid, version, location) in enumerate(mods, 1)
     ]
 
 
 def unit_line(army, entity_id, bp, hp=10000, mass=500, energy=5000, build_time=60, shield=0):
     return (
-        "[SCD_MODFINGER] unit a={} id={} bp={} hp={} m={} e={} bt={} sh={}".format(
+        "[DESYNC_PROBE] unit a={} id={} bp={} hp={} m={} e={} bt={} sh={}".format(
             army, entity_id, bp, hp, mass, energy, build_time, shield
         )
     )
@@ -43,8 +43,8 @@ def make_log(directory, name, mods, units, hooks=(), desync_beat=None):
     lines = ["info: Client version: 2026.11.2", "info: REPLAY ID: {}".format(game or "1")]
 
     for index, (uid, version, location) in enumerate(mods, 1):
-        lines.append("[SCD_MODFINGER] order {} {} v{} {}".format(index, uid, version, location))
-    lines.append("[SCD_MODFINGER] order-total n={} h=1".format(len(mods)))
+        lines.append("[DESYNC_PROBE] order {} {} v{} {}".format(index, uid, version, location))
+    lines.append("[DESYNC_PROBE] order-total n={} h=1".format(len(mods)))
 
     for target, mod_path in hooks:
         lines.append("info: Hooked {} with {}".format(target, mod_path))
@@ -57,6 +57,31 @@ def make_log(directory, name, mods, units, hooks=(), desync_beat=None):
     path = Path(directory) / name
     path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
     return str(path)
+
+
+class TagCompatibilityTests(unittest.TestCase):
+    """Проба пишет свой тег, старые логи читаются тем же кодом."""
+
+    LINE = "[{}] unit a=1 id=42 bp=uaa0310 hp=10000 m=500 e=5000 bt=60 sh=0"
+
+    def read(self, tag):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "game_777.log"
+            path.write_text(self.LINE.format(tag) + "\n", encoding="utf-8")
+            return modfinger.read_log(str(path))
+
+    def test_reads_the_probe_tag(self):
+        log = self.read("DESYNC_PROBE")
+        self.assertTrue(log["has_fingerprint"])
+        self.assertEqual(log["units"][(1, 42)]["hp"], 10000)
+
+    def test_reads_the_legacy_tag_of_older_logs(self):
+        log = self.read("SCD_MODFINGER")
+        self.assertTrue(log["has_fingerprint"])
+        self.assertEqual(log["units"][(1, 42)]["hp"], 10000)
+
+    def test_prefix_is_the_probe_tag(self):
+        self.assertEqual(modfinger.FINGER_PREFIX, "[DESYNC_PROBE] ")
 
 
 class ModFingerTests(unittest.TestCase):
@@ -183,7 +208,7 @@ class ModFingerTests(unittest.TestCase):
         steps = modfinger.recipe(verdict)
         text = "\n".join(steps)
         self.assertIn("Desync at beat 1", text)
-        self.assertIn("SCD_MODFINGER", text)
+        self.assertIn("DESYNC_PROBE", text)
         self.assertIn(ROGUELIKE[0], text)
 
 
