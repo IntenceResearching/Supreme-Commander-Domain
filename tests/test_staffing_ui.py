@@ -43,13 +43,59 @@ Dragger = {
     Destroy = function(self) self:OnDestroy() end,
 }
 
-Groups = {}
-local function makeGroup()
-    local group = {
+-- FA's controls expose Width/Height/Left/... as callable LazyVars: reading
+-- them runs the bound function. The mock keeps that shape, because the panel
+-- sizes its row list from PanelRowsGroup.Height().
+local function makeLazyVar(initial)
+    local var = { value = initial }
+    var.Set = function(self, value)
+        if type(value) == "function" then
+            self.compute = value
+        else
+            self.compute = nil
+            self.value = value
+        end
+    end
+    var.Get = function(self) return self:GetValue() end
+    var.GetValue = function(self)
+        if self.compute ~= nil then
+            return self.compute()
+        end
+        return self.value
+    end
+    return setmetatable(var, {
+        __call = function(self) return self:GetValue() end,
+    })
+end
+
+Bitmaps = {}
+local function makeBitmap(parent)
+    local bitmap = {
+        parent = parent,
         Depth = { Set = function(self, value) end },
-        Width = { Set = function(self, value) self.value = value end },
-        Height = { Set = function(self, value) self.value = value end },
-        Bottom = { Set = function(self, value) self.value = value end },
+        Left = makeLazyVar(0),
+        Top = makeLazyVar(0),
+        Right = makeLazyVar(0),
+        Bottom = makeLazyVar(0),
+        Width = makeLazyVar(0),
+        Height = makeLazyVar(0),
+        DisableHitTest = function(self) self.hitTestDisabled = true end,
+        SetSolidColor = function(self, color) self.color = color end,
+        SetAlpha = function(self, alpha) self.alpha = alpha end,
+        Destroy = function(self) self.destroyed = true end,
+    }
+    table.insert(Bitmaps, bitmap)
+    return bitmap
+end
+
+Groups = {}
+local function makeGroup(parent)
+    local group = {
+        parent = parent,
+        Depth = { Set = function(self, value) end },
+        Width = makeLazyVar(0),
+        Height = makeLazyVar(0),
+        Bottom = makeLazyVar(0),
         DisableHitTest = function(self) self.hitTestDisabled = true end,
         Destroy = function(self) self.destroyed = true end,
         Hide = function(self) self.hidden = true end,
@@ -157,6 +203,7 @@ import = function(path)
     if path == "/mock-mod/lua/ui/game/domain_visual_prototype.lua" then return prototype end
     if path == "/lua/maui/dragger.lua" then return { Dragger = Dragger } end
     if path == "/lua/maui/group.lua" then return { Group = makeGroup } end
+    if path == "/lua/maui/bitmap.lua" then return { Bitmap = makeBitmap } end
     if path == "/lua/ui/uiutil.lua" then return UIUtil end
     if path == "/lua/maui/layouthelpers.lua" then return LayoutHelpers end
     if path == "/lua/ui/game/shapes/LineShape.lua" then return { LineShape = function(worldView, from, to, size, color, thickness)
@@ -255,10 +302,17 @@ class StaffingUiTests(unittest.TestCase):
             local window = Windows[1]
             assert(window.Title == "Supreme Commander Domains")
             -- v26 default spot: under the resource bar, right of the unit card.
-            assert(window.PreferenceId == "supreme_commander_domain_panel_v2")
-            assert(window.Left == 64 and window.Top() == 92)
-            assert(window.Right == 398)
-            assert(window.windowAlpha == 0.82)
+            -- v27 default: under the resource bar, right of the icon column.
+            assert(window.PreferenceId == "supreme_commander_domain_panel_v3")
+            assert(window.Left == 200 and window.Top() == 124)
+            assert(window.Right == 534)
+            -- The stock frame stays opaque; our own backdrop carries the look.
+            assert(window.windowAlpha == 1)
+            assert(table.getn(Bitmaps) == 2, "a frame and a translucent fill")
+            assert(Bitmaps[1].color == "ff5e7c8c" and Bitmaps[2].color == "e60b0f12")
+            assert(Bitmaps[2].hitTestDisabled, "the backdrop never eats clicks")
+            -- v27 opens collapsed: no list until the player asks for it.
+            assert(Groups[3].hidden == true)
             assert(window.Pinned == true)
             assert(window.minimumResize[1] == 330)
             assert(Buttons[1].width == 100 and Buttons[1].height == 26)
@@ -822,14 +876,17 @@ class StaffingUiTests(unittest.TestCase):
             -- The window close button collapses the list instead of destroying
             -- the panel: the buttons and totals stay reachable.
             -- (Groups[1] is the window, [2] its client group, [3] the row list.)
+            -- v27 opens collapsed, so the first click expands, the second folds.
             local rowsGroup = Groups[3]
             local top = window.Top()
-            window.OnClose()
             assert(rowsGroup.hidden == true)
-            assert(window.Bottom.Get() == top + 96)
+            assert(window.Bottom.Get() == top + 120)
             window.OnClose()
             assert(rowsGroup.hidden == false)
             assert(window.Bottom.Get() == top + 340)
+            window.OnClose()
+            assert(rowsGroup.hidden == true)
+            assert(window.Bottom.Get() == top + 120)
 
             prototype.SetOverlayHidden(true)
             assert(window.hidden)
@@ -842,6 +899,39 @@ class StaffingUiTests(unittest.TestCase):
             assert(table.getn(Windows) == 2)
             -- A fresh panel starts empty: OnUIDestroyed clears the sync state.
             assert(Texts[table.getn(Texts)].text == "no domains yet - press Draw, then drag two corners")
+        """)
+
+    def test_domain_panel_clamps_rows_to_the_window_height(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "OnUIDestroyed = OnUIDestroyed"
+        )
+        lua.execute(r"""
+            local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
+            local batch = {}
+            for id = 1, 20 do
+                table.insert(batch, { Action = "upsert", Domain = {
+                    Id = id, Owner = 1, Polygon = polygon, StaffCount = 1 } })
+            end
+            local snapshot = { Action = "jobs", Metrics = { Assigned = 20 }, Domains = {} }
+            for id = 1, 20 do
+                snapshot.Domains[tostring(id)] = {
+                    Id = id, JobWorkers = 1, JobWorkerCap = 6, Jobs = {} }
+            end
+            table.insert(batch, snapshot)
+            prototype.ProcessSync(batch)
+
+            prototype.CreateButtons({})
+            -- The mock client is 300 px tall, so the row list is 246 px and
+            -- fits 16 rows of 15 px; the other four must not paint over the
+            -- buttons (visible in the game_28256372 screenshot).
+            assert(table.getn(Texts) == 18, "2 header lines + 16 rows, got " .. tostring(table.getn(Texts)))
+            assert(Texts[1].text == "20 domains | 20 eng | rep 0 reb 0 | unbuilt 0 | +4 below")
+
+            -- Every shown row is a real domain and the pool never grows.
+            assert(Texts[3].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 1/6")
+            assert(Texts[18].text == "#16  eng 1  rep 0  reb 0  unbuilt 0  wrk 1/6")
+            assert(table.getn(Texts) == 18)
         """)
 
     def test_panel_pin_locks_the_position_and_missing_window_api_is_survivable(self):
