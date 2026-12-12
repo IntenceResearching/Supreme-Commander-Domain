@@ -167,10 +167,11 @@ IssueClearCommands = function(units)
 end
 
 local nextEngineerId = 100
-makeJobEngineer = function(position)
+makeJobEngineer = function(position, opts)
+    opts = opts or {}
     nextEngineerId = nextEngineerId + 1
     local unit = {
-        Army = 1,
+        Army = opts.Army or 1,
         Kind = "engineer",
         Queue = {},
         Position = position,
@@ -184,7 +185,12 @@ makeJobEngineer = function(position)
     function unit:IsUnitState(state) return self.States[state] == true end
     function unit:GetGuardedUnit() return self.Guarded end
     function unit:CanPathTo(target) self.PathTarget = target return true end
-    function unit:CanBuild(blueprintId) return true end
+    function unit:CanBuild(blueprintId)
+        if self.Buildables ~= nil then
+            return self.Buildables[blueprintId] == true
+        end
+        return true
+    end
     function unit:GetPosition() return self.Position end
     function unit:GetBlueprint() return self.Blueprint end
     return unit
@@ -195,7 +201,7 @@ makeStructure = function(position, opts)
     opts = opts or {}
     nextStructureId = nextStructureId + 1
     local unit = {
-        Army = 1,
+        Army = opts.Army or 1,
         Kind = "structure",
         Position = position,
         Dead = opts.Dead or false,
@@ -968,6 +974,272 @@ class DomainJobsTests(unittest.TestCase):
             RosterTick()
             assert(table.getn(resumer.Queue) == 1 and resumer.Queue[1]._c_object == playerToken,
                 "player's manual command is never cleared")
+        """)
+
+    def test_wall_line_rebuilds_are_not_stolen_by_adjacent_walls_or_turrets(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            -- Exact reproduction of game_28255509: 1x1 Cybran walls (urb5101)
+            -- sit on .5 coordinates 1.0 m apart, with a 2x2 turret on .0
+            -- coordinates 0.5 m away on each axis.
+            local w1 = makeStructure({ 14.5, 0, 14.5 }, { Bp = "urb5101" })
+            local w2 = makeStructure({ 15.5, 0, 14.5 }, { Bp = "urb5101" })
+            local w3 = makeStructure({ 16.5, 0, 14.5 }, { Bp = "urb5101" })
+            local w4 = makeStructure({ 17.5, 0, 14.5 }, { Bp = "urb5101" })
+            local turret = makeStructure({ 15.0, 0, 15.0 }, { Bp = "urb2301" })
+            local e1 = makeJobEngineer({ 25, 0, 25 })
+            local e2 = makeJobEngineer({ 26, 0, 25 })
+            ArmyBrains[1].Structures = { w1, w2, w3, w4, turret }
+            ArmyBrains[1].Engineers = { e1, e2 }
+            RosterTick() -- baseline snapshot
+
+            -- Destroy middle wall segments w2 and w3 while neighbours w1, w4
+            -- (1.0 m away) and turret (15.0, 15.0) remain standing:
+            ArmyBrains[1].Structures = { w1, w4, turret }
+            RosterTick()
+
+            assert(jobMetrics().RebuildCreated == 2,
+                "both destroyed 1x1 wall segments must spawn distinct rebuild jobs")
+            assert(table.getn(buildCalls) == 2,
+                "both wall segments receive IssueBuildMobile orders")
+
+            -- Engineers walk for 4 scans (20s): standing neighbour walls w1 & w4
+            -- (1.0 m away) must NEVER falsely complete w2 or w3!
+            for _ = 1, 4 do
+                RosterTick()
+            end
+            assert(jobMetrics().Completed == 0,
+                "standing 1.0 m neighbour walls must never auto-complete adjacent wall rebuilds")
+            assert(table.getn(domainJobList(jobSnapshot())) == 2,
+                "both wall rebuild jobs remain active while engineers travel")
+            assert(table.getn(e1.Queue) == 1 and table.getn(e2.Queue) == 1,
+                "walking engineers keep their IssueBuildMobile orders")
+
+            -- Wall w2 finishes first as a new entity at (15.5, 14.5); it must
+            -- complete ONLY rebuild:15.5:14.5 and NOT steal rebuild:16.5:14.5!
+            local newW2 = makeStructure({ 15.5, 0, 14.5 }, { Bp = "urb5101" })
+            ArmyBrains[1].Structures = { w1, newW2, w4, turret }
+            RosterTick()
+            assert(jobMetrics().Completed == 1,
+                "only the rebuilt wall segment completes")
+            assert(table.getn(domainJobList(jobSnapshot())) == 1,
+                "adjacent unbuilt wall segment 1.0 m away stays queued until built")
+
+            local newW3 = makeStructure({ 16.5, 0, 14.5 }, { Bp = "urb5101" })
+            ArmyBrains[1].Structures = { w1, newW2, newW3, w4, turret }
+            RosterTick()
+            assert(jobMetrics().Completed == 2,
+                "second wall segment completes once actually rebuilt")
+            assert(table.getn(domainJobList(jobSnapshot())) == 0)
+
+            -- Also verify foreign unbuildable blueprints (e.g. 8 gifted Aeon
+            -- shields in a Cybran-only army) rotate behind buildable walls:
+            RemoveAtPosition({ Position = { 15, 0, 15 } })
+            Create({ Polygon = {
+                { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
+            } })
+            local mixed = {}
+            for index = 1, 8 do
+                table.insert(mixed, makeStructure(
+                    { 11 + index, 0, 18 }, { Bp = "uab4301" }
+                ))
+            end
+            local cybranWall = makeStructure({ 22.5, 0, 18.5 }, { Bp = "urb5101" })
+            table.insert(mixed, cybranWall)
+            e1.Buildables = { urb5101 = true }
+            e2.Buildables = { urb5101 = true }
+            e1.Queue = {}
+            e2.Queue = {}
+            e1.Idle = true
+            e2.Idle = true
+            ArmyBrains[1].Structures = mixed
+            RosterTick() -- snapshot 8 foreign shields + 1 Cybran wall
+
+            ArmyBrains[1].Structures = {}
+            RosterTick() -- 8 foreign shields take initial slots, Cybran wall in backlog, rotated in!
+
+            local wallOrdered = false
+            for index = 1, table.getn(buildCalls) do
+                if buildCalls[index].BlueprintId == "urb5101"
+                    and buildCalls[index].Position[1] == 22.5
+                then
+                    wallOrdered = true
+                end
+            end
+            assert(wallOrdered,
+                "unbuildable foreign blueprints rotate to backlog so buildable walls are built")
+        """)
+
+    def test_one_minute_rebuild_drought_scales_worker_offer_cap_one_to_one(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            local structures = {}
+            for index = 1, 10 do
+                table.insert(structures, makeStructure(
+                    { 11 + index, 0, 15 }, { Bp = "urb5101" }
+                ))
+            end
+            local engineers = {}
+            for index = 1, 14 do
+                -- Far enough inside/near domain that foundation is not placed yet
+                table.insert(engineers, makeJobEngineer({ 11 + index, 0, 28 }))
+            end
+            ArmyBrains[1].Structures = structures
+            ArmyBrains[1].Engineers = engineers
+            RosterTick() -- baseline snapshot of 10 structures
+
+            -- Destroy all 10 structures at t = 0s:
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            local snap = jobSnapshot().Domains["1"]
+            assert(snap.UnrebuiltStructures == 10)
+            assert(snap.JobWorkerCap == 6, "baseline cap is 6 at t=0s")
+            assert(snap.JobWorkers == 6, "6 engineers assigned initially")
+
+            -- Scans 1..11 (5s..55s < 60s): cap MUST remain 6!
+            for _ = 1, 11 do
+                RosterTick()
+                snap = jobSnapshot().Domains["1"]
+                assert(snap.JobWorkerCap == 6,
+                    "offer cap must stay 6 before 1 full minute without a completed rebuild")
+                assert(snap.JobWorkers == 6)
+            end
+
+            -- Scan 12 (60s = 1 minute with 0 completed rebuilds): +1 -> 7!
+            RosterTick()
+            snap = jobSnapshot().Domains["1"]
+            assert(snap.JobWorkerCap == 7, "at 60s drought, cap increases by +1 to 7")
+            assert(snap.JobWorkers == 7)
+
+            -- Scan 13 (65s): +1 -> 8!
+            RosterTick()
+            snap = jobSnapshot().Domains["1"]
+            assert(snap.JobWorkerCap == 8, "at 65s drought, cap increases by +1 to 8")
+            assert(snap.JobWorkers == 8)
+
+            -- Scan 14 (70s): +1 -> 9 (promotes 9th pending rebuild and staffs it)!
+            RosterTick()
+            snap = jobSnapshot().Domains["1"]
+            assert(snap.JobWorkerCap == 9, "at 70s drought, cap increases by +1 to 9")
+            assert(snap.PendingRebuilds == 1, "9th pending rebuild promoted into active jobs")
+            assert(snap.JobWorkers == 9)
+
+            -- Scan 15 (75s): +1 -> 10 (1:1 with the 10 destroyed structures)!
+            RosterTick()
+            snap = jobSnapshot().Domains["1"]
+            assert(snap.JobWorkerCap == 10, "at 75s drought, cap reaches 1:1 (10)")
+            assert(snap.PendingRebuilds == 0, "all 10 rebuilds active")
+            assert(snap.JobWorkers == 10, "all 10 destroyed structures staffed 1:1")
+
+            -- Scans 16..20 (80s..100s): even with 14 engineers available, cap
+            -- NEVER exceeds 1:1 (10 destroyed structures -> max 10 offers)!
+            for _ = 1, 5 do
+                RosterTick()
+                snap = jobSnapshot().Domains["1"]
+                assert(snap.JobWorkerCap == 10,
+                    "cap must never exceed 1:1 with destroyed structures")
+                assert(snap.JobWorkers == 10)
+            end
+
+            -- Reconstruct 5 structures -> cap clamps down 1:1 to 6 as backlog shrinks,
+            -- then reconstruct all 10 -> cap resets cleanly to baseline 6:
+            local rebuilt = {}
+            for index = 1, 10 do
+                table.insert(rebuilt, makeStructure(
+                    { 11 + index, 0, 15 }, { Bp = "urb5101" }
+                ))
+            end
+            ArmyBrains[1].Structures = rebuilt
+            RosterTick() -- completes all 10
+            RosterTick() -- post-recovery clean state
+
+            snap = jobSnapshot().Domains["1"]
+            assert(snap.UnrebuiltStructures == 0)
+            assert(snap.JobWorkerCap == 6, "cap resets cleanly to 6 once buildings are restored")
+            assert(snap.JobWorkers == 0)
+        """)
+
+    def test_abandoned_owner_structure_finished_only_after_initial_builder_dies_and_15s_stall(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            local domainEng = makeJobEngineer({ 20, 0, 20 })
+            local liveBuilder = makeJobEngineer({ 12, 0, 12 })
+            liveBuilder.Idle = false
+            local doomedBuilder = makeJobEngineer({ 16, 0, 16 })
+            doomedBuilder.Idle = false
+            local rescuerBuilder = makeJobEngineer({ 18, 0, 16 })
+            rescuerBuilder.Idle = false
+            local alliedBuilder = makeJobEngineer({ 24, 0, 24 }, { Army = 2 })
+            alliedBuilder.Dead = true
+
+            -- A) Owner build whose initial builder is ALIVE (paused/pulled away):
+            local pausedBuild = makeStructure(
+                { 12, 0, 13 }, { Built = true, Progress = 0.30, Bp = "urb2101" }
+            )
+            pausedBuild.originalBuilder = liveBuilder
+
+            -- B) Allied (non-owner) build whose initial builder died:
+            local alliedBuild = makeStructure(
+                { 24, 0, 25 }, { Built = true, Progress = 0.50, Bp = "urb2101", Army = 2 }
+            )
+            alliedBuild.originalBuilder = alliedBuilder
+
+            -- C) Owner build whose initial builder dies, then gets rescued briefly,
+            --    then stalls for 15s:
+            local abandonedBuild = makeStructure(
+                { 16, 0, 17 }, { Built = true, Progress = 0.25, Bp = "urb2301" }
+            )
+            abandonedBuild.originalBuilder = doomedBuilder
+
+            ArmyBrains[1].Structures = { pausedBuild, alliedBuild, abandonedBuild }
+            ArmyBrains[1].Engineers = { domainEng, liveBuilder, doomedBuilder, rescuerBuilder }
+
+            -- While doomedBuilder is alive, nothing is adopted even after 10 scans (50s):
+            for _ = 1, 10 do
+                RosterTick()
+            end
+            assert(jobMetrics().AbandonedAdopted == 0,
+                "must never adopt while initial builder engineer is still alive")
+            assert(table.getn(repairCalls) == 0)
+
+            -- Initial builder dies! Scan K observes death at t = 0s:
+            doomedBuilder.Dead = true
+            RosterTick() -- t = 0s of observed dead builder
+            assert(jobMetrics().AbandonedAdopted == 0)
+
+            RosterTick() -- +5s (< 15s)
+            assert(jobMetrics().AbandonedAdopted == 0)
+
+            -- At +10s, another player engineer briefly continues construction
+            -- (progress rises 0.25 -> 0.40), resetting the 15s countdown!
+            abandonedBuild.Work = 0.40
+            RosterTick() -- +0s from new stall point
+            assert(jobMetrics().AbandonedAdopted == 0,
+                "construction continuing within 15s must prevent premature takeover")
+
+            RosterTick() -- +5s after stall
+            assert(jobMetrics().AbandonedAdopted == 0, "still waiting at 5s")
+            RosterTick() -- +10s after stall
+            assert(jobMetrics().AbandonedAdopted == 0, "still waiting at 10s")
+
+            -- +15s (3rd scan of zero progress with dead initial builder): ADOPTED!
+            RosterTick()
+            assert(jobMetrics().AbandonedAdopted == 1,
+                "owner unfinished structure adopted at 15s after builder death + stall")
+            assert(table.getn(repairCalls) == 1 and repairCalls[1].Target == abandonedBuild,
+                "domain engineer is dispatched via IssueRepair to finish only the eligible owner build")
+
+            -- Neither pausedBuild (live builder) nor alliedBuild (Army 2) is ever touched:
+            for _ = 1, 6 do
+                RosterTick()
+            end
+            assert(jobMetrics().AbandonedAdopted == 1,
+                "paused live-builder build and allied build are never adopted")
+
+            -- Finishing abandonedBuild completes the job and sends domainEng home:
+            abandonedBuild.Built = false
+            RosterTick()
+            assert(jobMetrics().Completed == 1)
         """)
 
 

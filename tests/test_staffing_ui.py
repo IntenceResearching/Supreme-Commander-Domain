@@ -256,9 +256,15 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
             assert(Groups[1].destroyed and table.getn(Texts) == 7)
             assert(Texts[7].text == Texts[5].text)
+            -- Dynamic drought cap renders live on the HUD (e.g. 9/11):
+            prototype.ProcessSync({ {
+                Action = "jobs", Metrics = { Assigned = 20 },
+                Domains = { ["1"] = { Id = 1, JobWorkers = 9, JobWorkerCap = 11, Jobs = {} } },
+            } })
+            assert(Texts[table.getn(Texts)].text == "Domain 1: repair 0  rebuild 0  assist 0  workers 9/11  anchor no")
             prototype.OnUIDestroyed()
             prototype.CreateButtons({})
-            assert(table.getn(Texts) == 7)
+            assert(table.getn(Texts) == 9)
         """)
 
 

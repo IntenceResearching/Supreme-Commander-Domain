@@ -302,9 +302,12 @@ local function UpdateJobsLines(event)
                 end
             end
         end
+        local workerCap = (IsFiniteNumber(domain.JobWorkerCap) and domain.JobWorkerCap > 0)
+            and math.floor(domain.JobWorkerCap)
+            or 6
         table.insert(lines, "Domain " .. tostring(domain.Id)
             .. ": repair " .. repair .. "  rebuild " .. rebuild .. "  assist " .. assist
-            .. "  workers " .. Counter(domain.JobWorkers) .. "/6"
+            .. "  workers " .. Counter(domain.JobWorkers) .. "/" .. tostring(workerCap)
             .. "  anchor " .. (anchor and "yes" or "no"))
     end
     JobsLines = lines
