@@ -42,6 +42,12 @@ local AutoRecruitTarget = 3
 local RepairHealthThreshold = 0.95        -- structures below this hp ratio get a repair job
 local JobWorkerCap = 6                    -- baseline job workers per domain (independent of AutoRecruitTarget)
 local MaxRebuildJobsPerDomain = 8         -- baseline active rebuild slots inside MaxJobsPerDomain
+-- A perimeter wall row is drawn on the domain border, so half its segments sit
+-- a few tenths of a metre outside the rectangle. Without a margin those cells
+-- are never tracked, never repaired and never rebuilt (game_28256372: one wall
+-- segment of a rebuilt line stayed destroyed). Two metres keeps the zone tight
+-- while covering the widest structure skirt we care about.
+local DomainEdgeMargin = 2
 local MaxPendingRebuildsPerDomain = 512   -- backlog so large perimeter walls never lose destroyed segments
 local MaxWorkersPerRebuildJob = 4         -- escalation ceiling for rebuild / manual assist jobs
 local MaxWorkersPerRepairJob = 2          -- solo repair (1) with weak post-start assist (+1 max -> 2)
@@ -793,6 +799,9 @@ function Create(data)
         Jobs = {},                  -- key -> job record (E4)
         PendingRebuilds = {},       -- FIFO backlog of vanished structures awaiting a rebuild slot
         Structures = {},            -- unit -> snapshot record (E4)
+        CompletedPositions = {},    -- position key -> a finished building stood here
+        CompletedPositionsCount = 0,
+        UnfinishedVanishLogs = 0,   -- bounded diagnostics for skipped vanishes
         IgnoredStructures = {},     -- external builds we deliberately skip
         JobWorkersCount = 0,        -- sum of workers across this domain's jobs
         RebuildDroughtStartTick = false, -- first scan tick of current rebuild drought
@@ -2378,6 +2387,7 @@ local JobsMetrics = {
     FactoryOrdersRestored = 0, -- E6: production orders reissued in total
     Errors = 0,          -- v19: contained scan failures (see ReportScanError)
     ErrorLogs = 0,
+    UnfinishedVanished = 0,
 }
 
 -- v19: one bad domain must never take the whole scan down again. In
@@ -2406,14 +2416,18 @@ local function GetStructureCategory()
     return categories.STRUCTURE or false
 end
 
-local function IsInsideBounds(domain, position)
+-- `margin` grows the rectangle outwards. Structure tracking passes
+-- DomainEdgeMargin (a perimeter wall row sits on the border); player-facing
+-- geometry (draw/delete clicks) keeps the exact test.
+local function IsInsideBounds(domain, position, margin)
     local bounds = domain.Bounds
     if type(bounds) ~= "table" then
         return false
     end
 
-    return position[1] >= bounds.MinX and position[1] <= bounds.MaxX
-        and position[3] >= bounds.MinZ and position[3] <= bounds.MaxZ
+    margin = margin or 0
+    return position[1] >= bounds.MinX - margin and position[1] <= bounds.MaxX + margin
+        and position[3] >= bounds.MinZ - margin and position[3] <= bounds.MaxZ + margin
 end
 
 -- Forged Alliance snaps structure centres to half-integers (0.5 m grid: odd
@@ -2431,6 +2445,53 @@ end
 
 local function PositionKey(position)
     return HalfGridCoordString(position[1]) .. ":" .. HalfGridCoordString(position[3])
+end
+
+-- A building that once stood finished at a cell must be rebuilt there even if
+-- the last snapshot caught it mid-construction when it was destroyed
+-- (game_28256372: a wall rebuilt by the domain died inside one 5-second scan,
+-- so its record still said BeingBuilt and the rebuild was never re-issued).
+-- The domain drops its whole table when it is removed, and the cap keeps a
+-- perimeter wall line bounded.
+local CompletedPositionCap = 512
+
+-- One table instead of three locals: ScanStructuresForDomain is close to
+-- Lua 5.0's 32-upvalue ceiling (see VAULT.md, v24), so cheap helpers are
+-- grouped rather than closed over one by one.
+local ScanMemory = {}
+
+function ScanMemory.MarkCompleted(domain, pKey)
+    if type(domain.CompletedPositions) ~= "table" then
+        domain.CompletedPositions = {}
+        domain.CompletedPositionsCount = 0
+    end
+    if domain.CompletedPositions[pKey] ~= nil then
+        return
+    end
+    if (domain.CompletedPositionsCount or 0) >= CompletedPositionCap then
+        return
+    end
+    domain.CompletedPositions[pKey] = true
+    domain.CompletedPositionsCount = (domain.CompletedPositionsCount or 0) + 1
+end
+
+function ScanMemory.WasCompleted(domain, pKey)
+    return type(domain.CompletedPositions) == "table"
+        and domain.CompletedPositions[pKey] == true
+end
+
+function ScanMemory.ExplainUnfinished(domain, rec, pKey)
+    if (domain.UnfinishedVanishLogs or 0) >= 5 then
+        return
+    end
+    domain.UnfinishedVanishLogs = (domain.UnfinishedVanishLogs or 0) + 1
+    LOG(string.format(
+        "Supreme Commander Domain E4: not rebuilding %s at (%.1f, %.1f) in domain %d - it was last seen under construction, never finished, and never built by this domain",
+        tostring(rec.Bp or "structure"),
+        rec.Pos[1],
+        rec.Pos[3],
+        domain.Id
+    ))
 end
 
 local function DomainJobs(domain)
@@ -4590,10 +4651,7 @@ local function CollectDomainStructureCandidates(domain, structures)
     for index = 1, total do
         local entry = structures[index]
         local pos = entry.Pos
-        if pos[1] >= bounds.MinX and pos[1] <= bounds.MaxX
-            and pos[3] >= bounds.MinZ and pos[3] <= bounds.MaxZ
-            and IsInsideBounds(domain, pos)
-        then
+        if IsInsideBounds(domain, pos, DomainEdgeMargin) then
             local snapshot = ReadStructureSnapshot(entry.Unit, pos)
             if snapshot then
                 table.insert(candidates, { Unit = entry.Unit, Snap = snapshot })
@@ -4639,7 +4697,7 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
         if snapshot and IsEntity(unit) and not unit.Dead then
             local pos = snapshot.Pos
             if IsFiniteNumber(pos[1]) and IsFiniteNumber(pos[3])
-                and IsInsideBounds(domain, pos)
+                and IsInsideBounds(domain, pos, DomainEdgeMargin)
             then
                 local rec = {
                     Pos = { pos[1], pos[2], pos[3] },
@@ -4660,6 +4718,9 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
 
                 seen[unit] = rec
                 local pKey = PositionKey(rec.Pos)
+                if not rec.BeingBuilt then
+                    ScanMemory.MarkCompleted(domain, pKey)
+                end
                 if rec.BeingBuilt then
                     seenBuildingByKey[pKey] = { Unit = unit, Rec = rec }
                 else
@@ -4695,8 +4756,22 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
     --    spill overflow into PendingRebuilds so nothing is lost on spikes.
     local vanishedList = {}
     for unit, rec in pairs(domain.Structures) do
-        if seen[unit] == nil and not rec.BeingBuilt and rec.Bp then
-            table.insert(vanishedList, rec)
+        if seen[unit] == nil and rec.Bp then
+            local vanishedKey = PositionKey(rec.Pos)
+            local knownBuild = (ModBuildJournal[vanishedKey] ~= nil)
+            if (not rec.BeingBuilt)
+                or ScanMemory.WasCompleted(domain, vanishedKey)
+                or knownBuild
+            then
+                table.insert(vanishedList, rec)
+            else
+                -- First seen under construction, never finished at this cell and
+                -- never built by this domain: the owner cancelled the build or an
+                -- enemy killed unfinished work, so it is not resurrected. Say so
+                -- once (bounded) instead of failing silently.
+                JobsMetrics.UnfinishedVanished = (JobsMetrics.UnfinishedVanished or 0) + 1
+                ScanMemory.ExplainUnfinished(domain, rec, vanishedKey)
+            end
         end
     end
     table.sort(vanishedList, function(a, b)

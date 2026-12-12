@@ -375,6 +375,66 @@ class DomainJobsTests(unittest.TestCase):
             assert(table.getn(domainJobList(jobSnapshot())) == 0)
         """)
 
+    def test_wall_segment_just_outside_the_domain_edge_is_still_maintained(self):
+        """game_28256372: one wall segment of a perimeter line stayed destroyed.
+
+        Wall rows stand on the zone border, so half the segments sit a few
+        tenths of a metre outside the rectangle and used to be invisible to the
+        scan: never repaired, never rebuilt. A two-metre margin covers them
+        while something further out stays untouched.
+        """
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            edgeWall = makeStructure({ 30.5, 0, 20 }, { Hp = 50 })
+            farWall = makeStructure({ 34, 0, 20 }, { Hp = 50 })
+            engineer = makeJobEngineer({ 20, 0, 20 })
+            ArmyBrains[1].Structures = { edgeWall, farWall }
+            ArmyBrains[1].Engineers = { engineer }
+
+            for tick = 1, 20 do RosterTick() end
+
+            assert(jobMetrics().RepairCreated == 1, "only the border wall is tracked")
+            assert(repairCalls[1].Target == edgeWall, "the wall on the border is repaired")
+
+            -- The same tolerance makes it rebuildable after it is destroyed.
+            ArmyBrains[1].Structures = { farWall }
+            for tick = 1, 20 do RosterTick() end
+            assert(jobMetrics().RebuildCreated == 1, "the border wall is rebuilt as well")
+        """)
+
+    def test_cancelled_owner_construction_is_not_resurrected_and_is_explained(self):
+        """A build the owner cancelled (never finished, not ours) stays gone.
+
+        It must not come back, but the log has to say so once instead of leaving
+        the player wondering why a vanished structure was ignored.
+        """
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            foundation = makeStructure({ 15, 0, 15 }, { Built = true, Progress = 0.1 })
+            engineer = makeJobEngineer({ 12, 0, 12 })
+            ArmyBrains[1].Structures = { foundation }
+            ArmyBrains[1].Engineers = { engineer }
+
+            for tick = 1, 20 do RosterTick() end   -- seen under construction only
+            assert(jobMetrics().RebuildCreated == 0)
+
+            ArmyBrains[1].Structures = {}          -- owner cancelled it
+            for tick = 1, 20 do RosterTick() end
+
+            assert(jobMetrics().RebuildCreated == 0,
+                "an unfinished foreign build is not resurrected")
+            assert(jobMetrics().UnfinishedVanished == 1,
+                "the skip is counted for diagnostics")
+
+            local explained = false
+            for _, message in pairs(logs) do
+                if string.find(message, "never finished", 1, true) then
+                    explained = true
+                end
+            end
+            assert(explained, "the log explains the skip once")
+        """)
+
     def test_domains_are_no_longer_capped_per_army_or_in_total(self):
         """v21 removed MaximumDomains/MaximumDomainsPerArmy: the player decides
         how many areas to mark, the cost simply grows with each domain."""
