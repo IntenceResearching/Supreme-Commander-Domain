@@ -16,8 +16,25 @@ local RectangleVertexCount = 4
 local MinimumRectangleSideLength = 1
 local MinimumRectangleArea = 16
 local MinimumClickMovementSquared = 16
-local BoundaryThickness = 0.25
 local PreviewThickness = 0.35
+
+-- v22 visual style: a Supreme Commander HUD reads as thin, dim outlines with
+-- thick bright corner brackets and small edge ticks - not as one uniform box.
+-- Everything here is a screen-space LineShape (UI_DrawLine), so the look is
+-- detail-level driven: many domains fall back to a cheaper rendering instead of
+-- flooding the frame with draw calls.
+local OutlineThickness = 0.12      -- thin perimeter line
+local BracketThickness = 0.42      -- thick corner brackets
+local TickThickness = 0.26         -- small mid-edge ticks
+local BracketFraction = 0.22       -- bracket length as a share of the edge
+local TickLength = 2.4             -- tick length in metres (points inward)
+local OutlineDimFactor = 0.55      -- multiplier applied to the army colour
+local HighlightMix = 0.55          -- mix towards white when hovered
+local PulseAmplitude = 0.28        -- bracket thickness wobble
+local PulsePeriodSeconds = 2.6
+local DetailFullLimit = 12         -- up to this many domains: brackets + ticks
+local DetailBracketLimit = 40      -- up to this many: brackets only, then outline
+local AnimateEveryFrames = 2       -- pulsing is throttled, not per-frame work
 
 -- FAF's Lua runtime does not expose math.huge; this generous limit also rejects infinities.
 local MaximumFiniteInput = 1000000000
@@ -45,6 +62,9 @@ local JobsSummaryText = "no scan data yet"
 local DrawButton = false
 local DeleteButton = false
 local ViewButton = false
+local FrameDriver = false
+local AnimationClock = 0
+local AnimationFrame = 0
 local LastCursorPosition = false
 local LastCursorScreenX = false
 local LastCursorScreenY = false
@@ -284,7 +304,38 @@ local function SetVisualHidden(visual, hidden)
     for _, shape in pairs(visual.Shapes) do
         SetControlHidden(shape, hidden)
     end
+    for _, shape in pairs(visual.Brackets or {}) do
+        SetControlHidden(shape, hidden)
+    end
     SetControlHidden(visual.Marker, hidden)
+end
+
+-- Hover feedback: the thin outline steps up to the owner colour and the thick
+-- brackets go bright, then back again - no extra shapes are created for it.
+local function ApplyVisualHighlight(visual, highlighted)
+    if not visual or visual.Highlighted == highlighted then
+        return
+    end
+
+    visual.Highlighted = highlighted
+    local colors = visual.Colors
+    if not colors then
+        return
+    end
+
+    local outlineColor = highlighted and colors.Bracket or colors.Outline
+    local bracketColor = highlighted and colors.Highlight or colors.Bracket
+
+    for _, shape in pairs(visual.Shapes) do
+        pcall(function()
+            shape.Color = outlineColor
+        end)
+    end
+    for _, shape in pairs(visual.Brackets or {}) do
+        pcall(function()
+            shape.Color = bracketColor
+        end)
+    end
 end
 
 local function CreateAssistMarker(position)
@@ -321,6 +372,107 @@ local function CreateAssistMarker(position)
     return marker
 end
 
+-- Colours arrive as "rrggbb" (army colour) or "aarrggbb"; the engine draws the
+-- lines with whatever the string carries, so only the RGB part is manipulated
+-- and the alpha prefix is dropped deliberately (full opacity outline).
+local function NormalizeColor(value)
+    if type(value) ~= "string" then
+        return "ffffff"
+    end
+
+    local hex = string.lower(value)
+    if string.len(hex) == 8 then
+        hex = string.sub(hex, 3)
+    end
+    if string.len(hex) ~= 6 then
+        return "ffffff"
+    end
+
+    return hex
+end
+
+local function ParseColor(hex)
+    local r = tonumber(string.sub(hex, 1, 2), 16)
+    local g = tonumber(string.sub(hex, 3, 4), 16)
+    local b = tonumber(string.sub(hex, 5, 6), 16)
+    if not IsFiniteNumber(r) or not IsFiniteNumber(g) or not IsFiniteNumber(b) then
+        return 255, 255, 255
+    end
+
+    return r, g, b
+end
+
+local function ClampChannel(value)
+    local rounded = math.floor(value + 0.5)
+    if rounded < 0 then
+        return 0
+    end
+    if rounded > 255 then
+        return 255
+    end
+
+    return rounded
+end
+
+-- factor < 1 darkens towards black, `towardsWhite` > 0 lightens instead, which
+-- is how the hover highlight stays inside the owner's own colour family.
+local function MixColor(value, factor, towardsWhite)
+    local hex = NormalizeColor(value)
+    local r, g, b = ParseColor(hex)
+    local targetR, targetG, targetB = 0, 0, 0
+    if towardsWhite then
+        targetR, targetG, targetB = 255, 255, 255
+    end
+
+    return string.format(
+        "%02x%02x%02x",
+        ClampChannel(r + (targetR - r) * factor),
+        ClampChannel(g + (targetG - g) * factor),
+        ClampChannel(b + (targetB - b) * factor)
+    )
+end
+
+local function GetVisualColors(ownerColor)
+    local hex = NormalizeColor(ownerColor)
+    return {
+        Outline = MixColor(hex, OutlineDimFactor, false),
+        Bracket = hex,
+        Highlight = MixColor(hex, HighlightMix, true),
+    }
+end
+
+-- Which parts of the decoration a domain gets. With an uncapped number of
+-- domains this keeps the per-frame draw count bounded: full decoration for the
+-- first dozen, brackets-only up to 40, plain outline beyond that.
+local function GetDetailLevel()
+    local count = 0
+    for _ in pairs(Visuals) do
+        count = count + 1
+    end
+
+    if count <= DetailFullLimit then
+        return "full"
+    end
+    if count <= DetailBracketLimit then
+        return "brackets"
+    end
+
+    return "outline"
+end
+
+local function PointAlong(fromPoint, toPoint, t)
+    return {
+        fromPoint[1] + (toPoint[1] - fromPoint[1]) * t,
+        fromPoint[2] + (toPoint[2] - fromPoint[2]) * t,
+        fromPoint[3] + (toPoint[3] - fromPoint[3]) * t,
+    }
+end
+
+local function CreateLine(worldView, fromPoint, toPoint, color, thickness)
+    local shape = LineShapeClass(worldView, fromPoint, toPoint, 1, color, thickness)
+    return shape
+end
+
 local function DrawPolygonLines(worldView, polygon, color, thickness, target)
     local count = table.getn(polygon)
     for index = 1, count do
@@ -343,6 +495,58 @@ local function DrawPolygonLines(worldView, polygon, color, thickness, target)
     end
 end
 
+-- Thick corner brackets plus a small inward tick on every edge. The bracket is
+-- the part of the edge nearest the corner; the thin outline (drawn separately)
+-- keeps the whole zone readable from far away.
+local function DrawDomainDecoration(worldView, polygon, center, colors, detail, visual)
+    local count = table.getn(polygon)
+    for index = 1, count do
+        local nextIndex = index + 1
+        if nextIndex > count then
+            nextIndex = 1
+        end
+
+        local fromPoint = polygon[index]
+        local toPoint = polygon[nextIndex]
+
+        local startBracket = CreateLine(
+            worldView,
+            fromPoint,
+            PointAlong(fromPoint, toPoint, BracketFraction),
+            colors.Bracket,
+            BracketThickness
+        )
+        table.insert(visual.Brackets, startBracket)
+
+        local endBracket = CreateLine(
+            worldView,
+            PointAlong(toPoint, fromPoint, BracketFraction),
+            toPoint,
+            colors.Bracket,
+            BracketThickness
+        )
+        table.insert(visual.Brackets, endBracket)
+
+        if detail == "full" then
+            local middle = PointAlong(fromPoint, toPoint, 0.5)
+            local toCenterX = center[1] - middle[1]
+            local toCenterZ = center[3] - middle[3]
+            local lengthSq = toCenterX * toCenterX + toCenterZ * toCenterZ
+            if lengthSq > 0.0001 then
+                local scale = TickLength / math.sqrt(lengthSq)
+                local tick = CreateLine(
+                    worldView,
+                    middle,
+                    { middle[1] + toCenterX * scale, middle[2], middle[3] + toCenterZ * scale },
+                    colors.Bracket,
+                    TickThickness
+                )
+                table.insert(visual.Brackets, tick)
+            end
+        end
+    end
+end
+
 local function CreateVisual(domain)
     if type(domain) ~= "table"
         or not IsFiniteNumber(domain.Id)
@@ -355,21 +559,47 @@ local function CreateVisual(domain)
 
     DestroyVisual(domain.Id)
 
+    local colors = GetVisualColors(GetOwnerColor(domain.Owner))
+    local center = GetPolygonCenter(domain.Polygon)
     local visual = {
-        Shapes = {},
+        Shapes = {},        -- thin perimeter lines
+        Brackets = {},      -- thick corner brackets and edge ticks
         Marker = false,
         StaffCount = IsFiniteNumber(domain.StaffCount) and domain.StaffCount or 0,
         Owner = domain.Owner,
         Polygon = CopyPolygon(domain.Polygon),
+        Colors = colors,
+        Detail = detail,
+        Highlighted = false,
         Hidden = false,
     }
     Visuals[domain.Id] = visual
-    local color = GetOwnerColor(domain.Owner)
+
+    -- The detail level is chosen after registering the domain, so the limit
+    -- counts this zone too and the Nth zone is the one that gets cheaper.
+    local detail = GetDetailLevel()
+    visual.Detail = detail
 
     for viewName, view in pairs(WorldViewManager.GetWorldViews()) do
         if view and viewName ~= "MiniMap" then
             local ok, errorMessage = pcall(function()
-                DrawPolygonLines(view, domain.Polygon, color, BoundaryThickness, visual.Shapes)
+                DrawPolygonLines(
+                    view,
+                    visual.Polygon,
+                    colors.Outline,
+                    OutlineThickness,
+                    visual.Shapes
+                )
+                if detail ~= "outline" then
+                    DrawDomainDecoration(
+                        view,
+                        visual.Polygon,
+                        center,
+                        colors,
+                        detail,
+                        visual
+                    )
+                end
             end)
 
             if not ok then
@@ -378,7 +608,7 @@ local function CreateVisual(domain)
         end
     end
 
-    visual.Marker = CreateAssistMarker(GetPolygonCenter(domain.Polygon))
+    visual.Marker = CreateAssistMarker(center)
 
     -- A domain that appears while "none"/"hover" is active must not flash on
     -- screen until the next re-apply.
@@ -819,7 +1049,7 @@ end
 -- the mouse (or false when it is off the map); it is only used by "hover".
 ApplyVisualVisibility = function(cursorPosition)
     local hoveredId = false
-    if ViewMode == "hover" and IsValidPosition(cursorPosition) then
+    if ViewMode ~= "none" and IsValidPosition(cursorPosition) then
         for id, visual in pairs(Visuals) do
             if visual.Polygon and PolygonContainsPosition(visual.Polygon, cursorPosition) then
                 hoveredId = id
@@ -835,6 +1065,43 @@ ApplyVisualVisibility = function(cursorPosition)
             SetVisualHidden(visual, id ~= hoveredId)
         else
             SetVisualHidden(visual, false)
+        end
+
+        if ApplyVisualHighlight then
+            ApplyVisualHighlight(visual, id == hoveredId)
+        end
+    end
+end
+
+-- Decoration pulse: the bracket thickness breathes around its base value so a
+-- live zone reads differently from a static picture. Throttled to every other
+-- frame, and skipped entirely while nothing is drawn.
+local function AnimateVisuals(delta)
+    if not IsFiniteNumber(delta) or delta <= 0 then
+        delta = 0.016
+    end
+
+    AnimationClock = AnimationClock + delta
+    AnimationFrame = AnimationFrame + 1
+    if math.mod(AnimationFrame, AnimateEveryFrames) ~= 0 then
+        return
+    end
+    if ViewMode == "none" then
+        return
+    end
+
+    local pulse = 1 + PulseAmplitude * math.sin(AnimationClock * 6.2831853 / PulsePeriodSeconds)
+    for _, visual in pairs(Visuals) do
+        if not visual.Hidden then
+            local thickness = BracketThickness * pulse
+            if visual.Highlighted then
+                thickness = thickness * 1.25
+            end
+            for _, shape in pairs(visual.Brackets or {}) do
+                pcall(function()
+                    shape.Thickness = thickness
+                end)
+            end
         end
     end
 end
@@ -872,7 +1139,8 @@ ViewMode = ReadViewModePreference()
 -- Mouse motion is the only cheap per-frame signal the engine gives the world
 -- view, so hover mode follows the cursor through it and never polls.
 local function TrackCursor(worldView, event)
-    if ViewMode ~= "hover" or not ApplyVisualVisibility then
+    -- "all" also follows the cursor: the hovered zone highlights in place.
+    if ViewMode == "none" or not ApplyVisualVisibility then
         return
     end
 
@@ -1378,6 +1646,24 @@ function CreateButtons(parent)
         end
     end)
 
+    -- One invisible control drives the decoration pulse. It is created together
+    -- with the panel and destroyed with the UI, so the mod never runs frame work
+    -- when it has no interface (replays, hidden overlays).
+    local frameOk, frameDriver = pcall(function()
+        local driver = Group(parent, "Supreme Commander Domain decoration driver")
+        LayoutHelpers.SetDimensions(driver, 1, 1)
+        driver:DisableHitTest()
+        driver.OnFrame = function(self, delta)
+            AnimateVisuals(delta)
+        end
+        return driver
+    end)
+    if frameOk then
+        FrameDriver = frameDriver
+    else
+        WARN("Supreme Commander Domain E2: decoration pulse is unavailable: " .. tostring(frameDriver))
+    end
+
     RefreshButtons()
     if ApplyVisualVisibility then
         ApplyVisualVisibility(LastCursorPosition)
@@ -1417,6 +1703,13 @@ function OnUIDestroyed()
         DestroyVisual(id)
     end
 
+    if FrameDriver then
+        pcall(function()
+            FrameDriver:Destroy()
+        end)
+        FrameDriver = false
+    end
+
     if Panel then
         pcall(function()
             Panel:Destroy()
@@ -1440,4 +1733,6 @@ function OnUIDestroyed()
     LastCursorPosition = false
     LastCursorScreenX = false
     LastCursorScreenY = false
+    AnimationClock = 0
+    AnimationFrame = 0
 end
