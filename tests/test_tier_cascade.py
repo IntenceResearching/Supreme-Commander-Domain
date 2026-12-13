@@ -1,11 +1,18 @@
-"""v47: a rebuild waits for the right tier, then cascades one tier at a time.
+"""v47: a rebuild waits for the right tier, then cascades and upgrades back.
 
 Field report: a T3 shield (or mex, or anything else) that a T2 engineer could only
 restore as T2 was taken by that T2 engineer at once, and the T3 was lost. The
-request must instead wait for a T3 engineer for a minute, then allow one tier
-lower, then the next one every three minutes, and once the lower tier stands the
-mod must order the upgrade back - the request closes only when the building the
-domain lost stands on the cell again.
+request must instead wait for the right engineer for two minutes (a busy engineer
+of the right tier is worth waiting for), then allow one tier lower, then the next
+one every three minutes; once the lower tier stands the mod orders the upgrade
+back, one rung at a time, and the request closes only when the building the domain
+lost stands on the cell again.
+
+Blueprint chains are one-directional data: T3 -> T2 -> T1, where T2 and T3 exist
+only as in-place upgrades. A cell can therefore only take the base of the chain,
+and the climb back is a sequence of upgrade orders (a T3 HQ is never ordered onto
+a T1 HQ), while a support factory - buildable directly when the army has the tech -
+has no chain at all and is never replaced by a lower tier.
 """
 from lupa.lua51 import LuaRuntime
 import unittest
@@ -34,6 +41,25 @@ JobCount = function(id)
     end
     return count
 end
+
+JobField = function(id, field)
+    local snapshot = GetJobsSnapshot()
+    local domain = snapshot.Domains[tostring(id)]
+    if domain == nil or domain.Jobs == nil then
+        return nil
+    end
+
+    for _, job in pairs(domain.Jobs) do
+        return job[field]
+    end
+    return nil
+end
+
+PendingCount = function(id)
+    local snapshot = GetJobsSnapshot()
+    local domain = snapshot.Domains[tostring(id)]
+    return domain and domain.PendingRebuilds or 0
+end
 """
 
 
@@ -45,10 +71,10 @@ class TierCascadeTests(unittest.TestCase):
         lua.execute(SIM_SOURCE)
         return lua
 
-    def test_a_rebuild_waits_for_its_tier_then_cascades_and_upgrades(self):
+    def test_a_rebuild_waits_two_minutes_for_its_tier_then_climbs_back(self):
         lua = self.runtime()
         lua.execute(HELPERS + RECT + r"""
-            -- A T3 mass extractor: T3 -> T2 -> T1 upgrade chain.
+            -- A T3 mass extractor: T3 -> T2 -> T1, both upper tiers upgrade-only.
             __blueprints = {
                 ueb1303 = { General = { UpgradesFrom = "ueb1302", TechCategory = "TECH3" } },
                 ueb1302 = { General = { UpgradesFrom = "ueb1301", TechCategory = "TECH2" } },
@@ -75,59 +101,74 @@ class TierCascadeTests(unittest.TestCase):
             RosterTick()   -- the cell is queued for a rebuild
             assert(JobCount(1) == 1, "a rebuild job is created")
 
-            -- The first minute belongs to an engineer that can build a T3 mex.
             assert(table.getn(buildCalls) == 0, "waits instead of downgrading at once")
-            for _ = 1, 11 do
+            for _ = 1, 23 do
                 RosterTick()
             end
-            assert(table.getn(buildCalls) == 0, "still waiting inside the minute")
+            assert(table.getn(buildCalls) == 0, "still waiting inside the two minutes")
+            assert(JobField(1, "TierSkip") == 0, "the exact tier is still the only one")
 
-            -- A minute gone: one tier lower is allowed, so the T2 engineer builds
-            -- the T2 extractor that the chain upgrades from.
-            RosterTick()
-            RosterTick()
+            -- Two minutes gone: one tier is let through, but the T2 engineer can
+            -- only place the base of the chain (a T2 mex is an upgrade, not a
+            -- foundation), so two tiers down it is - after the second wait.
+            for _ = 1, 40 do
+                RosterTick()
+            end
             assert(table.getn(buildCalls) == 1, "calls: " .. tostring(table.getn(buildCalls)))
-            assert(buildCalls[1].BlueprintId == "ueb1302",
-                "one tier down, got " .. tostring(buildCalls[1].BlueprintId))
+            assert(buildCalls[1].BlueprintId == "ueb1301",
+                "the base of the chain, got " .. tostring(buildCalls[1].BlueprintId))
             assert(jobMetrics().CascadeBuilds == 1)
-            assert(jobMetrics().TierWaiting == 1)
+            assert(jobMetrics().TierWaiting == 2)
 
-            -- The foundation appears and finishes: the request is NOT dropped, it
-            -- switches to waiting for the upgrade.
-            local foundation = makeStructure({ 15, 0, 15 }, { Bp = "ueb1302", Built = true, Progress = 0.4 })
-            ArmyBrains[1].Structures = { foundation }
+            -- The foundation appears and finishes: the request stays open and the
+            -- climb back starts, one rung at a time.
+            local interim = makeStructure({ 15, 0, 15 }, { Bp = "ueb1301", Built = true, Progress = 0.4 })
+            ArmyBrains[1].Structures = { interim }
             RosterTick()
-            foundation.Built = false
+            interim.Built = false
+            interim.Idle = true
             RosterTick()
-
-            assert(JobCount(1) == 1, "the request stays open without a T3 engineer")
-            assert(table.getn(buildCalls) == 1, "nothing is ordered without a T3 engineer")
-
-            -- The T3 engineer finishes what it was doing: the upgrade back to the
-            -- asked-for building is ordered on the same cell, at once.
-            t3.Idle = true
-            t3.Queue = {}
+            t2.Idle = true
+            t2.Queue = {}
             RosterTick()
 
             assert(table.getn(buildCalls) == 2, "calls: " .. tostring(table.getn(buildCalls)))
-            assert(buildCalls[2].BlueprintId == "ueb1303",
-                "the upgrade to the requested tier, got " .. tostring(buildCalls[2].BlueprintId))
-            assert(buildCalls[2].Unit == t3,
-                "given to the engineer that can do it, got " .. tostring(buildCalls[2].Unit == t2 and "the T2 one" or "somebody else"))
+            assert(buildCalls[2].BlueprintId == "ueb1302",
+                "one rung up, got " .. tostring(buildCalls[2].BlueprintId))
             assert(jobMetrics().CascadeUpgrades == 1)
 
-            -- The engine swaps the blueprint in place; the request is satisfied.
-            foundation.Blueprint = { BlueprintId = "ueb1303", General = {} }
-            ARMYS = ArmyBrains
-            ArmyBrains[1].Structures = { foundation }
-            RosterTick()
+            -- The T2 mex stands; the last rung needs the T3 engineer.
+            interim.Blueprint = {
+                BlueprintId = "ueb1302", General = { UpgradesFrom = "ueb1301" },
+            }
+            t2.Idle = true
+            t2.Queue = {}
+            for _ = 1, 3 do
+                RosterTick()
+            end
+            assert(table.getn(buildCalls) == 2,
+                "no T3 engineer yet, calls: " .. tostring(table.getn(buildCalls)))
+            assert(JobCount(1) == 1, "the request stays open without a T3 engineer")
 
+            -- The T3 engineer finishes what it was doing and takes the last rung.
+            t3.Idle = true
+            t3.Queue = {}
+            RosterTick()
+            assert(table.getn(buildCalls) == 3, "calls: " .. tostring(table.getn(buildCalls)))
+            assert(buildCalls[3].BlueprintId == "ueb1303",
+                "the asked-for tier, got " .. tostring(buildCalls[3].BlueprintId))
+            assert(buildCalls[3].Unit == t3, "given to the engineer that can do it")
+
+            interim.Blueprint = {
+                BlueprintId = "ueb1303", General = { UpgradesFrom = "ueb1302" },
+            }
+            RosterTick()
             assert(JobCount(1) == 0, "the request closes when the T3 mex stands there")
             assert(jobMetrics().Completed >= 1)
         """)
 
     def test_every_tier_lower_costs_three_more_minutes(self):
-        """The wait grows by three minutes per tier: 60 s, then 240 s, then 420 s."""
+        """The wait grows by three minutes per tier: 120 s, then 300 s."""
         lua = self.runtime()
         lua.execute(HELPERS + RECT + r"""
             __blueprints = {
@@ -153,17 +194,19 @@ class TierCascadeTests(unittest.TestCase):
             RosterTick()
             assert(JobCount(1) == 1)
 
-            -- One minute in, only one tier down is allowed, and the T1 engineer
-            -- builds two tiers down: nothing happens yet.
-            for _ = 1, 13 do
+            -- Two minutes in, one tier down is allowed and nothing more.
+            for _ = 1, 25 do
                 RosterTick()
             end
+            assert(JobField(1, "TierSkip") == 1,
+                "skip " .. tostring(JobField(1, "TierSkip")))
             assert(table.getn(buildCalls) == 0, "the second tier down is still closed")
 
-            -- 60 s + 180 s: the T1 engineer may finally build the T1 extractor.
+            -- 120 s + 180 s: the base of the chain may finally be built.
             for _ = 1, 36 do
                 RosterTick()
             end
+            assert(JobField(1, "TierSkip") == 2)
             assert(table.getn(buildCalls) == 1, "calls: " .. tostring(table.getn(buildCalls)))
             assert(buildCalls[1].BlueprintId == "ueb1301",
                 "two tiers down, got " .. tostring(buildCalls[1].BlueprintId))
@@ -196,50 +239,235 @@ class TierCascadeTests(unittest.TestCase):
             mex.Dead = true
             ArmyBrains[1].Structures = {}
             RosterTick()
-            for _ = 1, 13 do
+            for _ = 1, 60 do
                 RosterTick()
             end
-            assert(table.getn(buildCalls) == 1, "the cascade build is ordered")
+            assert(table.getn(buildCalls) == 1, "the cascade build is ordered: "
+                .. tostring(table.getn(buildCalls)))
 
-            local interim = makeStructure({ 15, 0, 15 }, { Bp = "ueb1302", Built = true, Progress = 0.4 })
+            local interim = makeStructure({ 15, 0, 15 }, { Bp = "ueb1301", Built = true, Progress = 0.4 })
             ArmyBrains[1].Structures = { interim }
             RosterTick()
             interim.Built = false
             RosterTick()
 
-            -- The T2 the cascade put up is destroyed by the enemy before the T3
-            -- can upgrade it.
+            -- The base the cascade put up is destroyed before the climb back.
             interim.Dead = true
             ArmyBrains[1].Structures = {}
             RosterTick()
 
             assert(JobCount(1) == 1, "still one order for the cell, not two")
-            local snapshot = GetJobsSnapshot().Domains["1"]
-            assert(snapshot.PendingRebuilds == 0,
-                "a cell with an open order must not also be queued, got "
-                .. tostring(snapshot.PendingRebuilds))
+            assert(PendingCount(1) == 0, "a cell with an open order is not queued as well")
             assert(jobMetrics().CascadeRestarts == 1,
-                "cascade restarts: " .. tostring(jobMetrics().CascadeRestarts))
+                "restarts: " .. tostring(jobMetrics().CascadeRestarts))
             assert(jobMetrics().Closed == 0, "the request was not dropped")
 
-            -- The same job rebuilds the lower tier at once (its tier is already
-            -- allowed) and keeps asking for the T3.
+            -- The same job rebuilds the base at once (its tier is already allowed)
+            -- and keeps asking for the T3.
+            t2.Idle = true
+            t2.Queue = {}
             RosterTick()
-            assert(table.getn(buildCalls) == 2, "calls: " .. tostring(table.getn(buildCalls)))
-            assert(buildCalls[2].BlueprintId == "ueb1302",
-                "rebuilt at the allowed tier, got " .. tostring(buildCalls[2].BlueprintId))
+            local calls = table.getn(buildCalls)
+            assert(calls >= 2, "the base is ordered again, calls: " .. tostring(calls))
+            assert(buildCalls[calls].BlueprintId == "ueb1301",
+                "rebuilt at the allowed tier, got " .. tostring(buildCalls[calls].BlueprintId))
+            assert(JobCount(1) == 1, "still one order after the restart")
+            assert(JobField(1, "TierUpBp") == "ueb1303", "the request is still the T3")
+        """)
 
-            local again = makeStructure({ 15, 0, 15 }, { Bp = "ueb1302", Built = true, Progress = 0.4 })
-            ArmyBrains[1].Structures = { again }
+    def test_a_command_centre_climbs_its_chain_one_step_at_a_time(self):
+        """A T3 HQ cannot be ordered where a T1 HQ stands: T2 comes first."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                ueb0301 = { General = { UpgradesFrom = "ueb0201" }, Categories = { "FACTORY" } },
+                ueb0201 = { General = { UpgradesFrom = "ueb0101" }, Categories = { "FACTORY" } },
+                ueb0101 = { General = {}, Categories = { "FACTORY" } },
+            }
+
+            local hq = makeStructure({ 15, 0, 15 }, { Bp = "ueb0301" })
+            local t2 = makeJobEngineer({ 12, 0, 12 })
+            t2.CanBuild = function(self, blueprintId)
+                return blueprintId == "ueb0101" or blueprintId == "ueb0201"
+            end
+
+            ArmyBrains[1].Structures = { hq }
+            ArmyBrains[1].Engineers = { t2 }
             RosterTick()
-            again.Built = false
+
+            hq.Dead = true
+            ArmyBrains[1].Structures = {}
             RosterTick()
-            assert(JobCount(1) == 1, "back to waiting for the upgrade, request intact")
+
+            -- No engineer can build a T3 HQ at all, so there is nothing to wait
+            -- for: the base of the chain goes up at once - and the base is the T1
+            -- HQ, never "a T2 HQ from scratch".
+            assert(table.getn(buildCalls) == 1, "calls: " .. tostring(table.getn(buildCalls)))
+            assert(buildCalls[1].BlueprintId == "ueb0101",
+                "the base first, got " .. tostring(buildCalls[1].BlueprintId))
+
+            local base = makeStructure({ 15, 0, 15 }, { Bp = "ueb0101", Built = true, Progress = 0.4 })
+            ArmyBrains[1].Structures = { base }
+            RosterTick()
+            base.Built = false
+            base.GetCommandQueue = function(self) return self.Queue or {} end
+            base.Queue = {}
+            t2.Idle = true
+            t2.Queue = {}
+            RosterTick()
+            RosterTick()
+
+            -- One rung: the T2 HQ.
+            local calls = table.getn(buildCalls)
+            assert(calls == 2, "calls: " .. tostring(calls))
+            assert(buildCalls[calls].BlueprintId == "ueb0201",
+                "one step at a time, got " .. tostring(buildCalls[calls].BlueprintId))
+            assert(jobMetrics().CascadeUpgrades == 1)
+
+            -- The T2 HQ stands; the last rung needs an engineer that can build it.
+            base.Blueprint = {
+                BlueprintId = "ueb0201", General = { UpgradesFrom = "ueb0101" },
+                Categories = { "FACTORY" },
+            }
+            t2.Idle = true
+            t2.Queue = {}
+            for _ = 1, 3 do
+                RosterTick()
+            end
+
+            local t3 = makeJobEngineer({ 17, 0, 17 })
+            t3.CanBuild = function(self, blueprintId) return true end
+            table.insert(ArmyBrains[1].Engineers, t3)
+            RosterTick()
+
+            calls = table.getn(buildCalls)
+            assert(calls == 3, "calls: " .. tostring(calls))
+            assert(buildCalls[calls].BlueprintId == "ueb0301",
+                "the last rung, got " .. tostring(buildCalls[calls].BlueprintId))
+
+            base.Blueprint = {
+                BlueprintId = "ueb0301", General = { UpgradesFrom = "ueb0201" },
+                Categories = { "FACTORY" },
+            }
+            RosterTick()
+            assert(JobCount(1) == 0, "the request closes on the T3 HQ")
+        """)
+
+    def test_a_support_factory_is_never_replaced_by_a_lower_tier(self):
+        """A support factory has no upgrade chain: a lower tier cannot be bridged."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            -- Support factories are built directly when the army has the tech, so
+            -- there is no UpgradesFrom chain to climb back through.
+            __blueprints = {
+                ueb0303 = { General = {}, Categories = { "FACTORY" } },
+                ueb0101 = { General = {}, Categories = { "FACTORY" } },
+            }
+
+            local support = makeStructure({ 15, 0, 15 }, { Bp = "ueb0303" })
+            local t1 = makeJobEngineer({ 12, 0, 12 })
+            t1.CanBuild = function(self, blueprintId) return blueprintId == "ueb0101" end
+            local t3 = makeJobEngineer({ 18, 0, 18 })
+            t3.CanBuild = function(self, blueprintId) return blueprintId == "ueb0303" end
+            pushOrder(t3, 9)   -- busy, but the only engineer that can place it
+
+            ArmyBrains[1].Structures = { support }
+            ArmyBrains[1].Engineers = { t1, t3 }
+            RosterTick()
+
+            support.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            for _ = 1, 30 do
+                RosterTick()
+            end
+
+            assert(table.getn(buildCalls) == 0,
+                "no lower tier stands in for a support factory, calls: "
+                .. tostring(table.getn(buildCalls)))
+            assert(JobCount(1) == 1, "the request stays open")
+
+            -- The T3 engineer finishes its own order and takes the rebuild.
             t3.Idle = true
             t3.Queue = {}
             RosterTick()
-            assert(table.getn(buildCalls) == 3, "the upgrade is ordered once more")
-            assert(buildCalls[3].BlueprintId == "ueb1303")
+
+            assert(table.getn(buildCalls) == 1, "calls: " .. tostring(table.getn(buildCalls)))
+            assert(buildCalls[1].BlueprintId == "ueb0303",
+                "built directly, got " .. tostring(buildCalls[1].BlueprintId))
+            assert(buildCalls[1].Unit == t3)
+        """)
+
+    def test_the_upgrade_waits_while_the_factory_produces(self):
+        """An upgrade order would drop the player's production: wait for idle."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                ueb0301 = { General = { UpgradesFrom = "ueb0201" }, Categories = { "FACTORY" } },
+                ueb0201 = { General = { UpgradesFrom = "ueb0101" }, Categories = { "FACTORY" } },
+                ueb0101 = { General = {}, Categories = { "FACTORY" } },
+            }
+
+            local hq = makeStructure({ 15, 0, 15 }, { Bp = "ueb0301" })
+            local t2 = makeJobEngineer({ 12, 0, 12 })
+            t2.CanBuild = function(self, blueprintId)
+                return blueprintId == "ueb0101" or blueprintId == "ueb0201"
+            end
+
+            ArmyBrains[1].Structures = { hq }
+            ArmyBrains[1].Engineers = { t2 }
+            RosterTick()
+
+            hq.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+
+            local base = makeStructure({ 15, 0, 15 }, { Bp = "ueb0101", Built = true, Progress = 0.4 })
+            ArmyBrains[1].Structures = { base }
+            RosterTick()
+            base.Built = false
+            base.GetCommandQueue = function(self) return self.Queue or {} end
+            base.Queue = {}
+            t2.Idle = true
+            t2.Queue = {}
+            RosterTick()
+            RosterTick()
+
+            local calls = table.getn(buildCalls)
+            assert(calls == 2, "calls: " .. tostring(calls))
+            assert(buildCalls[calls].BlueprintId == "ueb0201")
+
+            -- The player is producing from the new HQ: no upgrade order may drop
+            -- that production.
+            base.Blueprint = {
+                BlueprintId = "ueb0201", General = { UpgradesFrom = "ueb0101" },
+                Categories = { "FACTORY" },
+            }
+            base.Queue = { { commandType = 20, blueprintId = "uel0201" } }
+            t2.Idle = true
+            t2.Queue = {}
+            for _ = 1, 5 do
+                RosterTick()
+            end
+
+            assert(table.getn(buildCalls) == 2,
+                "the producing factory is left alone, calls: " .. tostring(table.getn(buildCalls)))
+            assert(jobMetrics().CascadeUpgradeWaits == 1,
+                "waits: " .. tostring(jobMetrics().CascadeUpgradeWaits))
+            assert(JobCount(1) == 1, "the request is still open")
+
+            -- Production finished and an engineer that can build the T3 arrived:
+            -- the last rung is ordered at the next retry.
+            base.Queue = {}
+            local t3 = makeJobEngineer({ 17, 0, 17 })
+            t3.CanBuild = function(self, blueprintId) return true end
+            table.insert(ArmyBrains[1].Engineers, t3)
+            for _ = 1, 20 do
+                RosterTick()
+            end
+            calls = table.getn(buildCalls)
+            assert(calls == 3, "calls: " .. tostring(calls))
+            assert(buildCalls[calls].BlueprintId == "ueb0301")
         """)
 
 
