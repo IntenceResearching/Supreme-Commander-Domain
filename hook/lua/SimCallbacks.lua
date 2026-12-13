@@ -74,6 +74,11 @@ do
         local function WrapSelfDestruct(callbackName)
             local previous = Callbacks[callbackName]
             if type(previous) ~= "function" then
+                -- v52: silence here meant "owner demolitions are invisible to the
+                -- mod" without a single line in the log. Say it out loud instead.
+                WARN("Supreme Commander Domain E5: FAF has no "
+                    .. tostring(callbackName)
+                    .. " callback; owner self-destructs of domain structures cannot be tracked")
                 return
             end
 

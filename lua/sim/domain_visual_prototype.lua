@@ -957,6 +957,7 @@ function Create(data)
         CompletedPositions = {},    -- position key -> a finished building stood here
         CompletedPositionsCount = 0,
         UnfinishedVanishLogs = 0,   -- bounded diagnostics for skipped vanishes
+        UnmarkedLossLogs = 0,       -- bounded diagnostics for losses with no demolition record
         IgnoredStructures = {},     -- external builds we deliberately skip
         JobWorkersCount = 0,        -- sum of workers across this domain's jobs
         RebuildDroughtStartTick = false, -- first scan tick of current rebuild drought
@@ -3298,6 +3299,50 @@ function ScanMemory.IsSelfDestructing(unit)
     return ok and thread ~= nil and thread ~= false
 end
 
+--- v52: a cell the owner demolished is forgotten completely - no "a finished
+--- building once stood here" marker, no pending request, no open job. Without
+--- this the cell kept counting as "to restore" long after the demolition was
+--- suppressed, which is exactly what the report described: the building stayed in
+--- the domain as "restore me" even when nothing was rebuilt.
+function ScanMemory.ForgetCell(domain, pKey)
+    if type(domain.CompletedPositions) ~= "table" then
+        return 0
+    end
+    if domain.CompletedPositions[pKey] ~= true then
+        return 0
+    end
+
+    domain.CompletedPositions[pKey] = nil
+    domain.CompletedPositionsCount = math.max(0, (domain.CompletedPositionsCount or 1) - 1)
+    return 1
+end
+
+--- v52 diagnostic: a finished structure that vanished at full health without a
+--- demolition record is either a one-shot enemy kill or an owner demolition whose
+--- intent never reached the mod. Bounded, so a lost base cannot flood the log -
+--- the next game log answers the question the last one could not.
+function ScanMemory.ExplainUnmarkedLoss(domain, rec)
+    if (domain.UnmarkedLossLogs or 0) >= 5 then
+        return
+    end
+    if not rec.Bp or rec.BeingBuilt then
+        return
+    end
+    if type(rec.Hp) ~= "number" or rec.Hp < 0.99 then
+        return
+    end
+
+    domain.UnmarkedLossLogs = (domain.UnmarkedLossLogs or 0) + 1
+    LOG(string.format(
+        "Supreme Commander Domain E5: %s at (%.1f, %.1f) vanished at full health without a demolition record (entity %s, self-destruct thread %s) - the rebuild keeps its usual rule",
+        tostring(rec.Bp),
+        rec.Pos[1],
+        rec.Pos[3],
+        tostring(rec.EntityId or "?"),
+        tostring(ScanMemory.IsSelfDestructing(rec.Unit))
+    ))
+end
+
 function ScanMemory.ExplainUnfinished(domain, rec, pKey)
     if (domain.UnfinishedVanishLogs or 0) >= 5 then
         return
@@ -3399,6 +3444,11 @@ local Approval = {
     ReclaimTicks = 4,
     LogLimit = 5,
     Logs = 0,
+    -- v52: bounded proof that the self-destruct intent arrives at all. The
+    -- previous release could not tell "nothing was demolished" from "the hook
+    -- never ran", and the report gave us no way to see which.
+    IntentLogLimit = 10,
+    IntentLogs = 0,
     Entries = {},
     -- The rebuild list is keyed by CELL, so a demolition must be keyed by cell
     -- too: an entity id alone cannot cancel a pending rebuild entry, and a
@@ -3774,6 +3824,15 @@ function MarkOwnerSelfDestruct(units)
         end
     end
 
+    if marked > 0 and Approval.IntentLogs < Approval.IntentLogLimit then
+        Approval.IntentLogs = Approval.IntentLogs + 1
+        LOG(string.format(
+            "Supreme Commander Domain E5: owner self-destruct intent recorded for %d unit(s) (%d cancelled) - those cells are not rebuilt",
+            marked,
+            cleared
+        ))
+    end
+
     return marked, cleared
 end
 
@@ -3802,6 +3861,31 @@ function Approval.EnsureReclaimVeto(unit)
                 Approval.Record(claimedUnit, "owner reclaim")
             end
         end, "OnReclaimed")
+    end)
+end
+
+--- v52: the scan diff is up to one pass late, and a structure that dies between
+--- two scans may be gone - entity and countdown thread included - by the time the
+--- snapshot is compared. FAF calls Unit:OnKilled for every structure that dies
+--- (lua/sim/Unit.lua) while the SelfDestructThread of a Ctrl+K countdown is still
+--- on the unit, so the demolition is recorded at the moment of death instead of
+--- five seconds later.
+function Approval.EnsureDeathVeto(unit)
+    if unit == nil or unit.__supremeDomainDeathVeto then
+        return
+    end
+
+    if not IsEngineFunction(unit.AddUnitCallback) then
+        return
+    end
+
+    unit.__supremeDomainDeathVeto = true
+    pcall(function()
+        unit:AddUnitCallback(function(deadUnit)
+            if ScanMemory.IsSelfDestructing(deadUnit) then
+                Approval.Record(deadUnit, "self-destruct")
+            end
+        end, "OnKilled")
     end)
 end
 
@@ -5330,82 +5414,55 @@ function Cascade.IsRequested(blueprintId, expectedBp)
     return string.lower(blueprintId) == string.lower(expectedBp)
 end
 
---- v47: an engineer for the upgrade step of a cascade build. Only an engineer
---- that can place the requested blueprint itself will do: the upgrade order is
---- that blueprint, and handing a lower tier to the engine is exactly what left the
---- domain with a T2 where a T3 stood.
-function Cascade.FindEngineer(domain, job, stepBp)
-    local units = CollectAutoRecruitUnits(domain.Owner)
-    if not units then
+--- v52: orders the in-place upgrade on the STRUCTURE itself. There is no
+--- engineer to look for: FA engineers never carry an upgrade blueprint in their
+--- build menu, so "an engineer that can build the next tier" described nobody.
+--- The old code therefore ordered nothing at all - game_28266423.log has 265
+--- rebuild jobs, many "put uebX at …; waiting to upgrade it to uebY" lines and
+--- not a single "orders the upgrade". `IssueUpgrade` is the Sim half of the UI's
+--- UNITCOMMAND_Upgrade (see engine/Sim.lua): the structure builds itself up,
+--- exactly like the Upgrade button in the panel.
+function Cascade.OrderUpgrade(domain, job, stepBp, structure, fromBp)
+    local target = stepBp or job.TierUpBp
+    if structure == nil or type(target) ~= "string" then
         return false
     end
-
-    local best, bestDist = false, MaximumFiniteInput
-    for _, unit in pairs(units) do
-        if IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
-            and JobByUnit[unit] == nil
-            and domain.AutoExcluded[unit] == nil
-            and IsUnitAllowedForAutomaticJob(domain, unit)
-        then
-            local freeOk = CheckFreeUnitState(unit, domain.Owner)
-            if freeOk then
-                -- The upgrade order is this exact step of the chain. There is no
-                -- "one tier down" here: the engine would refuse it, and a lower
-                -- tier ordered instead is exactly the mistake that made the
-                -- report.
-                if CanEngineerBuildBlueprint(unit, stepBp) then
-                    local pos = ReadUnitPosition(unit)
-                    local dist = pos and DistanceSquared2D(pos, job.Pos) or MaximumFiniteInput
-                    if dist < bestDist then
-                        best, bestDist = unit, dist
-                    end
-                end
-            end
-        end
-    end
-
-    return best
-end
-
---- v47: puts the requested blueprint on the cell where the interim building
---- stands. For the engine that is an in-place upgrade, and it is the whole point
---- of the cascade: the lower tier only bridges the wait.
-function Cascade.OrderUpgrade(domain, job, unit, stepBp)
-    if not IsEngineFunction(IssueBuildMobile) or unit == nil then
-        return false
-    end
-
-    local freeOk, freeReason = CheckFreeUnitState(unit, domain.Owner, true)
-    if not freeOk then
-        NoteReject(FreeRejectClass(freeReason), unit, freeReason)
-        return false
-    end
-
-    -- The engineer may still be walking to its parking spot: that walk is ours.
-    if Moves.Has(unit) and not Moves.Release(unit) then
+    if not IsEngineFunction(IssueUpgrade) then
         return false
     end
 
     job.TierUpAttempts = (job.TierUpAttempts or 0) + 1
     job.TierUpRetryTick = JobsTickCounter + Cascade.UpgradeRetryScans
 
-    local ordered = pcall(IssueBuildMobile, { unit }, job.Pos, stepBp or job.TierUpBp, {})
-    if not ordered then
+    local ok, failure = pcall(IssueUpgrade, { structure }, target)
+    if not ok then
+        JobsMetrics.CascadeUpgradeErrors = (JobsMetrics.CascadeUpgradeErrors or 0) + 1
+        if (JobsMetrics.CascadeUpgradeErrorLogs or 0) < 5 then
+            JobsMetrics.CascadeUpgradeErrorLogs = (JobsMetrics.CascadeUpgradeErrorLogs or 0) + 1
+            LOG(string.format(
+                "Supreme Commander Domain E4: the engine refused the upgrade order %s -> %s at (%.1f, %.1f): %s (attempt %d of %d)",
+                tostring(fromBp or job.TierStepFrom or "?"),
+                target,
+                job.Pos[1],
+                job.Pos[3],
+                tostring(failure),
+                job.TierUpAttempts,
+                Cascade.UpgradeAttempts
+            ))
+        end
         return false
     end
 
-    job.Workers[unit] = { Token = PendingQueueToken, IssuedTick = JobsTickCounter }
-    job.WorkerCount = job.WorkerCount + 1
-    domain.JobWorkersCount = domain.JobWorkersCount + 1
-    JobByUnit[unit] = job
-    MemoForgetFreeState(unit)
+    if fromBp then
+        job.TierStepFrom = fromBp
+    end
     JobsMetrics.CascadeUpgrades = (JobsMetrics.CascadeUpgrades or 0) + 1
     JobsDirty = true
     LOG(string.format(
-        "Supreme Commander Domain E4: job %s orders the upgrade %s -> %s (asking for %s) at (%.1f, %.1f) (attempt %d)",
+        "Supreme Commander Domain E4: job %s orders the upgrade %s -> %s (asking for %s) at (%.1f, %.1f) (attempt %d, the structure builds itself up)",
         tostring(job.Key),
         tostring(job.TierStepFrom or "?"),
-        tostring(stepBp or job.TierUpBp),
+        target,
         tostring(job.TierUpBp),
         job.Pos[1],
         job.Pos[3],
@@ -5584,6 +5641,16 @@ function Cascade.Process(domain, job, rec)
         --     The next rung is recomputed every pass: as soon as an upgrade lands
         --     the chain moves on, and a new rung starts with a fresh budget
         --     instead of waiting out the retry pause of the rung before it.
+        -- 2b') An upgrade of this very structure is running: the engine swaps the
+        --      blueprint only when that construction finishes, so the same rung
+        --      must not be ordered again. The retry budget is refunded, otherwise
+        --      a slow upgrade would burn every attempt and look abandoned.
+        if rec and rec.BeingBuilt then
+            job.TierUpAttempts = 0
+            job.TierUpRetryTick = 0
+            return false
+        end
+
         local stepBp = false
         if rec and job.TierUpBp and not Cascade.IsRequested(rec.Bp, job.TierUpBp) then
             stepBp = Cascade.NextStep(rec.Bp, job.TierUpBp)
@@ -5592,12 +5659,15 @@ function Cascade.Process(domain, job, rec)
                 job.TierStepFrom = rec.Bp
                 job.TierUpAttempts = 0
                 job.TierUpRetryTick = 0
+                job.TierGaveUpLogged = false
                 JobsDirty = true
             end
         end
 
-        if (job.WorkerCount or 0) == 0
-            and (job.TierUpAttempts or 0) < Cascade.UpgradeAttempts
+        -- v52: the order no longer needs a free engineer - the structure builds
+        -- itself up - so an engineer that the roster already parked on the job
+        -- (assisting the running upgrade) must not hold it back.
+        if (job.TierUpAttempts or 0) < Cascade.UpgradeAttempts
             and JobsTickCounter >= (job.TierUpRetryTick or 0)
         then
             -- A factory the player is producing from stays untouched for now: an
@@ -5620,11 +5690,11 @@ function Cascade.Process(domain, job, rec)
                 return false
             end
 
-            if stepBp then
-                local engineer = Cascade.FindEngineer(domain, job, stepBp)
-                if engineer then
-                    Cascade.OrderUpgrade(domain, job, engineer, stepBp)
-                end
+            if stepBp and rec then
+                -- v52: the structure upgrades itself (IssueUpgrade). No engineer
+                -- is needed and none could ever have qualified - see
+                -- Cascade.OrderUpgrade.
+                Cascade.OrderUpgrade(domain, job, stepBp, rec.Unit, rec.Bp)
             elseif not job.TierNoStepLogged then
                 job.TierNoStepLogged = true
                 JobsMetrics.CascadeNoStep = (JobsMetrics.CascadeNoStep or 0) + 1
@@ -5638,6 +5708,22 @@ function Cascade.Process(domain, job, rec)
                     job.Pos[3]
                 ))
             end
+        elseif (job.TierUpAttempts or 0) >= Cascade.UpgradeAttempts
+            and not job.TierGaveUpLogged
+        then
+            -- v52: silence was the worst part of the report - say it once, then
+            -- keep the request open without burning orders every pass.
+            job.TierGaveUpLogged = true
+            JobsMetrics.CascadeGaveUp = (JobsMetrics.CascadeGaveUp or 0) + 1
+            JobsDirty = true
+            LOG(string.format(
+                "Supreme Commander Domain E4: job %s stopped ordering the upgrade to %s at (%.1f, %.1f) after %d attempts - the request stays open and the tier chain keeps its place in the queue",
+                tostring(job.Key),
+                tostring(job.TierUpBp),
+                job.Pos[1],
+                job.Pos[3],
+                job.TierUpAttempts
+            ))
         end
 
         return false
@@ -6638,6 +6724,7 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
                 }
 
                 Approval.EnsureReclaimVeto(unit)
+                Approval.EnsureDeathVeto(unit)
                 Approval.Validate(unit)
                 -- Another structure standing here means the owner rebuilt the
                 -- cell: the demolition record has done its job.
@@ -6751,6 +6838,10 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
             Approval.ForgetQueue(position)
             local droppedPending = ScanMemory.DropPendingRebuild(domain, position)
             local closedJobs = ScanMemory.CloseRebuildAt(domain, pKey)
+            -- v52: the cell is not "waiting to be restored" any more - it is a
+            -- hole the owner made on purpose, so the "once finished here" marker
+            -- goes too.
+            local forgotCell = ScanMemory.ForgetCell(domain, pKey)
             JobsMetrics.OwnerDemolitions = JobsMetrics.OwnerDemolitions + 1
             if demolitionReason == "owner reclaim" then
                 JobsMetrics.OwnerDemolitionsReclaim = JobsMetrics.OwnerDemolitionsReclaim + 1
@@ -6760,7 +6851,7 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
             if Approval.Logs < Approval.LogLimit then
                 Approval.Logs = Approval.Logs + 1
                 LOG(string.format(
-                    "Supreme Commander Domain E5: rebuild suppressed for owner-demolished %s at (%.1f, %.1f) in domain %d (%s, source %s, dropped %d queued, closed %d jobs)",
+                    "Supreme Commander Domain E5: rebuild suppressed for owner-demolished %s at (%.1f, %.1f) in domain %d (%s, source %s, dropped %d queued, closed %d jobs, forgot %d cell markers)",
                     tostring(rec.Bp or "structure"),
                     position[1],
                     position[3],
@@ -6768,10 +6859,12 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
                     tostring(demolitionReason),
                     tostring(demolitionSource),
                     droppedPending,
-                    closedJobs
+                    closedJobs,
+                    forgotCell
                 ))
             end
         elseif not peacefulUpgrade then
+            ScanMemory.ExplainUnmarkedLoss(domain, rec)
             local rebuildKey = "rebuild:" .. pKey
             -- Another domain of the same army may already own this cell. Two
             -- foundations on one cell finish inside each other, so only the
@@ -7086,6 +7179,10 @@ local function BuildJobsSnapshot()
             JobWorkerCap = GetDomainWorkerOfferCap(domain),
             UnrebuiltStructures = CountUnrebuiltStructures(domain),
             PendingRebuilds = table.getn(DomainPendingRebuilds(domain)),
+            -- v52: cells that once carried a finished building. A demolition
+            -- drops its cell from this table, so the count is the cheapest proof
+            -- that a suppressed cell is really forgotten.
+            CompletedCells = domain.CompletedPositionsCount or 0,
             Jobs = jobs,
         }
     end
