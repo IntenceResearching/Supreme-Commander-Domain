@@ -1760,5 +1760,157 @@ class StaffingUiTests(unittest.TestCase):
         """)
 
 
+    def test_panel_survives_a_language_module_it_cannot_read(self):
+        """game_28264531: FA handed back the global environment, not the module.
+
+        Reading `.Text` off it raised `access to nonexistent global variable
+        "Text"` inside the strict-globals config. That one line aborted the whole
+        build - the window stayed a wide empty box with a single label-less
+        button - and the same read crashed the game when the panel's X was
+        pressed. The panel must come up English instead, and never raise.
+        """
+        broken_import = (
+            "-- Exactly what FA does for a file it cannot run: the table has no\n"
+            "-- fields of its own, and any read falls through to the strict global\n"
+            "-- environment, which raises.\n"
+            "brokenLocale = setmetatable({}, {\n"
+            "    __index = function(self, key)\n"
+            "        error('access to nonexistent global variable \"' .. tostring(key) .. '\"', 2)\n"
+            "    end,\n"
+            "})\n"
+            "stockImport = import\n"
+            "import = function(path)\n"
+            "    if string.find(path, \"/lua/ui/game/domain_locale.lua\", 1, true) then\n"
+            "        return brokenLocale\n"
+            "    end\n"
+            "    return stockImport(path)\n"
+            "end\n"
+        )
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync",
+            prelude=broken_import
+        )
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_44", location = "/mods/faf-base-domains/" },
+            }
+            local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 2 } },
+            })
+
+            -- Nothing may escape: this is the call that used to raise.
+            prototype.CreateButtons({})
+
+            -- English defaults, and a full panel rather than one bare button.
+            assert(table.getn(Buttons) == 6, "buttons, got " .. tostring(table.getn(Buttons)))
+            assert(Buttons[1].label.text == "Create Domain (draw)")
+            assert(Buttons[4].label.text == "View: all")
+            assert(Buttons[6].label.text == "Lang: EN")
+            assert(Windows[1].Title == "SC Domains",
+                "title, got " .. tostring(Windows[1].Title))
+            assert(string.find(Texts[1].text, "domains", 1, true) ~= nil,
+                "summary, got " .. tostring(Texts[1].text))
+
+            -- Folded to the button column, not left as a wide empty window.
+            assert(Windows[1].Width() == 166, "folded width, got " .. tostring(Windows[1].Width()))
+            assert(Windows[1].Height() == 202, "folded height, got " .. tostring(Windows[1].Height()))
+
+            -- The X of the panel collapses instead of raising into the engine.
+            Windows[1].OnClose()
+
+            -- And the reason is in the log, once.
+            local warned = 0
+            for index = 1, table.getn(warnings) do
+                if string.find(warnings[index], "language module was not found", 1, true) ~= nil then
+                    warned = warned + 1
+                end
+            end
+            assert(warned == 1, "one warning about the missing language module, got " .. tostring(warned))
+        """)
+
+    def test_a_broken_step_does_not_stop_the_rest_of_the_panel(self):
+        """One failed builder must cost its own control, not the whole build."""
+        broken_headers = (
+            "-- Break only the header lines (they are the texts parented to the\n"
+            "-- panel itself); button labels are parents of their own and keep\n"
+            "-- working, exactly as in the game.\n"
+            "stockCreateText = UIUtil.CreateText\n"
+            "UIUtil.CreateText = function(parent, ...)\n"
+            "    if type(parent) == \"table\" and parent.Style == nil then\n"
+            "        error(\"header text is unavailable\")\n"
+            "    end\n"
+            "    return stockCreateText(parent, ...)\n"
+            "end\n"
+        )
+        lua = self.runtime(
+            "CreateButtons = CreateButtons",
+            prelude=broken_headers
+        )
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_44", location = "/mock-mod" },
+            }
+            prototype.CreateButtons({})
+
+            -- The headers are missing, the buttons and the collapse still work.
+            assert(table.getn(Buttons) == 6, "buttons, got " .. tostring(table.getn(Buttons)))
+            assert(Buttons[2].label.text == "Appoint Engineers")
+            assert(Windows[1].Width() == 166, "folded width, got " .. tostring(Windows[1].Width()))
+
+            local warned = 0
+            for index = 1, table.getn(warnings) do
+                if string.find(warnings[index], "headers failed", 1, true) ~= nil then
+                    warned = warned + 1
+                end
+            end
+            assert(warned == 1, "the failed step is reported, got " .. tostring(warned))
+        """)
+
+
+    def test_panel_reads_the_language_from_the_module_environment(self):
+        """FA's import hands back the module environment, not the returned table.
+
+        The locale file publishes itself there as `DomainLocale`; that is the
+        path the game takes. Without it a Russian game fell back to English, and
+        an unguarded read of the missing field took the whole panel down.
+        """
+        env_import = (
+            "-- FA style: the importer sees everything the file defined at top\n"
+            "-- level, not the value its chunk returns.\n"
+            "stockImport = import\n"
+            "import = function(path)\n"
+            "    if string.find(path, \"/lua/ui/game/domain_locale.lua\", 1, true) then\n"
+            "        return { DomainLocale = DomainLocaleModule }\n"
+            "    end\n"
+            "    return stockImport(path)\n"
+            "end\n"
+        )
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync",
+            prelude='__language = "ru"\n' + env_import
+        )
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_44", location = "/mods/faf-base-domains/" },
+            }
+            local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 1 } },
+            })
+            prototype.CreateButtons({})
+
+            -- A Russian game gets the Russian panel through the environment.
+            assert(Buttons[1].label.text == "Создать домен",
+                "button, got " .. tostring(Buttons[1].label.text))
+            assert(Buttons[6].label.text == "Язык: RU (авто)",
+                "language button, got " .. tostring(Buttons[6].label.text))
+            assert(Windows[1].Title == "Домены",
+                "title, got " .. tostring(Windows[1].Title))
+            assert(string.find(Texts[1].text, "доменов", 1, true) ~= nil,
+                "summary, got " .. tostring(Texts[1].text))
+        """)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

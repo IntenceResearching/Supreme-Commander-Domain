@@ -19,6 +19,64 @@ local WorldViewManager = import("/lua/ui/game/worldview.lua")
 -- and changes with every Vault update. A missing module is not an error: the
 -- English defaults below keep the panel usable.
 local LocaleModule = false
+local LocaleModuleWarned = false
+
+--- Strips trailing slashes. A mod "location" already ends with one, and the
+--- doubled slash it used to produce made FA's import fail to find the file.
+local function NormaliseModPath(path)
+    local text = tostring(path or "")
+    while string.len(text) > 1 and string.sub(text, string.len(text)) == "/" do
+        text = string.sub(text, 1, string.len(text) - 1)
+    end
+    return text
+end
+
+--- Reads the language table out of whatever import() produced.
+---
+--- FA's import returns the module ENVIRONMENT, so the table the locale file
+--- publishes as `DomainLocale` is read from there first; importers that follow
+--- the returned value (tests, future builds) hand the table itself over, which
+--- the second branch accepts. Every field read sits inside a pcall: when import
+--- fails it can hand back a table backed by the strict global environment, and
+--- an unguarded read off it used to raise "access to nonexistent global
+--- variable" - that took the whole panel down (v41-v43: one bare button, no
+--- labels) and crashed the game on the panel's X.
+local function ModuleLocale(module)
+    if type(module) ~= "table" then
+        return false
+    end
+
+    local probed, published = pcall(function()
+        return module.DomainLocale
+    end)
+    if probed and type(published) == "table" then
+        local ok, textFunction = pcall(function()
+            return published.Text
+        end)
+        if ok and type(textFunction) == "function" then
+            return published
+        end
+    end
+
+    local ok, textFunction = pcall(function()
+        return module.Text
+    end)
+    if ok and type(textFunction) == "function" then
+        return module
+    end
+
+    return false
+end
+
+local function TryLocaleModule(path)
+    local loaded, module = pcall(import, path)
+    if not loaded then
+        return false
+    end
+
+    return ModuleLocale(module)
+end
+
 local function LoadDomainLocale(force)
     if LocaleModule then
         return LocaleModule
@@ -27,6 +85,7 @@ local function LoadDomainLocale(force)
         return LocaleModule
     end
 
+    local paths = {}
     local ok, mods = pcall(function()
         return __active_mods
     end)
@@ -35,16 +94,34 @@ local function LoadDomainLocale(force)
             local uid = string.lower(tostring(activeMod.uid or ""))
             -- FA runs Lua 5.0: no # length operator (use string.len).
             if uid:sub(1, string.len("supreme_commander_domain")) == "supreme_commander_domain" then
-                local loaded, module = pcall(
-                    import,
-                    tostring(activeMod.location) .. "/lua/ui/game/domain_locale.lua"
+                table.insert(
+                    paths,
+                    NormaliseModPath(activeMod.location) .. "/lua/ui/game/domain_locale.lua"
                 )
-                if loaded and type(module) == "table" and type(module.Text) == "function" then
-                    LocaleModule = module
-                    return LocaleModule
-                end
             end
         end
+    end
+
+    -- The install folder is fixed by the release archive, so the module is found
+    -- even when the active mod list does not expose the mount point.
+    table.insert(paths, "/mods/faf-base-domains/lua/ui/game/domain_locale.lua")
+    table.insert(paths, "/lua/ui/game/domain_locale.lua")
+
+    for index = 1, table.getn(paths) do
+        local module = TryLocaleModule(paths[index])
+        if module then
+            LocaleModule = module
+            return LocaleModule
+        end
+    end
+
+    if not LocaleModuleWarned then
+        LocaleModuleWarned = true
+        WARN(
+            "Supreme Commander Domain E2: the language module was not found at "
+            .. table.concat(paths, ", ")
+            .. "; the panel stays in English"
+        )
     end
 
     return LocaleModule
@@ -265,17 +342,33 @@ local TooltipBackdropColor = "ee0b0f12"
 local TooltipTitleColor = "fff6f0c8"
 
 --- Panel text lookup. Everything the player reads goes through here, so a
---- language switch only has to refresh the labels.
+--- language switch only has to refresh the labels. It never raises: the fallback
+--- English table below is the safety net, and a missing translation shows the
+--- key instead of an empty button.
+local LocaleTextFunction = false
+
 local function LocaleText(key)
-    local module = LocaleModule
-    if not module then
-        module = LoadDomainLocale(true)
+    if type(key) ~= "string" then
+        return ""
     end
 
-    if type(module) == "table" and type(module.Text) == "function" then
-        local ok, text = pcall(function()
-            return module.Text(key)
-        end)
+    if not LocaleTextFunction then
+        local module = LocaleModule
+        if not module then
+            module = LoadDomainLocale(true)
+        end
+        if type(module) == "table" then
+            local probed, candidate = pcall(function()
+                return module.Text
+            end)
+            if probed and type(candidate) == "function" then
+                LocaleTextFunction = candidate
+            end
+        end
+    end
+
+    if LocaleTextFunction then
+        local ok, text = pcall(LocaleTextFunction, key)
         if ok and type(text) == "string" and string.len(text) > 0 then
             return text
         end
@@ -291,8 +384,11 @@ end
 
 local function LocaleLanguageLabel()
     local module = LocaleModule
-    if type(module) == "table" and type(module.Label) == "function" then
+    if type(module) == "table" then
         local ok, label = pcall(function()
+            if type(module.Label) ~= "function" then
+                return false
+            end
             return module.Label()
         end)
         if ok and type(label) == "string" then
@@ -305,8 +401,16 @@ end
 
 local function LocaleSupportedLanguages()
     local module = LocaleModule
-    if type(module) == "table" and type(module.Languages) == "table" and table.getn(module.Languages) > 0 then
-        return module.Languages
+    if type(module) == "table" then
+        local ok, languages = pcall(function()
+            if type(module.Languages) ~= "table" then
+                return false
+            end
+            return module.Languages
+        end)
+        if ok and type(languages) == "table" and table.getn(languages) > 0 then
+            return languages
+        end
     end
 
     return { "en" }
@@ -315,8 +419,11 @@ end
 --- Cycles the panel language and remembers the choice. Returns the language.
 function CyclePanelLanguage()
     local module = LocaleModule
-    if type(module) == "table" and type(module.Cycle) == "function" then
+    if type(module) == "table" then
         local ok, language = pcall(function()
+            if type(module.Cycle) ~= "function" then
+                return false
+            end
             return module.Cycle()
         end)
         if ok and type(language) == "string" then
@@ -3050,7 +3157,11 @@ local function CreatePanelWindow(parent)
     PanelCollapsed = true
 
     Panel.OnClose = function(self)
-        TogglePanelCollapsed()
+        -- The stock close button used to be able to raise straight into the
+        -- engine's OnRelease handler (v41-v43: a single failed text lookup).
+        pcall(function()
+            TogglePanelCollapsed()
+        end)
     end
 
     Panel.OnMouseWheel = function(self, rotation)
@@ -3221,6 +3332,18 @@ local function ResetPanelState()
     LanguageButton = false
 end
 
+--- Runs one panel-building step. Until v43 a single failing call aborted the
+--- rest of the build, and the player was left with a window frame, one bare
+--- button and no way to see why; now a broken step costs its own control and is
+--- reported in the log, and everything after it still runs.
+local function RunPanelStep(name, step)
+    local ok, err = pcall(step)
+    if not ok then
+        WARN("Supreme Commander Domain E2: " .. name .. " failed: " .. tostring(err))
+    end
+    return ok
+end
+
 function CreateButtons(parent)
     if ActiveDragger then
         CancelActiveDragger()
@@ -3246,19 +3369,37 @@ function CreateButtons(parent)
         return
     end
 
-    CreatePanelBackdrop(client)
-    CreatePanelTexts(client)
-    CreatePanelRowsGroup(client)
-    CreatePanelButtons(client)
-    EnsurePanelWidthFitsButtons()
-    CreateDecorationDriver(parent)
+    RunPanelStep("backdrop", function()
+        CreatePanelBackdrop(client)
+    end)
+    RunPanelStep("headers", function()
+        CreatePanelTexts(client)
+    end)
+    RunPanelStep("rows", function()
+        CreatePanelRowsGroup(client)
+    end)
+    RunPanelStep("buttons", function()
+        CreatePanelButtons(client)
+    end)
+    RunPanelStep("width", function()
+        EnsurePanelWidthFitsButtons()
+    end)
+    RunPanelStep("frame driver", function()
+        CreateDecorationDriver(parent)
+    end)
 
-    RefreshButtons()
+    RunPanelStep("labels", function()
+        RefreshButtons()
+    end)
     if ApplyVisualVisibility then
         ApplyVisualVisibility(LastCursorPosition)
     end
-    ApplyCollapsedState()
-    RenderPanel()
+    RunPanelStep("collapse", function()
+        ApplyCollapsedState()
+    end)
+    RunPanelStep("list", function()
+        RenderPanel()
+    end)
 end
 
 function SetOverlayHidden(hidden)
