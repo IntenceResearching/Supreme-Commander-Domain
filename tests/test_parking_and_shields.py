@@ -62,6 +62,62 @@ class ParkingAndShieldTests(unittest.TestCase):
             assert(math.sqrt((spot[1] - 45) * (spot[1] - 45) + (spot[3] - 45) * (spot[3] - 45)) <= 13)
         """)
 
+    def test_an_engineer_walking_to_its_spot_is_still_available(self):
+        """v46: the walk home is our order, so it must not cost availability.
+
+        Field report: "engineers walking to the idle spot at a shield or the
+        domain centre are not picked up". They were not: the free-unit check
+        refused them with "unit is not idle" and "unit has existing queued
+        orders" for as long as the walk lasted, which is exactly when a fresh
+        job needs a man.
+        """
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            local shield = makeStructure({ 45, 0, 45 }, { Shield = true, ShieldRatio = 1 })
+            local tower = makeStructure({ 20, 0, 20 }, {})
+            local engineer = makeJobEngineer({ 14, 0, 14 })
+            ArmyBrains[1].Structures = { shield, tower }
+            ArmyBrains[1].Engineers = { engineer }
+
+            -- Two job-free passes park the engineer: our own move is in its queue
+            -- and the engine no longer calls it idle.
+            RosterTick()
+            RosterTick()
+            assert(table.getn(engineer.Queue) == 1, "the parking move is on its way")
+            assert(engineer.Idle == false, "a walking engineer is not idle")
+            local parkingMove = engineer.Queue[1]._c_object
+
+            -- A structure breaks while it walks: the engineer is hired anyway.
+            tower.Dead = true
+            ArmyBrains[1].Structures = { shield }
+            RosterTick()
+
+            assert(jobMetrics().ParkingPickups == 1, "the walker was taken")
+            assert(table.getn(buildCalls) == 1, "and it got the rebuild order")
+            assert(table.getn(engineer.Queue) == 1, "one order, the job")
+            assert(engineer.Queue[1]._c_object ~= parkingMove,
+                "the parking move was replaced, not queued behind")
+        """)
+
+    def test_a_foreign_order_keeps_a_walking_engineer_unavailable(self):
+        """Only our own move is forgiven: a player order still blocks the pool."""
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            local tower = makeStructure({ 20, 0, 20 }, {})
+            local engineer = makeJobEngineer({ 14, 0, 14 })
+            ArmyBrains[1].Structures = { tower }
+            ArmyBrains[1].Engineers = { engineer }
+
+            -- A move the mod did not issue.
+            IssueMove({ engineer }, { 40, 0, 40 })
+            assert(engineer.Idle == false)
+
+            tower.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            assert(table.getn(buildCalls) == 0, "a moving engineer under a player order is not hired")
+        """)
+
     def test_members_are_spread_over_all_shields(self):
         lua = self.runtime()
         lua.execute(BIG_RECT + r"""

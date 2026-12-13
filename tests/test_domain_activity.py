@@ -123,12 +123,14 @@ class DomainActivityTests(unittest.TestCase):
                 "the assigned engineer must resume the postponed request")
             assert(jobCount(1) == 1, "the queued rebuild becomes a job again")
 
-            -- The staff click also sends the engineer walking; the mock does not
-            -- simulate arrival, so clear the queue the way an arrived unit would.
-            engineer.Queue = {}
-            engineer.Idle = true
-            RosterTick()
+            -- v46: the staff click sends the engineer walking, and a walk of our
+            -- own no longer makes it unavailable - the build order replaces that
+            -- walk in the same pass instead of waiting for the arrival.
             assert(table.getn(buildCalls) == 1, "and the engineer gets the build order")
+
+            -- The next pass must not issue the same order twice.
+            RosterTick()
+            assert(table.getn(buildCalls) == 1, "one order, not two")
         """)
 
     def test_change_activity_turns_a_cold_domain_hot(self):

@@ -7,7 +7,9 @@ local SimUtils = import("/lua/SimUtils.lua")
 
 local Domains = {}
 local EngineerDomainByUnit = {}
-local DomainMoveByUnit = {}
+-- v46: the move bookkeeping is a namespace, not a pile of locals: the Sim
+-- chunk sits on Lua 5.0's 200-local ceiling and every helper here was one.
+local Moves = { ByUnit = {} }
 local NextDomainId = 1
 -- Current scan-pass plan (see RosterTickSlice); false between passes.
 local RosterCycle = false
@@ -547,13 +549,13 @@ local function IsMoveTargetCommand(command, position)
         and math.abs(command.z - position[3]) <= MoveTargetTolerance
 end
 
-local function IsTrackedMoveCommand(command, record)
+function Moves.IsTracked(command, record)
     return record.Token ~= nil
         and IsMoveTargetCommand(command, record.Position)
         and command._c_object == record.Token
 end
 
-local function ReadUnitCommandQueue(unit)
+function Moves.ReadQueue(unit)
     local ok, queue = pcall(function()
         return unit:GetCommandQueue()
     end)
@@ -564,19 +566,42 @@ local function ReadUnitCommandQueue(unit)
     return queue
 end
 
-local function HasTrackedMove(unit)
-    return DomainMoveByUnit[unit] ~= nil
+function Moves.Has(unit)
+    return Moves.ByUnit[unit] ~= nil
 end
 
-local function CancelOwnedMove(domainId, unit)
-    local record = DomainMoveByUnit[unit]
+--- v46: an engineer walking to the parking spot this mod sent it to is free.
+---
+--- The walk is *our* order, not a player's: the unit is not idle and its queue
+--- holds one move, so the free-unit check used to reject it for the whole walk
+--- ("unit is not idle", "unit has existing queued orders"). Fifteen engineers
+--- sent home to the domes were therefore unavailable exactly while they walked,
+--- and a job appearing in that window got nobody. Now a unit whose only order is
+--- that tracked move counts as free, and the move is cancelled right before the
+--- job order replaces it.
+function Moves.OnlyOwn(unit)
+    local record = Moves.ByUnit[unit]
+    if record == nil then
+        return false
+    end
+
+    local queue = Moves.ReadQueue(unit)
+    if not queue then
+        return false
+    end
+
+    return table.getn(queue) == 1 and Moves.IsTracked(queue[1], record)
+end
+
+function Moves.Cancel(domainId, unit)
+    local record = Moves.ByUnit[unit]
     if not record or record.DomainId ~= domainId then
         return true
     end
 
-    local queue = ReadUnitCommandQueue(unit)
+    local queue = Moves.ReadQueue(unit)
     if not queue then
-        DomainMoveByUnit[unit] = nil
+        Moves.ByUnit[unit] = nil
         WARN(string.format(
             "Supreme Commander Domain E3: could not inspect unit %s command queue; leaving orders unchanged",
             tostring(unit.EntityId or "unknown")
@@ -597,14 +622,14 @@ local function CancelOwnedMove(domainId, unit)
     if not tokenPresent then
         -- The order completed or another command replaced it. Do not clear the
         -- unit's current queue just because our old tracking record remains.
-        DomainMoveByUnit[unit] = nil
+        Moves.ByUnit[unit] = nil
         return true
     end
 
-    if queueCount == 1 and IsTrackedMoveCommand(queue[1], record) then
+    if queueCount == 1 and Moves.IsTracked(queue[1], record) then
         if IsEngineFunction(IssueClearCommands) then
             local ok, errorMessage = pcall(IssueClearCommands, { unit })
-            DomainMoveByUnit[unit] = nil
+            Moves.ByUnit[unit] = nil
             if ok then
                 return true
             end
@@ -613,13 +638,13 @@ local function CancelOwnedMove(domainId, unit)
             return false
         end
 
-        DomainMoveByUnit[unit] = nil
+        Moves.ByUnit[unit] = nil
         WARN("Supreme Commander Domain E3: IssueClearCommands is unavailable; preserving the tracked move")
         return false
     end
 
     -- IssueClearCommands would also erase unrelated player orders here.
-    DomainMoveByUnit[unit] = nil
+    Moves.ByUnit[unit] = nil
     WARN(string.format(
         "Supreme Commander Domain E3: preserved unit %s queue because the domain move is not its sole unchanged command",
         tostring(unit.EntityId or "unknown")
@@ -627,33 +652,33 @@ local function CancelOwnedMove(domainId, unit)
     return false
 end
 
-local function PruneTrackedMoves()
-    for unit, record in pairs(DomainMoveByUnit) do
+function Moves.Prune()
+    for unit, record in pairs(Moves.ByUnit) do
         local ok, valid = pcall(function()
             return IsEntity(unit) and not unit.Dead and unit.Army == record.Owner
         end)
         if not ok or not valid then
-            DomainMoveByUnit[unit] = nil
+            Moves.ByUnit[unit] = nil
         else
-            local queue = ReadUnitCommandQueue(unit)
+            local queue = Moves.ReadQueue(unit)
             if queue then
                 local found = false
                 for index = 1, table.getn(queue) do
-                    if IsTrackedMoveCommand(queue[index], record) then
+                    if Moves.IsTracked(queue[index], record) then
                         found = true
                         break
                     end
                 end
                 if not found then
-                    DomainMoveByUnit[unit] = nil
+                    Moves.ByUnit[unit] = nil
                 end
             end
         end
     end
 end
 
-local function HasTrackedMoves()
-    return next(DomainMoveByUnit) ~= nil
+function Moves.Any()
+    return next(Moves.ByUnit) ~= nil
 end
 
 local RosterMonitorActive = false
@@ -821,7 +846,7 @@ local function MonitorRoster()
         -- The monitor stays alive while any domain exists so auto-recruit can
         -- top up after later deaths or newly freed engineers; it stops once
         -- every domain is gone and no tracked move remains.
-        if next(Domains) == nil and not HasTrackedMoves() then
+        if next(Domains) == nil and not Moves.Any() then
             RosterMonitorActive = false
             RosterCycle = false
         end
@@ -1236,16 +1261,23 @@ local function CheckFreeUnitState(unit, owner, forceLive)
             return false, aiReason
         end
 
-        if not unit:IsIdleState() then
-            return false, "unit is not idle"
-        end
+        -- v46: walking to the spot this mod parked it at is not work. Only a
+        -- move of our own counts; a player order or anything else keeps the
+        -- engineer out of the pool exactly as before.
+        local walkingToPark = Moves.OnlyOwn(unit)
 
-        local queue = unit:GetCommandQueue()
-        if type(queue) ~= "table" then
-            return false, "command queue is unavailable"
-        end
-        if table.getn(queue) ~= 0 then
-            return false, "unit has existing queued orders"
+        if not walkingToPark then
+            if not unit:IsIdleState() then
+                return false, "unit is not idle"
+            end
+
+            local queue = unit:GetCommandQueue()
+            if type(queue) ~= "table" then
+                return false, "command queue is unavailable"
+            end
+            if table.getn(queue) ~= 0 then
+                return false, "unit has existing queued orders"
+            end
         end
 
         if unit:GetGuardedUnit() then
@@ -1334,7 +1366,7 @@ local function CheckDomainMoveCandidate(unit, owner, domain, target, pathVerifie
 end
 
 local function TryIssueDomainMove(domain, unit, target, pathVerified)
-    if HasTrackedMove(unit) then
+    if Moves.Has(unit) then
         return false, "a previous domain move is still tracked"
     end
 
@@ -1358,7 +1390,7 @@ local function TryIssueDomainMove(domain, unit, target, pathVerified)
         return false, "IssueMove failed: " .. tostring(errorMessage)
     end
 
-    local queue = ReadUnitCommandQueue(unit)
+    local queue = Moves.ReadQueue(unit)
     if not queue then
         -- The unit had an empty queue immediately before this atomic Sim call.
         -- Fail closed rather than leave an untracked domain order behind.
@@ -1384,7 +1416,7 @@ local function TryIssueDomainMove(domain, unit, target, pathVerified)
         -- The queue was empty before the IssueMove call, so this token identifies
         -- the move just issued. Store the engine's actual target, which may be
         -- normalized differently from the requested click point.
-        DomainMoveByUnit[unit] = {
+        Moves.ByUnit[unit] = {
             Owner = domain.Owner,
             DomainId = domain.Id,
             Token = issuedMove._c_object,
@@ -2184,7 +2216,7 @@ function RosterTick()
     -- calls RosterTickSlice instead so the same work is spread over 50 ticks.
     local opened = MemoOpen()
     PruneStaleMembers()
-    PruneTrackedMoves()
+    Moves.Prune()
     AutoRecruitTick()
     -- Job work piggybacks on the roster cadence: no per-tick engine traffic.
     local jobsOk, jobsTick = pcall(function()
@@ -2306,7 +2338,7 @@ function AssignSelected(data, selection, secureUnits)
                             domain.AutoExcluded[unit] = true
                         end
                         EngineerDomainByUnit[unit] = nil
-                        CancelOwnedMove(domain.Id, unit)
+                        Moves.Cancel(domain.Id, unit)
                         released = released + 1
                         changedDomains[domain.Id] = domain
                     end
@@ -2322,7 +2354,7 @@ function AssignSelected(data, selection, secureUnits)
                         changedDomains[previousDomain.Id] = previousDomain
                     end
                     if previousId then
-                        CancelOwnedMove(previousId, unit)
+                        Moves.Cancel(previousId, unit)
                     end
 
                     domain.Members[unit] = true
@@ -2417,7 +2449,7 @@ function RemoveAtPosition(data)
         if EngineerDomainByUnit[unit] == domain.Id then
             EngineerDomainByUnit[unit] = nil
         end
-        CancelOwnedMove(domain.Id, unit)
+        Moves.Cancel(domain.Id, unit)
     end
 
     -- Release job workers before the domain disappears: clear only our own
@@ -2744,6 +2776,7 @@ local JobsMetrics = {
     ExternalTakeovers = 0,
     HomeMoves = 0,
     RejectNotIdle = 0,
+    ParkingPickups = 0,        -- v46: engineers taken while walking to their spot
     RejectQueue = 0,
     RejectAi = 0,
     RejectProtected = 0,
@@ -3824,6 +3857,21 @@ function Approval.CaptureQueue(domain, unit, rec)
     end
 
     local inProgress = Approval.ReadInProgress(unit)
+    if inProgress and inProgress.BlueprintId and table.getn(orders) > 0 then
+        -- v46: FAF keeps the unit a factory is building as the FIRST command of
+        -- its queue, so ReadOrders sees it too. Reissuing both put the same unit
+        -- into the rebuilt factory twice (one order that was already running and
+        -- one fresh one), which is the "the queue restored itself twice" the
+        -- player saw. The head is dropped here and reissued once as in-progress.
+        local head = orders[1]
+        if head.BlueprintId == inProgress.BlueprintId then
+            head.Count = head.Count - 1
+            if head.Count <= 0 then
+                table.remove(orders, 1)
+            end
+        end
+    end
+
     if had then
         Approval.QueueEntries[key].Orders = orders
         Approval.QueueEntries[key].BeingBuilt = inProgress
@@ -4191,7 +4239,7 @@ local function ExtractIssuedOrderToken(unit, returnedToken)
         return returnedToken
     end
 
-    local queue = ReadUnitCommandQueue(unit)
+    local queue = Moves.ReadQueue(unit)
     if queue and table.getn(queue) == 1
         and type(queue[1]) == "table"
         and queue[1]._c_object ~= nil
@@ -4207,6 +4255,18 @@ local function ExtractIssuedOrderToken(unit, returnedToken)
     return PendingQueueToken
 end
 
+--- Cancels the parking move of `unit`. The move belongs to the domain that
+--- parked it, which is not necessarily the domain that is hiring now: two zones
+--- of the same army share a pool.
+function Moves.Release(unit)
+    local record = Moves.ByUnit[unit]
+    if record == nil then
+        return true
+    end
+
+    return Moves.Cancel(record.DomainId, unit)
+end
+
 local function IssueJobOrder(domain, job, unit, resolvedBpId)
     if unit == nil then
         return false
@@ -4218,6 +4278,18 @@ local function IssueJobOrder(domain, job, unit, resolvedBpId)
         or not IsEngineFunction(IssueBuildMobile)
     then
         return false
+    end
+
+    -- v46: the engineer was on its way to the parking spot (or already waiting
+    -- there). Our move is cleared first, so the job order is not queued behind a
+    -- walk the engineer no longer needs. A move that cannot be cleared safely is
+    -- left alone and the engineer stays untouched.
+    if Moves.Has(unit) then
+        if not Moves.Release(unit) then
+            NoteReject("queue", unit, "could not clear the parking move")
+            return false
+        end
+        JobsMetrics.ParkingPickups = (JobsMetrics.ParkingPickups or 0) + 1
     end
 
     -- Forced live re-read immediately before the order: the candidate scan ran
@@ -4505,7 +4577,7 @@ local function WorkerTokenMatchesSoleOrder(unit, workerRec)
         return false
     end
 
-    local queue = ReadUnitCommandQueue(unit)
+    local queue = Moves.ReadQueue(unit)
     if not queue or table.getn(queue) ~= 1 or type(queue[1]) ~= "table" then
         return false
     end
@@ -4698,7 +4770,7 @@ local function ClearOwnedToken(unit, workerRec)
         return
     end
 
-    local queue = ReadUnitCommandQueue(unit)
+    local queue = Moves.ReadQueue(unit)
     if not queue then
         return
     end
@@ -4733,7 +4805,7 @@ local function ClearOwnedToken(unit, workerRec)
     if queueCount == 1 then
         pcall(IssueClearCommands, { unit })
     else
-        -- Never wipe foreign orders (same safety rule as CancelOwnedMove).
+        -- Never wipe foreign orders (same safety rule as Moves.Cancel).
         WARN(string.format(
             "Supreme Commander Domain E4: preserved unit %s queue because the job command is not its sole command",
             tostring(unit.EntityId or "unknown")
@@ -4959,7 +5031,7 @@ local function PruneJobWorkers(domain, job)
         if not aliveRead or not alive then
             table.insert(dropDead, unit)
         elseif type(workerRec) == "table" and JobsTickCounter > workerRec.IssuedTick then
-            local queue = ReadUnitCommandQueue(unit)
+            local queue = Moves.ReadQueue(unit)
             if queue then
                 local qCount = table.getn(queue)
                 -- Bind deferred IssueBuildMobile token once the 3-tick engine
@@ -5546,7 +5618,7 @@ local function ReleaseAutoMembers(domain)
         if EngineerDomainByUnit[unit] == domain.Id then
             EngineerDomainByUnit[unit] = nil
         end
-        CancelOwnedMove(domain.Id, unit)
+        Moves.Cancel(domain.Id, unit)
     end
 
     return table.getn(members)
@@ -6579,7 +6651,7 @@ function RosterTickSlice(sliceIndex)
     if sliceIndex <= 0 or RosterCycle == false then
         RosterCycle = BeginRosterCycle()
         RosterCycle.Memo = NewMemo()
-        PruneTrackedMoves()
+        Moves.Prune()
     end
 
     -- The pass memo is owned by the cycle, so blueprints, categories, engineer

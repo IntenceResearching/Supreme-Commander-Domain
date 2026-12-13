@@ -231,6 +231,52 @@ class DemolitionAndQueueTests(unittest.TestCase):
             assert(table.getn(factoryBuildCalls) == 3)
         """)
 
+    def test_the_unit_under_construction_is_not_queued_twice(self):
+        """v46: the engine keeps the running unit as the factory's first order.
+
+        ReadOrders therefore saw it too, and the rebuilt factory received it
+        once as "restart the unit that was in progress" and once more as a fresh
+        order - the "the queue restores itself strangely" a player reported.
+        """
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            factory = makeFactory({ 15, 0, 15 }, {
+                Bp = "ueb1101",
+                Queue = {
+                    { commandType = 8, blueprintId = "uel0301" },
+                    { commandType = 8, blueprintId = "uel0101" },
+                },
+                BeingBuiltUnit = makeQueuedUnit("uel0301"),
+            })
+            engineer = makeJobEngineer({ 12, 0, 12 })
+            ArmyBrains[1].Structures = { factory }
+            ArmyBrains[1].Engineers = { engineer }
+
+            RosterTick()
+            assert(jobMetrics().FactoryQueuesCaptured == 1)
+
+            factory.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+
+            local foundation = makeFactory({ 15, 0, 15 }, {
+                Bp = "ueb1101", Built = true, Progress = 0.9,
+            })
+            ArmyBrains[1].Structures = { foundation }
+            RosterTick()
+
+            foundation.Built = false
+            RosterTick()
+
+            assert(jobMetrics().FactoryQueuesRestored == 1)
+            assert(jobMetrics().FactoryOrdersRestored == 2, "two orders, not three")
+            assert(table.getn(factoryBuildCalls) == 2, "calls: " .. tostring(table.getn(factoryBuildCalls)))
+            assert(factoryBuildCalls[1].BlueprintId == "uel0301", "the running unit goes first")
+            assert(factoryBuildCalls[1].Count == 1)
+            assert(factoryBuildCalls[2].BlueprintId == "uel0101", "then the pending order")
+            assert(factoryBuildCalls[2].Count == 1)
+        """)
+
     def test_owner_demolished_factory_is_not_rebuilt_and_loses_its_queue(self):
         lua = self.runtime()
         lua.execute(RECT + r"""
