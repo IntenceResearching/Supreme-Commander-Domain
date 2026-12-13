@@ -80,6 +80,11 @@ local Cascade = {
     UpgradeAttempts = 6,      -- upgrade orders tried before the job waits quietly
     UpgradeRetryScans = 12,   -- 60 s between two upgrade attempts
     PreemptAttempts = 3,      -- how often a walking order may be handed upward
+    -- v53: a cell that swallows orders without ever growing a building (blocked
+    -- ground, a structure the mod cannot see) is retried rarely instead of every
+    -- pass - one cell in game_28266541.log took 258 build orders.
+    FruitlessOrderCap = 24,
+    FruitlessBackoffScans = 120,   -- ~ten minutes at the 5 s scan cadence
 }
 local RebuildDroughtThresholdScans = 12   -- 12 scans (60s = 1 min) without a completed rebuild starts +1/5s cap ramp
 local MaxDynamicJobWorkerCap = 128        -- safety ceiling for dynamic 1:1 destroyed-building offer scaling
@@ -3332,13 +3337,23 @@ function ScanMemory.ExplainUnmarkedLoss(domain, rec)
         return
     end
 
+    -- The entity id is read here rather than through Approval.Key: this helper is
+    -- declared before Approval (Lua 5.0 scoping lint).
+    local idOk, unitId = pcall(function()
+        return rec.Unit and rec.Unit.EntityId
+    end)
+    if not idOk then
+        unitId = nil
+    end
+
     domain.UnmarkedLossLogs = (domain.UnmarkedLossLogs or 0) + 1
     LOG(string.format(
-        "Supreme Commander Domain E5: %s at (%.1f, %.1f) vanished at full health without a demolition record (entity %s, self-destruct thread %s) - the rebuild keeps its usual rule",
+        "Supreme Commander Domain E5: %s at (%.1f, %.1f) vanished at full health without a demolition record (snapshot id %s, unit id %s, self-destruct thread %s) - the rebuild keeps its usual rule",
         tostring(rec.Bp),
         rec.Pos[1],
         rec.Pos[3],
-        tostring(rec.EntityId or "?"),
+        tostring(rec.EntityId),
+        tostring(unitId),
         tostring(ScanMemory.IsSelfDestructing(rec.Unit))
     ))
 end
@@ -3834,6 +3849,44 @@ function MarkOwnerSelfDestruct(units)
     end
 
     return marked, cleared
+end
+
+--- v53: keeps the owner's self-destruct intent observable whatever other mods do
+--- with the SimCallbacks table.
+---
+--- game_28266541.log: three self-destruct orders (148, 14 and 224 units) and not a
+--- single recorded intent, although FAF does have the callback we hook. A second
+--- mod (platoonsquadgenerator) hooks the same /lua/simcallbacks.lua right after us
+--- and can drop our wrapper from `Callbacks` without a word. The dispatcher itself
+--- is a global function, so wrapping that instead - and re-asserting it on every
+--- scan pass - cannot be undone silently.
+function Approval.EnsureSelfDestructObserver()
+    local dispatcher = DoCallback
+    if not IsEngineFunction(dispatcher) then
+        return false
+    end
+    if dispatcher == Approval.ObserverWrapper then
+        return true
+    end
+
+    local previous = dispatcher
+    local function observer(callbackName, data, units)
+        if callbackName == "ToggleSelfDestruct" then
+            pcall(MarkOwnerSelfDestruct, units)
+        end
+        return previous(callbackName, data, units)
+    end
+
+    local ok = pcall(function()
+        DoCallback = observer
+        return DoCallback == observer
+    end)
+    if not ok then
+        return false
+    end
+
+    Approval.ObserverWrapper = observer
+    return true
 end
 
 -- Installs the reclaim veto once per tracked structure. FAF calls
@@ -4476,6 +4529,34 @@ local function IssueJobOrder(domain, job, unit, resolvedBpId)
         end
     end
 
+    -- v53: never send a build order onto a cell that already carries a structure.
+    -- The engine drops such an order without a word, the engineer walks home and
+    -- the next pass repeats it - that is how one cell took 258 orders in
+    -- game_28266541.log. Whatever stands there is taken as the target instead.
+    if job.Kind == "rebuild" and job.Target == false and buildBpId then
+        local occupant = Cascade.LiveStructureAtCell(domain, job.Pos)
+        if occupant then
+            job.Target = occupant
+            job.AdoptedTick = JobsTickCounter
+            job.FoundedProgress = false
+            job.WorkStartedTick = false
+            JobsDirty = true
+            JobsMetrics.CellAdoptions = (JobsMetrics.CellAdoptions or 0) + 1
+            if (job.OccupiedLogs or 0) < 3 then
+                job.OccupiedLogs = (job.OccupiedLogs or 0) + 1
+                LOG(string.format(
+                    "Supreme Commander Domain E4: job %s found a structure already standing at (%.1f, %.1f) - no new order is sent, it is taken as the target (recorded %s, ordered %s)",
+                    tostring(job.Key),
+                    job.Pos[1],
+                    job.Pos[3],
+                    tostring(job.BlueprintId or "?"),
+                    tostring(buildBpId)
+                ))
+            end
+            return false
+        end
+    end
+
     local orderDispatched = false
     local ok, returnedToken = pcall(function()
         if job.Kind == "repair" and job.Target then
@@ -4515,15 +4596,19 @@ local function IssueJobOrder(domain, job, unit, resolvedBpId)
         job.TierInterimBp = buildBpId
         job.TierOrderedBp = buildBpId
         JobsMetrics.CascadeBuilds = (JobsMetrics.CascadeBuilds or 0) + 1
-        LOG(string.format(
-            "Supreme Commander Domain E4: job %s rebuilds %s as %s at (%.1f, %.1f) - the request stays open until %s stands there",
-            tostring(job.Key),
-            tostring(job.BlueprintId),
-            tostring(buildBpId),
-            job.Pos[1],
-            job.Pos[3],
-            tostring(job.BlueprintId)
-        ))
+        -- v53: bounded - a stuck cell repeated this line hundreds of times.
+        if (job.CascadeBuildLogs or 0) < 3 then
+            job.CascadeBuildLogs = (job.CascadeBuildLogs or 0) + 1
+            LOG(string.format(
+                "Supreme Commander Domain E4: job %s rebuilds %s as %s at (%.1f, %.1f) - the request stays open until %s stands there",
+                tostring(job.Key),
+                tostring(job.BlueprintId),
+                tostring(buildBpId),
+                job.Pos[1],
+                job.Pos[3],
+                tostring(job.BlueprintId)
+            ))
+        end
     end
 
     local trackedToken = ExtractIssuedOrderToken(unit, returnedToken)
@@ -4565,11 +4650,33 @@ local function IssueJobOrder(domain, job, unit, resolvedBpId)
     JobByUnit[unit] = job
     job.WorkStartedTick = false
     job.EverWorked = true
+    if job.Kind == "rebuild" and job.Target == false and buildBpId then
+        -- v53: safety valve against the request storm of game_28266541.log. A cell
+        -- that swallowed dozens of orders (blocked ground, a structure the mod
+        -- cannot see) is retried once every ten minutes instead of every pass, and
+        -- says so once.
+        job.BuildOrders = (job.BuildOrders or 0) + 1
+        if job.BuildOrders > Cascade.FruitlessOrderCap then
+            job.OrderBackoff = JobsTickCounter + Cascade.FruitlessBackoffScans
+            if not job.OrderStormLogged then
+                job.OrderStormLogged = true
+                JobsMetrics.OrderStormBackoffs = (JobsMetrics.OrderStormBackoffs or 0) + 1
+                LOG(string.format(
+                    "Supreme Commander Domain E4: job %s has ordered %d builds at (%.1f, %.1f) and no building ever appeared - it now retries once every ten minutes instead of every pass",
+                    tostring(job.Key),
+                    job.BuildOrders,
+                    job.Pos[1],
+                    job.Pos[3]
+                ))
+            end
+        end
+    end
     MemoForgetFreeState(unit)
     JobsMetrics.Assigned = JobsMetrics.Assigned + 1
     JobsMetrics.OrdersIssued = JobsMetrics.OrdersIssued + 1
     JobsDirty = true
-    if job.WorkerCount == 1 then
+    if job.WorkerCount == 1 and (job.FirstWorkerLogs or 0) < 3 then
+        job.FirstWorkerLogs = (job.FirstWorkerLogs or 0) + 1
         LOG(string.format(
             "Supreme Commander Domain E4: job %s first worker unit %s",
             job.Key, tostring(unit.EntityId or "?")))
@@ -5386,7 +5493,7 @@ end
 --- v47: is the player producing from this factory right now? An upgrade order
 --- drops whatever the factory was building, so the cascade waits for it to fall
 --- idle instead of wiping the player's queue.
-function Cascade.FactoryBusy(rec)
+function Cascade.FactoryBusy(rec, upgradeBp)
     local unit = rec and rec.Unit
     if unit == nil then
         return false
@@ -5402,8 +5509,61 @@ function Cascade.FactoryBusy(rec)
     local queueOk, queue = pcall(function()
         return unit:GetCommandQueue()
     end)
+    if not queueOk or type(queue) ~= "table" then
+        return false
+    end
 
-    return queueOk and type(queue) == "table" and table.getn(queue) > 0
+    -- v53: our own upgrade order sits in the queue of the building being upgraded,
+    -- so a plain "queue is not empty" made the mod announce production that did not
+    -- exist and hold the next rung for a minute at a time.
+    for index = 1, table.getn(queue) do
+        local command = queue[index]
+        if type(command) ~= "table" then
+            return true
+        end
+
+        local blueprintId = command.blueprintId or command.BlueprintId
+        if upgradeBp == nil or type(blueprintId) ~= "string"
+            or string.lower(blueprintId) ~= string.lower(upgradeBp)
+        then
+            return true
+        end
+    end
+
+    return false
+end
+
+--- v53: does a live structure of this domain's army stand on the cell right now?
+--- A field log (game_28266541.log) had one cell take 258 build orders: the interim
+--- building was upgraded, an upgrade replaces the unit, the job's target died with
+--- it, and the rebuilt order was sent onto a cell that was already occupied - the
+--- engine ignores such an order silently, the engineer walks back, and the loop
+--- repeated for the whole match. The cell is the answer, the entity is not.
+function Cascade.LiveStructureAtCell(domain, position)
+    if type(position) ~= "table" then
+        return false
+    end
+
+    local structures = CollectOwnerStructures(domain.Owner)
+    if structures == false or structures == nil then
+        return false
+    end
+
+    local key = PositionKey(position)
+    for index = 1, table.getn(structures) do
+        local entry = structures[index]
+        if entry.Pos ~= nil and PositionKey(entry.Pos) == key then
+            local unit = entry.Unit
+            local ok, alive = pcall(function()
+                return IsEntity(unit) and not unit.Dead
+            end)
+            if ok and alive then
+                return unit
+            end
+        end
+    end
+
+    return false
 end
 
 function Cascade.IsRequested(blueprintId, expectedBp)
@@ -5428,6 +5588,50 @@ function Cascade.OrderUpgrade(domain, job, stepBp, structure, fromBp)
         return false
     end
     if not IsEngineFunction(IssueUpgrade) then
+        return false
+    end
+
+    -- v53: the engine must agree that this building may become the next rung - the
+    -- same answer the panel's Upgrade button gets, so tech the army has not reached
+    -- cannot be skipped (the field log had a T1 factory climbing straight into a
+    -- support factory). `Unit.UpgradesTo` is the engine's own "this is the next
+    -- upgrade" field and overrides a false answer, so a legal rung is never lost.
+    local techOk = true
+    if IsEngineFunction(structure.CanBuild) then
+        local readOk, canBuild = pcall(function()
+            return structure:CanBuild(target)
+        end)
+        if readOk then
+            techOk = canBuild and true or false
+        end
+    end
+    if not techOk then
+        local nextOk, upgradesTo = pcall(function()
+            return structure.UpgradesTo
+        end)
+        if nextOk and type(upgradesTo) == "string"
+            and string.lower(upgradesTo) == string.lower(target)
+        then
+            techOk = true
+        end
+    end
+    if not techOk then
+        job.TierTechWaits = (job.TierTechWaits or 0) + 1
+        job.TierUpRetryTick = JobsTickCounter + Cascade.UpgradeRetryScans
+        JobsMetrics.CascadeTechWaits = (JobsMetrics.CascadeTechWaits or 0) + 1
+        JobsDirty = true
+        if (job.TierTechLogs or 0) < 2 then
+            job.TierTechLogs = (job.TierTechLogs or 0) + 1
+            LOG(string.format(
+                "Supreme Commander Domain E4: job %s holds the upgrade %s -> %s at (%.1f, %.1f) - the engine says this building may not become it yet (wait %d)",
+                tostring(job.Key),
+                tostring(fromBp or job.TierStepFrom or "?"),
+                target,
+                job.Pos[1],
+                job.Pos[3],
+                job.TierTechWaits
+            ))
+        end
         return false
     end
 
@@ -5673,7 +5877,7 @@ function Cascade.Process(domain, job, rec)
             -- A factory the player is producing from stays untouched for now: an
             -- upgrade order drops whatever it was building, and the mod never
             -- throws away the player's queue to reach its own goal.
-            if rec and rec.IsFactory and Cascade.FactoryBusy(rec) then
+            if rec and rec.IsFactory and Cascade.FactoryBusy(rec, stepBp) then
                 job.TierUpRetryTick = JobsTickCounter + Cascade.UpgradeRetryScans
                 if not job.TierBusyLogged then
                     job.TierBusyLogged = true
@@ -5770,6 +5974,20 @@ local function ProcessJob(domain, job)
         end)
         if not aliveRead or not alive then
             if job.Kind == "rebuild" then
+                -- v53: an in-place upgrade replaces the unit, so the job's target
+                -- dies exactly when the chain took a step. Whatever stands on the
+                -- cell now is that step - adopt it instead of calling the interim
+                -- lost and ordering the old tier under it again.
+                local replacement = Cascade.LiveStructureAtCell(domain, job.Pos)
+                if replacement then
+                    job.Target = replacement
+                    job.FoundedProgress = false
+                    job.WorkStartedTick = false
+                    job.AdoptedTick = JobsTickCounter
+                    JobsDirty = true
+                    return false
+                end
+
                 job.Target = false
                 job.FoundedProgress = false
                 job.WorkStartedTick = false
@@ -5781,13 +5999,23 @@ local function ProcessJob(domain, job)
             rec = domain.Structures[job.Target]
             if rec == nil then
                 if job.Kind == "rebuild" then
+                    -- v53: a unit adopted one pass ago is not in the snapshot yet.
+                    -- Waiting is right; dropping the target here is what turned
+                    -- adoption into an endless rebuild on the same cell.
+                    if job.AdoptedTick and JobsTickCounter - job.AdoptedTick <= 3 then
+                        return false
+                    end
+
                     job.Target = false
                     job.FoundedProgress = false
                     job.WorkStartedTick = false
+                    job.AdoptedTick = false
                 else
                     FinishJob(domain, job, "target missing from snapshot", true)
                     return
                 end
+            else
+                job.AdoptedTick = false
             end
         end
     end
@@ -5961,15 +6189,18 @@ local function ProcessJob(domain, job)
     end
 
     -- 5) fill vacant primary slot / resume after a lost worker
-    if job.WorkerCount == 0 then
+    if job.WorkerCount == 0 and JobsTickCounter >= (job.OrderBackoff or 0) then
         local resumed = job.EverWorked
         local ok = AssignJobWorker(domain, job)
         if ok and resumed then
             JobsMetrics.Resumes = JobsMetrics.Resumes + 1
-            LOG(string.format(
-                "Supreme Commander Domain E4: job %s resumed with a new worker",
-                job.Key
-            ))
+            if (job.ResumeLogs or 0) < 3 then
+                job.ResumeLogs = (job.ResumeLogs or 0) + 1
+                LOG(string.format(
+                    "Supreme Commander Domain E4: job %s resumed with a new worker",
+                    job.Key
+                ))
+            end
         elseif not ok then
             RotateBlockedRebuildToBacklog(domain, job)
         end
@@ -6815,18 +7046,25 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
         -- building the owner destroyed on purpose: the intent recorded when the
         -- click happened, the same intent keyed by cell, and the engine's own
         -- self-destruct countdown flag left on the vanished unit.
-        local demolitionReason = Approval.Consume(rec.EntityId)
+        -- v53: the snapshot record can miss the entity id, and the veto must not
+        -- depend on it - the unit object itself still knows its id, and the cell
+        -- record is the second, position-based way in.
+        local demolitionId = rec.EntityId
+        if not demolitionId then
+            demolitionId = Approval.Key(rec.Unit)
+        end
+        local demolitionReason = Approval.Consume(demolitionId)
         local demolitionSource = "intent"
         if not demolitionReason then
             demolitionReason = Approval.CheckPosition(position)
             demolitionSource = "cell"
         end
-        if not demolitionReason and not Approval.WasCancelled(rec.EntityId)
+        if not demolitionReason and not Approval.WasCancelled(demolitionId)
             and ScanMemory.IsSelfDestructing(rec.Unit)
         then
             demolitionReason = "self-destruct"
             demolitionSource = "thread"
-            Approval.RecordPosition(position, "self-destruct", rec.EntityId)
+            Approval.RecordPosition(position, "self-destruct", demolitionId)
         end
 
         if demolitionReason then
@@ -7334,6 +7572,7 @@ end
 -- The per-pass plan shared by every slice of one scan pass.
 local function BeginRosterCycle()
     JobsTickCounter = JobsTickCounter + 1
+    Approval.EnsureSelfDestructObserver()
     Approval.Prune()
     Approval.PrunePositions()
     Approval.PruneCancelled()
@@ -7399,6 +7638,7 @@ function JobsTick()
     -- by one-shot callers such as Create).
     local opened = MemoOpen()
     JobsTickCounter = JobsTickCounter + 1
+    Approval.EnsureSelfDestructObserver()
     Approval.Prune()
     Approval.PrunePositions()
     Approval.PruneCancelled()
