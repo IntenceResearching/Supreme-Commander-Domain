@@ -470,6 +470,75 @@ class TierCascadeTests(unittest.TestCase):
             assert(buildCalls[calls].BlueprintId == "ueb0301")
         """)
 
+    def test_a_freed_higher_tier_engineer_takes_the_walking_order(self):
+        """Nothing was built yet: the better engineer gets the order, the walker is called off."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                ueb1303 = { General = { UpgradesFrom = "ueb1302" } },
+                ueb1302 = { General = { UpgradesFrom = "ueb1301" } },
+                ueb1301 = { General = {} },
+            }
+
+            local mex = makeStructure({ 15, 0, 15 }, { Bp = "ueb1303" })
+            local t2 = makeJobEngineer({ 12, 0, 12 })
+            t2.CanBuild = function(self, blueprintId)
+                return blueprintId == "ueb1301" or blueprintId == "ueb1302"
+            end
+            -- The only engineer that could place the T3 is busy when the cell falls.
+            local t3 = makeJobEngineer({ 18, 0, 18 })
+            t3.CanBuild = function(self, blueprintId) return true end
+            pushOrder(t3, 9)
+
+            ArmyBrains[1].Structures = { mex }
+            ArmyBrains[1].Engineers = { t2, t3 }
+            RosterTick()
+
+            mex.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+
+            -- The wait runs out and the lower tier is sent walking.
+            for _ = 1, 60 do
+                RosterTick()
+            end
+            assert(table.getn(buildCalls) == 1, "calls: " .. tostring(table.getn(buildCalls)))
+            assert(buildCalls[1].Unit == t2, "the T2 engineer was sent")
+            assert(table.getn(t2.Queue) == 1, "and it is walking")
+
+            -- Nothing has been built yet. The T3 engineer comes free: it takes the
+            -- order and the walking T2 is called off.
+            t3.Idle = true
+            t3.Queue = {}
+            RosterTick()
+
+            local calls = table.getn(buildCalls)
+            assert(calls == 2, "the order moved, calls: " .. tostring(calls))
+            assert(buildCalls[calls].Unit == t3,
+                "given to the tier 3 engineer")
+            assert(buildCalls[calls].BlueprintId == buildCalls[1].BlueprintId,
+                "the same building is ordered, only by the right engineer")
+            local buildLeft = false
+            for index = 1, table.getn(t2.Queue) do
+                if t2.Queue[index].commandType == 7 then
+                    buildLeft = true
+                end
+            end
+            assert(not buildLeft, "the walking T2 build order is cancelled")
+            assert(jobMetrics().TierPreemptions == 1,
+                "preemptions: " .. tostring(jobMetrics().TierPreemptions))
+            assert(JobCount(1) == 1, "still one order for the cell")
+            assert(PendingCount(1) == 0, "and no second order in the queue")
+
+            -- A foundation now exists: from here on the order is not taken away
+            -- any more, the climb back handles the tier.
+            local foundation = makeStructure({ 15, 0, 15 }, { Bp = "ueb1301", Built = true, Progress = 0.1 })
+            ArmyBrains[1].Structures = { foundation }
+            RosterTick()
+            calls = table.getn(buildCalls)
+            assert(calls == 2, "a started build is never pulled from under the builder")
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()

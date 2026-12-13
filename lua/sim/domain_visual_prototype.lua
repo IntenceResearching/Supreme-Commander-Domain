@@ -79,6 +79,7 @@ local Cascade = {
     MaxSkip = 8,              -- never walk more than the upgrade chain
     UpgradeAttempts = 6,      -- upgrade orders tried before the job waits quietly
     UpgradeRetryScans = 12,   -- 60 s between two upgrade attempts
+    PreemptAttempts = 3,      -- how often a walking order may be handed upward
 }
 local RebuildDroughtThresholdScans = 12   -- 12 scans (60s = 1 min) without a completed rebuild starts +1/5s cap ramp
 local MaxDynamicJobWorkerCap = 128        -- safety ceiling for dynamic 1:1 destroyed-building offer scaling
@@ -2822,6 +2823,7 @@ local JobsMetrics = {
     CascadeRestarts = 0,       -- v47: interim buildings lost and rebuilt
     CascadeUpgradeWaits = 0,   -- v47: upgrades held back while a factory produces
     CascadeNoStep = 0,         -- v47: requests with no in-place upgrade chain
+    TierPreemptions = 0,       -- v47: walking orders handed to a better engineer
 
     RejectQueue = 0,
     RejectAi = 0,
@@ -4221,6 +4223,8 @@ local function CreateJob(domain, key, kind, position, blueprintId, target, ancho
         TierUpBp = false,         -- blueprint the rebuild really asks for
         TierInterimBp = false,    -- what was actually ordered instead
         TierPhase = false,        -- "upgrade" while waiting for the interim to grow
+        TierOrderedBp = false,    -- blueprint the walking builder was sent to place
+        TierPreemptions = 0,      -- walking orders handed to a better engineer
         TierStepBp = false,       -- blueprint of the next upgrade step in place
         TierUpAttempts = 0,       -- upgrade orders tried
         TierUpRetryTick = 0,      -- earliest scan of the next upgrade attempt
@@ -4425,6 +4429,7 @@ local function IssueJobOrder(domain, job, unit, resolvedBpId)
     then
         job.TierUpBp = job.BlueprintId
         job.TierInterimBp = buildBpId
+        job.TierOrderedBp = buildBpId
         JobsMetrics.CascadeBuilds = (JobsMetrics.CascadeBuilds or 0) + 1
         LOG(string.format(
             "Supreme Commander Domain E4: job %s rebuilds %s as %s at (%.1f, %.1f) - the request stays open until %s stands there",
@@ -5409,6 +5414,103 @@ function Cascade.OrderUpgrade(domain, job, unit, stepBp)
     return true
 end
 
+--- v47: the lower tier was ordered but not a single brick has been laid yet (the
+--- cell has no foundation). If an engineer that can do better is free - it can
+--- place the asked-for blueprint itself, or it is a higher tier than the one
+--- already walking - it takes the order and the walking worker is called off. The
+--- domain then gets the right builder from the start instead of a downgrade
+--- nobody needed, and no foundation is torn down to do it.
+function Cascade.TryPreemptTier(domain, job)
+    if job.Kind ~= "rebuild" or job.Target ~= false or (job.WorkerCount or 0) == 0 then
+        return false
+    end
+    if not job.TierUpBp or (job.TierPreemptions or 0) >= Cascade.PreemptAttempts then
+        return false
+    end
+    if not IsEngineFunction(IssueClearCommands) then
+        return false
+    end
+
+    -- How good is what is walking right now?
+    local currentTier = 0
+    for unit in pairs(job.Workers) do
+        local tier = ParseTechTier(unit) or 0
+        if tier > currentTier then
+            currentTier = tier
+        end
+    end
+
+    local best, bestResolved = false, false
+    local bestScore, bestDist = false, MaximumFiniteInput
+    local units = CollectAutoRecruitUnits(domain.Owner)
+    for _, unit in pairs(units or {}) do
+        if IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
+            and job.Workers[unit] == nil
+            and JobByUnit[unit] == nil
+            and domain.AutoExcluded[unit] == nil
+            and IsUnitAllowedForAutomaticJob(domain, unit)
+            and CheckFreeUnitState(unit, domain.Owner)
+        then
+            local exact = CanEngineerBuildBlueprint(unit, job.TierUpBp)
+            local tier = ParseTechTier(unit) or 0
+            if exact or tier > currentTier then
+                local capOk, resolvedOrReason = JobCapabilityOk(job, unit)
+                if capOk and type(resolvedOrReason) == "string" then
+                    local pathRead, canPath = pcall(function()
+                        return unit:CanPathTo(job.Pos)
+                    end)
+                    if pathRead and canPath ~= false then
+                        local score = (exact and 1000 or 0) + tier * 100
+                        local pos = ReadUnitPosition(unit)
+                        local dist = pos and DistanceSquared2D(pos, job.Pos) or MaximumFiniteInput
+                        if bestScore == false or score > bestScore
+                            or (score == bestScore and dist < bestDist)
+                        then
+                            best, bestResolved, bestScore, bestDist = unit, resolvedOrReason, score, dist
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not best then
+        return false
+    end
+
+    local release = {}
+    for unit in pairs(job.Workers) do
+        table.insert(release, unit)
+    end
+    for index = 1, table.getn(release) do
+        ReleaseJobWorker(domain, job, release[index], true)
+    end
+
+    job.TierPreemptions = (job.TierPreemptions or 0) + 1
+    job.TierOrderedBp = false
+    job.TierUpAttempts = 0
+    JobsMetrics.TierPreemptions = (JobsMetrics.TierPreemptions or 0) + 1
+
+    if not IssueJobOrder(domain, job, best, bestResolved) then
+        -- The better engineer could not be sent after all: keep the slot open
+        -- without bouncing between engineers every pass.
+        job.TierPreemptDue = JobsTickCounter + Cascade.UpgradeRetryScans
+        return false
+    end
+
+    JobsDirty = true
+    LOG(string.format(
+        "Supreme Commander Domain E4: job %s handed to a tier %d engineer at (%.1f, %.1f) before the lower tier was started (attempt %d)",
+        tostring(job.Key),
+        ParseTechTier(best) or 0,
+        job.Pos[1],
+        job.Pos[3],
+        job.TierPreemptions
+    ))
+
+    return true
+end
+
 --- v47: the waiting half of the cascade.
 ---
 --- 1) Until somebody can build what the domain lost, the order waits: the first
@@ -5524,6 +5626,12 @@ function Cascade.Process(domain, job, rec)
             end
         end
 
+        return false
+    end
+
+    -- 1a) A better engineer is free and nothing was started yet: it takes over
+    --     the order that is still walking (see Cascade.TryPreemptTier).
+    if JobsTickCounter >= (job.TierPreemptDue or 0) and Cascade.TryPreemptTier(domain, job) then
         return false
     end
 
