@@ -60,6 +60,31 @@ end
 """
 
 
+HELPERS = r"""
+local function DomainOne()
+    return GetJobsSnapshot().Domains["1"]
+end
+
+CellCount = function()
+    local domain = DomainOne()
+    return domain and domain.CompletedCells or 0
+end
+
+Unrebuilt = function()
+    local domain = DomainOne()
+    return domain and domain.UnrebuiltStructures or 0
+end
+
+JobCount = function()
+    local domain = DomainOne()
+    if domain == nil or domain.Jobs == nil then
+        return 0
+    end
+    return table.getn(domain.Jobs)
+end
+"""
+
+
 class DemolitionAndQueueTests(unittest.TestCase):
     def runtime(self):
         lua = LuaRuntime(unpack_returned_tuples=True)
@@ -71,7 +96,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
 
     def test_self_destruct_completion_suppresses_rebuild_and_cancel_restores_it(self):
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             tower = makeStructure({ 15, 0, 15 }, {})
             engineer = makeJobEngineer({ 12, 0, 12 })
             ArmyBrains[1].Structures = { tower }
@@ -122,7 +147,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
 
     def test_mark_is_dropped_when_the_countdown_never_killed_the_structure(self):
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             -- FAF filters the selection (full share ACU rule) or the click is
             -- cancelled without a running thread: a mark that outlives a pass
             -- while the structure is alive and idle must not veto anything.
@@ -139,7 +164,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
 
     def test_owner_reclaim_suppresses_rebuild_but_enemy_reclaim_does_not(self):
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             owner = makeArmyUnit(1)
             enemy = makeArmyUnit(2)
 
@@ -173,7 +198,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
 
     def test_rebuilt_factory_restores_its_production_queue_in_order(self):
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             factory = makeFactory({ 15, 0, 15 }, {
                 Bp = "ueb1101",
                 Queue = {
@@ -239,7 +264,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
         order - the "the queue restores itself strangely" a player reported.
         """
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             factory = makeFactory({ 15, 0, 15 }, {
                 Bp = "ueb1101",
                 Queue = {
@@ -279,7 +304,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
 
     def test_owner_demolished_factory_is_not_rebuilt_and_loses_its_queue(self):
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             factory = makeFactory({ 15, 0, 15 }, {
                 Bp = "ueb1101",
                 Queue = { { commandType = 8, blueprintId = "uel0101" } },
@@ -308,7 +333,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
         """FAF only exposes IsRepeatQueue on UserUnit (UI), so the Sim side must
         never claim to restore the repeat flag (documented limitation)."""
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             factory = makeFactory({ 15, 0, 15 }, {
                 Bp = "ueb1101",
                 Queue = { { commandType = 8, blueprintId = "uel0101" } },
@@ -328,7 +353,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
         vanished structure still proves the intent.
         """
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             tower = makeStructure({ 15, 0, 15 }, {})
             engineer = makeJobEngineer({ 12, 0, 12 })
             ArmyBrains[1].Structures = { tower }
@@ -359,7 +384,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
         records the intent before the structure is gone.
         """
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             tower = makeStructure({ 15, 0, 15 }, {})
             engineer = makeJobEngineer({ 12, 0, 12 })
             ArmyBrains[1].Structures = { tower }
@@ -391,7 +416,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
         would never be rebuilt after an enemy destroyed it.
         """
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             tower = makeStructure({ 15, 0, 15 }, {})
             local engineer = makeJobEngineer({ 12, 0, 12 })
             ArmyBrains[1].Structures = { tower }
@@ -426,7 +451,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
         for rebuild.
         """
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             -- 13 finished structures against 8 rebuild slots: the backlog fills.
             for index = 1, 13 do
                 table.insert(ArmyBrains[1].Structures, makeStructure({ 9 + index, 0, 12 }, {}))
@@ -488,7 +513,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
         intent record only stopped new builds, it never closed the job.
         """
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             local wall = makeStructure({ 15, 0, 15 }, { Bp = "urb5101" })
             local engineer = makeJobEngineer({ 12, 0, 12 })
             ArmyBrains[1].Structures = { wall }
@@ -529,7 +554,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
 
     def test_a_new_building_on_the_cell_makes_a_later_loss_rebuildable(self):
         lua = self.runtime()
-        lua.execute(RECT + r"""
+        lua.execute(HELPERS + RECT + r"""
             first = makeStructure({ 15, 0, 15 }, {})
             ArmyBrains[1].Structures = { first }
             RosterTick()
@@ -554,6 +579,82 @@ class DemolitionAndQueueTests(unittest.TestCase):
                 "the demolition record must not blacklist the cell forever")
         """)
 
+    def test_the_death_callback_records_the_demolition_the_scan_cannot_see(self):
+        """v52: the intent is taken at the moment of death, not a scan later."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            -- Field log game_28266423.log: four self-destruct events, 265 rebuild
+            -- jobs and not one suppressed cell. The scan compares snapshots five
+            -- seconds apart, so a structure that is gone - entity, countdown
+            -- thread and all - before the next pass carried no evidence by the
+            -- time it looked. FAF fires Unit:OnKilled on the structure itself, so
+            -- the intent is recorded there.
+            tower = makeStructure({ 15, 0, 15 }, {})
+            ArmyBrains[1].Structures = { tower }
+            RosterTick()                       -- snapshot + death veto installed
+
+            tower.SelfDestructThread = true    -- Ctrl+K countdown is running
+            fireUnitCallback(tower, "OnKilled")
+
+            -- The engine clears the entity: by the next scan neither the thread
+            -- nor the unit object is readable.
+            tower.SelfDestructThread = false
+            tower.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+
+            assert(jobMetrics().OwnerDemolitions == 1,
+                "demolitions: " .. tostring(jobMetrics().OwnerDemolitions))
+            assert(jobMetrics().RebuildCreated == 0,
+                "created: " .. tostring(jobMetrics().RebuildCreated))
+            assert(table.getn(buildCalls) == 0)
+        """)
+
+    def test_a_demolished_cell_is_forgotten_instead_of_waiting_to_be_restored(self):
+        """v52: the report was about the panel, not only the builder: the cell stayed
+        in the domain as "restore me". A demolition now drops the cell marker."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            tower = makeStructure({ 15, 0, 15 }, { Built = false })
+            ArmyBrains[1].Structures = { tower }
+            RosterTick()
+            assert(CellCount() == 1, "cells: " .. tostring(CellCount()))
+
+            MarkOwnerSelfDestruct({ tower })
+            tower.SelfDestructThread = true
+            tower.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+
+            assert(jobMetrics().OwnerDemolitions == 1)
+            assert(CellCount() == 0,
+                "the demolished cell still waits to be restored: "
+                .. tostring(CellCount()))
+            assert(Unrebuilt() == 0,
+                "unrebuilt: " .. tostring(Unrebuilt()))
+            assert(JobCount() == 0, "jobs: " .. tostring(JobCount()))
+        """)
+
+    def test_a_full_health_loss_without_a_record_is_still_rebuilt(self):
+        """v52: the new diagnostic must not turn every one-shot kill into a demolition."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            tower = makeStructure({ 15, 0, 15 }, {})
+            ArmyBrains[1].Structures = { tower }
+            RosterTick()
+
+            -- Killed by an enemy at full health: no intent, no countdown, so it is
+            -- an ordinary loss even at 100% health.
+            tower.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+
+            assert(jobMetrics().OwnerDemolitions == 0,
+                "demolitions: " .. tostring(jobMetrics().OwnerDemolitions))
+            assert(jobMetrics().RebuildCreated == 1,
+                "created: " .. tostring(jobMetrics().RebuildCreated))
+        """)
+
     def test_scan_guards_for_e5_e6_are_present(self):
         source = (Path(__file__).resolve().parents[1]
                   / "lua/sim/domain_visual_prototype.lua").read_text()
@@ -568,11 +669,16 @@ class DemolitionAndQueueTests(unittest.TestCase):
         self.assertIn("demolitionReason = Approval.CheckPosition(position)", source)
         self.assertIn("ScanMemory.IsSelfDestructing(unit)", source)
         self.assertIn("ScanMemory.DropPendingRebuild(domain, position)", source)
+        self.assertIn("Approval.EnsureDeathVeto(unit)", source)      # v52 wire-up
+        self.assertIn('"OnKilled"', source)
+        self.assertIn("ScanMemory.ForgetCell(domain, pKey)", source)
         self.assertIn("Approval.ScanOwnerReclaims(domain.Owner)", source)
 
         hook = (Path(__file__).resolve().parents[1]
                 / "hook/lua/SimCallbacks.lua").read_text()
         self.assertIn('WrapSelfDestruct("ToggleSelfDestruct")', hook)
+        # v52: a missing FAF callback can no longer be silent.
+        self.assertIn("owner self-destructs of domain structures cannot be tracked", hook)
 
 
 if __name__ == "__main__":

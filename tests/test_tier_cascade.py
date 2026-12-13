@@ -132,36 +132,41 @@ class TierCascadeTests(unittest.TestCase):
             t2.Queue = {}
             RosterTick()
 
-            assert(table.getn(buildCalls) == 2, "calls: " .. tostring(table.getn(buildCalls)))
-            assert(buildCalls[2].BlueprintId == "ueb1302",
-                "one rung up, got " .. tostring(buildCalls[2].BlueprintId))
+            -- v52: the rung is an in-place upgrade of the building, ordered on
+            -- the building itself - no engineer is sent at all.
+            assert(table.getn(buildCalls) == 1,
+                "the foundation stays the only build order, calls: "
+                .. tostring(table.getn(buildCalls)))
+            assert(table.getn(upgradeCalls) == 1,
+                "upgrades: " .. tostring(table.getn(upgradeCalls)))
+            assert(upgradeCalls[1].BlueprintId == "ueb1302",
+                "one rung up, got " .. tostring(upgradeCalls[1].BlueprintId))
+            assert(upgradeCalls[1].Unit == interim, "the building upgrades itself")
             assert(jobMetrics().CascadeUpgrades == 1)
 
-            -- The T2 mex stands; the last rung needs the T3 engineer.
+            -- The T2 mex stands: the last rung goes on the same building without
+            -- waiting for any engineer. That wait is what the field log showed -
+            -- "waiting to upgrade it to ueb1303" and then silence for ever.
             interim.Blueprint = {
                 BlueprintId = "ueb1302", General = { UpgradesFrom = "ueb1301" },
             }
-            t2.Idle = true
-            t2.Queue = {}
-            for _ = 1, 3 do
-                RosterTick()
-            end
-            assert(table.getn(buildCalls) == 2,
-                "no T3 engineer yet, calls: " .. tostring(table.getn(buildCalls)))
-            assert(JobCount(1) == 1, "the request stays open without a T3 engineer")
-
-            -- The T3 engineer finishes what it was doing and takes the last rung.
-            t3.Idle = true
-            t3.Queue = {}
+            interim.Built = false
+            interim.Idle = true
             RosterTick()
-            assert(table.getn(buildCalls) == 3, "calls: " .. tostring(table.getn(buildCalls)))
-            assert(buildCalls[3].BlueprintId == "ueb1303",
-                "the asked-for tier, got " .. tostring(buildCalls[3].BlueprintId))
-            assert(buildCalls[3].Unit == t3, "given to the engineer that can do it")
+            assert(table.getn(upgradeCalls) == 2,
+                "upgrades: " .. tostring(table.getn(upgradeCalls)))
+            assert(upgradeCalls[2].BlueprintId == "ueb1303",
+                "the asked-for tier, got " .. tostring(upgradeCalls[2].BlueprintId))
+            assert(upgradeCalls[2].Unit == interim,
+                "the T2 building climbs to T3 by itself")
+            assert(t2.Idle == true or table.getn(t2.Queue) == 1,
+                "the engineers are not needed for the upgrade")
+            assert(JobCount(1) == 1, "the request stays open until the T3 stands")
 
             interim.Blueprint = {
                 BlueprintId = "ueb1303", General = { UpgradesFrom = "ueb1302" },
             }
+            interim.Built = false
             RosterTick()
             assert(JobCount(1) == 0, "the request closes when the T3 mex stands there")
             assert(jobMetrics().Completed >= 1)
@@ -317,40 +322,105 @@ class TierCascadeTests(unittest.TestCase):
             RosterTick()
             RosterTick()
 
-            -- One rung: the T2 HQ.
-            local calls = table.getn(buildCalls)
-            assert(calls == 2, "calls: " .. tostring(calls))
-            assert(buildCalls[calls].BlueprintId == "ueb0201",
-                "one step at a time, got " .. tostring(buildCalls[calls].BlueprintId))
+            -- One rung: the T2 HQ, ordered on the HQ itself.
+            local upgrades = table.getn(upgradeCalls)
+            assert(upgrades == 1, "upgrades: " .. tostring(upgrades))
+            assert(upgradeCalls[upgrades].BlueprintId == "ueb0201",
+                "one step at a time, got " .. tostring(upgradeCalls[upgrades].BlueprintId))
+            assert(upgradeCalls[upgrades].Unit == base, "the HQ upgrades itself")
+            assert(table.getn(buildCalls) == 1, "no engineer is sent for a rung")
             assert(jobMetrics().CascadeUpgrades == 1)
 
-            -- The T2 HQ stands; the last rung needs an engineer that can build it.
+            -- The T2 HQ stands; the last rung is ordered on it directly. No T3
+            -- engineer is waited for: the engine does the upgrade on the building.
             base.Blueprint = {
                 BlueprintId = "ueb0201", General = { UpgradesFrom = "ueb0101" },
                 Categories = { "FACTORY" },
             }
+            base.Built = false
             t2.Idle = true
             t2.Queue = {}
             for _ = 1, 3 do
                 RosterTick()
             end
 
-            local t3 = makeJobEngineer({ 17, 0, 17 })
-            t3.CanBuild = function(self, blueprintId) return true end
-            table.insert(ArmyBrains[1].Engineers, t3)
-            RosterTick()
-
-            calls = table.getn(buildCalls)
-            assert(calls == 3, "calls: " .. tostring(calls))
-            assert(buildCalls[calls].BlueprintId == "ueb0301",
-                "the last rung, got " .. tostring(buildCalls[calls].BlueprintId))
+            upgrades = table.getn(upgradeCalls)
+            assert(upgrades == 2, "upgrades: " .. tostring(upgrades))
+            assert(upgradeCalls[upgrades].BlueprintId == "ueb0301",
+                "the last rung, got " .. tostring(upgradeCalls[upgrades].BlueprintId))
+            assert(table.getn(buildCalls) == 1,
+                "an upgrade never turns into a build order, calls: "
+                .. tostring(table.getn(buildCalls)))
 
             base.Blueprint = {
                 BlueprintId = "ueb0301", General = { UpgradesFrom = "ueb0201" },
                 Categories = { "FACTORY" },
             }
+            base.Built = false
             RosterTick()
             assert(JobCount(1) == 0, "the request closes on the T3 HQ")
+        """)
+
+    def test_a_running_upgrade_is_not_ordered_again(self):
+        """v52: the rung is ordered once; while it builds, the retry budget waits."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                ueb1303 = { General = { UpgradesFrom = "ueb1302" } },
+                ueb1302 = { General = { UpgradesFrom = "ueb1301" } },
+                ueb1301 = { General = {} },
+            }
+
+            local mex = makeStructure({ 15, 0, 15 }, { Bp = "ueb1303" })
+            local t2 = makeJobEngineer({ 12, 0, 12 })
+            t2.CanBuild = function(self, blueprintId) return blueprintId == "ueb1301" end
+
+            ArmyBrains[1].Structures = { mex }
+            ArmyBrains[1].Engineers = { t2 }
+            RosterTick()
+
+            mex.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            for _ = 1, 60 do
+                RosterTick()
+            end
+
+            local interim = makeStructure({ 15, 0, 15 }, { Bp = "ueb1301", Built = true, Progress = 0.4 })
+            ArmyBrains[1].Structures = { interim }
+            RosterTick()
+            interim.Built = false
+            interim.Idle = true
+            RosterTick()
+            t2.Idle = true
+            t2.Queue = {}
+            RosterTick()
+
+            assert(table.getn(upgradeCalls) == 1, "first rung")
+            local unit = upgradeCalls[1].Unit
+            assert(unit == interim)
+            assert(unit.Built == true, "the mock engine starts the upgrade")
+
+            -- Ten scans later the upgrade is still running: no second order may be
+            -- sent, and the attempts must not be burnt either.
+            for _ = 1, 10 do
+                RosterTick()
+            end
+            assert(table.getn(upgradeCalls) == 1,
+                "the same rung was ordered again: " .. tostring(table.getn(upgradeCalls)))
+            assert(JobField(1, "TierPhase") == "upgrade", "still waiting for the rung")
+
+            -- The upgrade finishes: the chain moves on by itself.
+            interim.Built = false
+            interim.Work = 1
+            interim.Blueprint = {
+                BlueprintId = "ueb1302", General = { UpgradesFrom = "ueb1301" },
+            }
+            RosterTick()
+            assert(table.getn(upgradeCalls) == 2,
+                "the next rung: " .. tostring(table.getn(upgradeCalls)))
+            assert(upgradeCalls[2].BlueprintId == "ueb1303",
+                "got " .. tostring(upgradeCalls[2].BlueprintId))
         """)
 
     def test_a_support_factory_is_never_replaced_by_a_lower_tier(self):
@@ -433,9 +503,17 @@ class TierCascadeTests(unittest.TestCase):
             RosterTick()
             RosterTick()
 
-            local calls = table.getn(buildCalls)
-            assert(calls == 2, "calls: " .. tostring(calls))
-            assert(buildCalls[calls].BlueprintId == "ueb0201")
+            local upgrades = table.getn(upgradeCalls)
+            assert(upgrades == 1, "upgrades: " .. tostring(upgrades))
+            assert(upgradeCalls[upgrades].BlueprintId == "ueb0201")
+            assert(upgradeCalls[upgrades].Unit == base)
+            assert(table.getn(buildCalls) == 1,
+                "calls: " .. tostring(table.getn(buildCalls)))
+
+            -- The T2 upgrade finished (the mock keeps a structure "under
+            -- construction" after an order, the engine swaps the blueprint).
+            base.Built = false
+            base.Work = 1
 
             -- The player is producing from the new HQ: no upgrade order may drop
             -- that production.
@@ -450,24 +528,23 @@ class TierCascadeTests(unittest.TestCase):
                 RosterTick()
             end
 
-            assert(table.getn(buildCalls) == 2,
-                "the producing factory is left alone, calls: " .. tostring(table.getn(buildCalls)))
+            assert(table.getn(upgradeCalls) == 1,
+                "the producing factory is left alone, upgrades: "
+                .. tostring(table.getn(upgradeCalls)))
             assert(jobMetrics().CascadeUpgradeWaits == 1,
                 "waits: " .. tostring(jobMetrics().CascadeUpgradeWaits))
             assert(JobCount(1) == 1, "the request is still open")
 
-            -- Production finished and an engineer that can build the T3 arrived:
-            -- the last rung is ordered at the next retry.
+            -- Production finished: the last rung is ordered on the HQ itself.
             base.Queue = {}
-            local t3 = makeJobEngineer({ 17, 0, 17 })
-            t3.CanBuild = function(self, blueprintId) return true end
-            table.insert(ArmyBrains[1].Engineers, t3)
+            base.Built = false
             for _ = 1, 20 do
                 RosterTick()
             end
-            calls = table.getn(buildCalls)
-            assert(calls == 3, "calls: " .. tostring(calls))
-            assert(buildCalls[calls].BlueprintId == "ueb0301")
+            upgrades = table.getn(upgradeCalls)
+            assert(upgrades == 2, "upgrades: " .. tostring(upgrades))
+            assert(upgradeCalls[upgrades].BlueprintId == "ueb0301",
+                "got " .. tostring(upgradeCalls[upgrades].BlueprintId))
         """)
 
     def test_a_freed_higher_tier_engineer_takes_the_walking_order(self):

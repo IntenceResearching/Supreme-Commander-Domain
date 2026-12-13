@@ -106,6 +106,10 @@ end
 repairCalls = {}
 guardCalls = {}
 buildCalls = {}
+-- v52: an in-place upgrade is ordered ON the structure itself (engine/Sim.lua
+-- IssueUpgrade), never as a build order from an engineer: FA engineers do not
+-- carry upgrade blueprints in their build menu.
+upgradeCalls = {}
 moveCalls = 0
 clearCalls = 0
 lastMovePosition = false
@@ -148,6 +152,17 @@ IssueBuildMobile = function(units, position, blueprintId, buildTable)
         BuildTable = buildTable,
     })
     return pushOrder(unit, 7, { x = position[1], z = position[3] })
+end
+
+IssueUpgrade = function(units, blueprintId)
+    local unit = units[1]
+    assert(type(units) == "table", "IssueUpgrade takes a list of structures")
+    assert(type(blueprintId) == "string", "IssueUpgrade takes a blueprint id")
+    table.insert(upgradeCalls, { Unit = unit, BlueprintId = blueprintId })
+    -- The engine turns the structure into a construction site of the new tier.
+    unit.Built = true
+    unit.Work = 0
+    return { commandType = 20, blueprintId = blueprintId }
 end
 
 IssueMove = function(units, position)
