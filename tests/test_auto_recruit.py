@@ -453,5 +453,103 @@ class AutoRecruitTests(unittest.TestCase):
         """)
 
 
+    def test_engineers_join_the_nearest_domain_instead_of_the_oldest(self):
+        lua = self.runtime()
+        lua.execute(r"""
+            -- Two hot domains: the older one on the left, the newer one on the
+            -- right. Both start empty, so neither is full when the engineers
+            -- appear (game_28259025: fifteen domains, engineers idle next to a
+            -- fresh zone while the oldest zone pulled them across the map).
+            Create({ Active = true, Polygon = {
+                { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
+            } })
+            Create({ Active = true, Polygon = {
+                { 60, 0, 60 }, { 80, 0, 60 }, { 80, 0, 80 }, { 60, 0, 80 },
+            } })
+            assert(latestStaffCount(1) == 0)
+            assert(latestStaffCount(2) == 0)
+
+            local nearB1 = makeEngineer({ EntityId = 31, Tech = 2, Position = { 65, 0, 65 } })
+            local nearB2 = makeEngineer({ EntityId = 32, Tech = 2, Position = { 66, 0, 66 } })
+            local nearB3 = makeEngineer({ EntityId = 33, Tech = 2, Position = { 67, 0, 67 } })
+            worldUnits = { nearB1, nearB2, nearB3 }
+
+            RosterTick()
+
+            -- Domain 2 is nearest to all three, so it takes all three even
+            -- though domain 1 is older and was scanned first.
+            assert(latestStaffCount(2) == 3, "nearest domain hires first")
+            assert(latestStaffCount(1) == 0, "older domain must not steal distant engineers")
+            for _, target in pairs(moveTargets) do
+                assert(math.abs(target[1] - 70) < 0.0001, "walked to the near zone")
+                assert(math.abs(target[2] - 70) < 0.0001, "walked to the near zone")
+            end
+
+            -- Once the near domain is full, the next idle engineer falls back to
+            -- the far one: nearest-first must never leave an engineer unused.
+            local nearB4 = makeEngineer({ EntityId = 34, Tech = 2, Position = { 68, 0, 68 } })
+            worldUnits = { nearB1, nearB2, nearB3, nearB4 }
+
+            RosterTick()
+
+            assert(latestStaffCount(2) == 3, "near domain stays capped at three")
+            assert(latestStaffCount(1) == 1, "far domain hires the leftover")
+            assert(table.getn(nearB4.Queue) == 1)
+            local movedToOne = false
+            for _, target in pairs(moveTargets) do
+                if math.abs(target[1] - 20) < 0.0001 and math.abs(target[2] - 20) < 0.0001 then
+                    movedToOne = true
+                end
+            end
+            assert(movedToOne, "leftover engineer walks to the far domain")
+        """)
+
+    def test_equidistant_domains_resolve_to_the_older_one(self):
+        lua = self.runtime()
+        lua.execute(r"""
+            -- Symmetric zones around one engineer: no distance can decide, so the
+            -- older domain (lower id) wins and the choice is stable across passes.
+            Create({ Active = true, Polygon = {
+                { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
+            } })
+            Create({ Active = true, Polygon = {
+                { 70, 0, 10 }, { 90, 0, 10 }, { 90, 0, 30 }, { 70, 0, 30 },
+            } })
+
+            local between = makeEngineer({ EntityId = 41, Tech = 2, Position = { 50, 0, 20 } })
+            worldUnits = { between }
+            RosterTick()
+
+            assert(latestStaffCount(1) == 1, "tie goes to the older domain")
+            assert(latestStaffCount(2) == 0)
+
+            RosterTick()
+            assert(latestStaffCount(1) == 1, "membership stays stable")
+            assert(table.getn(between.Queue) == 1, "one order only, no ping-pong")
+        """)
+
+    def test_an_engineer_inside_a_zone_is_never_deferred_away(self):
+        lua = self.runtime()
+        lua.execute(r"""
+            -- A small zone drawn inside a big older one: the engineer stands in
+            -- both. Standing inside a zone is the cheapest hire, so the scan that
+            -- already contains the engineer keeps it instead of deferring.
+            Create({ Active = true, Polygon = {
+                { 0, 0, 0 }, { 100, 0, 0 }, { 100, 0, 100 }, { 0, 0, 100 },
+            } })
+            Create({ Active = true, Polygon = {
+                { 40, 0, 40 }, { 50, 0, 40 }, { 50, 0, 50 }, { 40, 0, 50 },
+            } })
+
+            local inside = makeEngineer({ EntityId = 51, Tech = 2, Position = { 45, 0, 45 } })
+            worldUnits = { inside }
+            RosterTick()
+
+            assert(latestStaffCount(1) == 1, "the zone already holding the engineer hires it")
+            assert(latestStaffCount(2) == 0)
+            assert(table.getn(inside.Queue) == 0, "no walk order: already inside")
+        """)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

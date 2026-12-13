@@ -105,6 +105,7 @@ local function NewMemo()
         Resolve = {},             -- unit -> { [blueprintId] = { Resolved, Hops } }
         UpgradesFrom = {},        -- childBp -> { [parentBp] = boolean }
         BuilderFocus = {},        -- owner -> builder focus tables (when under construction)
+        RecruitCenters = {},      -- owner -> recruiting domains with their centres (v36)
     }
 end
 
@@ -1778,6 +1779,64 @@ local function ScoreRecruitCandidate(unit, armyFaction, domainBlueprints)
     }
 end
 
+--- v36: an engineer joins the **nearest** domain that wants staff, not the
+--- domain that happens to be scanned first. game_28259025 drew fifteen domains
+--- over half an hour; the oldest ones kept taking every free engineer, so a new
+--- zone stayed empty even with idle engineers standing next to it.
+local function CollectRecruitCenters(owner)
+    local cache = Memo ~= false and Memo.RecruitCenters or false
+    if cache then
+        local cached = cache[owner]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local list = {}
+    for _, domain in pairs(Domains) do
+        if domain.Owner == owner and IsAutoRecruitAllowed(domain) then
+            local center = GetDomainCenter(domain)
+            if center then
+                table.insert(list, { Domain = domain, X = center[1], Z = center[3] })
+            end
+        end
+    end
+
+    if cache then
+        cache[owner] = list
+    end
+
+    return list
+end
+
+local function DistanceSquared2DToPoint(position, x, z)
+    local dx = position[1] - x
+    local dz = position[3] - z
+    return dx * dx + dz * dz
+end
+
+--- True when a closer domain of the same army still has a free slot: the
+--- engineer waits for that one instead of walking to this far one.
+local function IsNearerDomainWaiting(owner, position, distSq, domainId)
+    local list = CollectRecruitCenters(owner)
+    for index = 1, table.getn(list) do
+        local entry = list[index]
+        local otherId = entry.Domain.Id
+        if otherId ~= domainId then
+            local dist = DistanceSquared2DToPoint(position, entry.X, entry.Z)
+            local closer = dist < distSq - 0.0625   -- a quarter of a metre decides
+            if not closer and dist <= distSq + 0.0625 and otherId < domainId then
+                closer = true                        -- an exact tie: the older domain wins
+            end
+            if closer and CountMembers(entry.Domain) < AutoRecruitTarget then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
 local function CheckAutoRecruitCandidate(unit, owner, domain, target)
     local freeOk, freeReason = CheckFreeUnitState(unit, owner)
     if not freeOk then
@@ -1795,10 +1854,10 @@ local function CheckAutoRecruitCandidate(unit, owner, domain, target)
 
     local distSq = DistanceSquared2D(currentPosition, target)
     if IsPointInsidePolygon(currentPosition, domain.Polygon) then
-        return true, true, distSq
+        return true, true, distSq, currentPosition
     end
 
-    return true, false, distSq
+    return true, false, distSq, currentPosition
 end
 
 local function AutoRecruitForDomain(domain)
@@ -1836,11 +1895,12 @@ local function AutoRecruitForDomain(domain)
             and domain.Members[unit] == nil
             and domain.AutoExcluded[unit] == nil
         then
-            local ok, inside, distSq = CheckAutoRecruitCandidate(unit, domain.Owner, domain, target)
+            local ok, inside, distSq, position = CheckAutoRecruitCandidate(unit, domain.Owner, domain, target)
             if ok then
                 local score = ScoreRecruitCandidate(unit, armyFaction, domainBlueprints)
                 table.insert(eligible, {
                     Unit = unit,
+                    Position = position,
                     Inside = inside == true,
                     DistSq = distSq or 0,
                     FitClass = score.FitClass,
@@ -1893,10 +1953,16 @@ local function AutoRecruitForDomain(domain)
         local entry = eligible[index]
         local unit = entry.Unit
         if EngineerDomainByUnit[unit] == nil and domain.Members[unit] == nil then
+            -- v36: do not pull an engineer across the map when a closer zone still
+            -- needs staff - unless it already stands inside this one.
+            local deferToNeighbour = entry.Inside ~= true
+                and entry.Position ~= nil
+                and IsNearerDomainWaiting(domain.Owner, entry.Position, entry.DistSq, domain.Id)
+
             -- Engineers already standing inside the domain need no navmesh
             -- query at all; moving one in needs a single bounded probe.
-            local pathOk = true
-            if not entry.Inside then
+            local pathOk = deferToNeighbour ~= true
+            if pathOk and not entry.Inside then
                 if pathProbes >= MaxPathProbesPerRecruit then
                     pathOk = false
                 else
