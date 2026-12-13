@@ -423,6 +423,168 @@ class TierCascadeTests(unittest.TestCase):
                 "got " .. tostring(upgradeCalls[2].BlueprintId))
         """)
 
+    def test_an_upgrade_that_replaces_the_unit_is_followed_not_rebuilt(self):
+        """v53: a field log had one cell take 258 build orders.
+
+        An in-place upgrade replaces the unit: the job target dies exactly when the
+        chain took a step, and the old code called that "the interim building is
+        lost" and ordered the base tier again onto a cell that was already occupied.
+        The engine ignores such an order silently, so the loop ran for the whole
+        match. The structure standing on the cell must become the new target.
+        """
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                ueb1303 = { General = { UpgradesFrom = "ueb1302" } },
+                ueb1302 = { General = { UpgradesFrom = "ueb1301" } },
+                ueb1301 = { General = {} },
+            }
+
+            local mex = makeStructure({ 15, 0, 15 }, { Bp = "ueb1303" })
+            local t2 = makeJobEngineer({ 12, 0, 12 })
+            t2.CanBuild = function(self, blueprintId) return blueprintId == "ueb1301" end
+
+            ArmyBrains[1].Structures = { mex }
+            ArmyBrains[1].Engineers = { t2 }
+            RosterTick()
+
+            mex.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            for _ = 1, 60 do
+                RosterTick()
+            end
+
+            local interim = makeStructure({ 15, 0, 15 }, { Bp = "ueb1301", Built = true, Progress = 0.4 })
+            ArmyBrains[1].Structures = { interim }
+            RosterTick()
+            interim.Built = false
+            interim.Idle = true
+            RosterTick()
+            t2.Idle = true
+            t2.Queue = {}
+            RosterTick()
+
+            assert(table.getn(upgradeCalls) == 1, "the first rung is ordered")
+            assert(table.getn(buildCalls) == 1, "one foundation order, calls: "
+                .. tostring(table.getn(buildCalls)))
+
+            -- The engine performs the upgrade: the old unit is gone and a new unit
+            -- of the next tier stands on the same cell.
+            interim.Dead = true
+            local upgraded = makeStructure({ 15, 0, 15 }, { Bp = "ueb1302", Built = false })
+            ArmyBrains[1].Structures = { upgraded }
+
+            RosterTick()   -- adoption: the standing structure becomes the target
+            RosterTick()   -- and the chain continues from it
+
+            assert(table.getn(buildCalls) == 1,
+                "no build order may be sent onto the occupied cell, calls: "
+                .. tostring(table.getn(buildCalls)))
+            assert(table.getn(upgradeCalls) == 2,
+                "upgrades: " .. tostring(table.getn(upgradeCalls)))
+            assert(upgradeCalls[2].Unit == upgraded,
+                "the new unit is the one that climbs further")
+            assert(upgradeCalls[2].BlueprintId == "ueb1303",
+                "got " .. tostring(upgradeCalls[2].BlueprintId))
+            assert(JobCount(1) == 1, "one request for the cell, not two")
+        """)
+
+    def test_no_build_order_is_sent_onto_an_occupied_cell(self):
+        """v53: the request storm was a build order the engine silently ignores."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                ueb1303 = { General = { UpgradesFrom = "ueb1302" } },
+                ueb1302 = { General = { UpgradesFrom = "ueb1301" } },
+                ueb1301 = { General = {} },
+            }
+
+            local mex = makeStructure({ 15, 0, 15 }, { Bp = "ueb1303" })
+            local t2 = makeJobEngineer({ 12, 0, 12 })
+            t2.CanBuild = function(self, blueprintId) return blueprintId == "ueb1301" end
+
+            ArmyBrains[1].Structures = { mex }
+            ArmyBrains[1].Engineers = { t2 }
+            RosterTick()
+
+            mex.Dead = true
+            -- Something the mod never tracked already stands where the rebuild was
+            -- requested (exactly the upgraded interim of the field log).
+            local squatter = makeStructure({ 15, 0, 15 }, { Bp = "ueb1302", Built = false })
+            ArmyBrains[1].Structures = { squatter }
+
+            for _ = 1, 20 do
+                RosterTick()
+            end
+
+            assert(table.getn(buildCalls) == 0,
+                "the occupied cell took a build order, calls: "
+                .. tostring(table.getn(buildCalls)))
+            -- The standing structure is taken over (as a target or as an adopted
+            -- rebuild) and the cell keeps exactly one request.
+            assert(JobCount(1) <= 1, "jobs: " .. tostring(JobCount(1)))
+        """)
+
+    def test_the_engine_decides_whether_the_building_may_become_the_next_rung(self):
+        """v53: a T1 factory must not climb into tech the army has not reached."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                ueb0303 = { General = { UpgradesFrom = "ueb0101" } },
+                ueb0301 = { General = { UpgradesFrom = "ueb0201" } },
+                ueb0201 = { General = { UpgradesFrom = "ueb0101" } },
+                ueb0101 = { General = {} },
+            }
+
+            local hq = makeStructure({ 15, 0, 15 }, { Bp = "ueb0303" })
+            local t2 = makeJobEngineer({ 12, 0, 12 })
+            t2.CanBuild = function(self, blueprintId) return blueprintId == "ueb0101" end
+
+            ArmyBrains[1].Structures = { hq }
+            ArmyBrains[1].Engineers = { t2 }
+            RosterTick()
+
+            hq.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            for _ = 1, 60 do
+                RosterTick()
+            end
+
+            local interim = makeStructure({ 15, 0, 15 }, { Bp = "ueb0101", Built = true, Progress = 0.4 })
+            -- The engine reports the build menu of this building: nothing above T1
+            -- is available yet.
+            interim.CanBuild = function(self, blueprintId) return false end
+            ArmyBrains[1].Structures = { interim }
+            RosterTick()
+            interim.Built = false
+            interim.Idle = true
+            RosterTick()
+            t2.Idle = true
+            t2.Queue = {}
+            RosterTick()
+
+            assert(table.getn(upgradeCalls) == 0,
+                "upgrades: " .. tostring(table.getn(upgradeCalls)))
+            assert(jobMetrics().CascadeTechWaits >= 1,
+                "waits: " .. tostring(jobMetrics().CascadeTechWaits))
+            assert(JobCount(1) == 1, "the request stays open")
+
+            -- The engine's own "this is the next upgrade" field overrides a false
+            -- answer, so a legal rung is never lost to a broken CanBuild.
+            interim.UpgradesTo = "ueb0303"
+            interim.CanBuild = function(self, blueprintId) return false end
+            for _ = 1, 14 do
+                RosterTick()
+            end
+            assert(table.getn(upgradeCalls) == 1,
+                "upgrades after the engine named the rung itself: "
+                .. tostring(table.getn(upgradeCalls)))
+            assert(upgradeCalls[1].BlueprintId == "ueb0303",
+                "got " .. tostring(upgradeCalls[1].BlueprintId))
+        """)
+
     def test_a_support_factory_is_never_replaced_by_a_lower_tier(self):
         """A support factory has no upgrade chain: a lower tier cannot be bridged."""
         lua = self.runtime()

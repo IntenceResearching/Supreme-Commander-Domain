@@ -635,6 +635,47 @@ class DemolitionAndQueueTests(unittest.TestCase):
             assert(JobCount() == 0, "jobs: " .. tostring(JobCount()))
         """)
 
+    def test_the_dispatcher_observer_survives_another_mod_hook(self):
+        """v53: game_28266541.log had 3 self-destructs and not one recorded intent.
+
+        FAF dispatches callbacks through the global DoCallback; the mod that hooks
+        /lua/simcallbacks.lua after us can drop our wrapper from the Callbacks
+        table invisibly. The observer sits on the dispatcher and is re-asserted on
+        every scan pass, so the intent is still recorded.
+        """
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            dispatcherCalls = {}
+            DoCallback = function(name, data, units)
+                table.insert(dispatcherCalls, name)
+            end
+
+            tower = makeStructure({ 15, 0, 15 }, {})
+            ArmyBrains[1].Structures = { tower }
+            RosterTick()                     -- installs the observer
+
+            -- Another mod rewrote the dispatcher after us (this is what the
+            -- platoonsquadgenerator hook can do to the Callbacks table).
+            local theirs = DoCallback
+            DoCallback = function(name, data, units)
+                return theirs(name, data, units)
+            end
+
+            RosterTick()                     -- our observer is put back on top
+            DoCallback("ToggleSelfDestruct", { owner = 1 }, { tower })
+            assert(table.getn(dispatcherCalls) == 1, "the chain is not broken")
+
+            tower.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+
+            assert(jobMetrics().OwnerDemolitions == 1,
+                "demolitions: " .. tostring(jobMetrics().OwnerDemolitions))
+            assert(jobMetrics().RebuildCreated == 0,
+                "created: " .. tostring(jobMetrics().RebuildCreated))
+            assert(table.getn(buildCalls) == 0)
+        """)
+
     def test_a_full_health_loss_without_a_record_is_still_rebuilt(self):
         """v52: the new diagnostic must not turn every one-shot kill into a demolition."""
         lua = self.runtime()
@@ -665,7 +706,13 @@ class DemolitionAndQueueTests(unittest.TestCase):
         self.assertIn("AddUnitCallback", source)
         # E5 detection is deliberately redundant: intent by entity, intent by
         # cell, and the engine's own self-destruct flag.
-        self.assertIn("local demolitionReason = Approval.Consume(rec.EntityId)", source)
+        self.assertIn("local demolitionReason = Approval.Consume(demolitionId)", source)
+        # v53: the entity id of the snapshot record can be missing, so the unit
+        # object itself is asked, and the dispatcher observer is re-asserted on
+        # every pass (another mod hooks the same SimCallbacks file).
+        self.assertIn("demolitionId = Approval.Key(rec.Unit)", source)
+        self.assertIn("Approval.EnsureSelfDestructObserver()", source)
+        self.assertIn('callbackName == "ToggleSelfDestruct"', source)
         self.assertIn("demolitionReason = Approval.CheckPosition(position)", source)
         self.assertIn("ScanMemory.IsSelfDestructing(unit)", source)
         self.assertIn("ScanMemory.DropPendingRebuild(domain, position)", source)
