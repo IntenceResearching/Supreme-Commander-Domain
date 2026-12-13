@@ -1800,8 +1800,17 @@ local Park = {
     RadiusSq = 400,        -- 20 m: inside the dome (or near the centre) already counts
                            -- as parked, so nobody is nudged a few metres and then
                            -- misses a job that appears while it walks
-    RingRadius = 12,       -- parking ring radius around a shield generator
-    PerShield = 6,         -- parking slots on one shield before the centre takes over
+    ClumpSq = 25,          -- 5 m: two engineers closer than this are shoulder to
+                           -- shoulder and one of them may step to its own slot
+    RingRadius = 12,       -- first parking ring around a shield generator (12 m)
+    RingStep = 7,          -- next rings grow by this, so slots never collide
+    RingSlots = 6,         -- slots per ring: 12 m apart on the first ring
+    CentreRadius = 10,     -- the domain centre is a ring as well, not a single dot
+    CentreStep = 7,
+    CentreSlots = 6,
+    MaxRing = 3,           -- rings per site before slots start sharing (rare)
+    IdlePassesBeforePark = 2,  -- two job-free passes (~10 s) before anyone is parked:
+                               -- walking costs availability, so parking waits
     RechargeRatio = 0.9,   -- domes below 90% get idle engineers
     FullRatio = 0.99,      -- a dome at 99% is done
 }
@@ -2991,46 +3000,90 @@ function Park.Ranks(domain)
     return ranks
 end
 
+--- One parking slot on a ring around `center`: slot 0..RingSlots-1 sit on the
+--- first ring, the next slots open the next ring out, so two engineers never
+--- share a coordinate and neighbours keep ~12 m between them. `seed` turns the
+--- whole ring (a different shield, a different centre) so neighbouring sites do
+--- not line up. A slot that would fall outside the domain walks in towards the
+--- site and finally lands on it: a fortress wall inside the zone is normal, a
+--- parking spot in the mud outside it is not.
+function Park.RingSpot(domain, center, slot, seed)
+    if not center then
+        return false
+    end
+
+    local slots = Park.RingSlots
+    local ring = math.floor(slot / slots)
+    if ring >= Park.MaxRing then
+        ring = Park.MaxRing - 1        -- beyond this slots share the outer ring
+    end
+    local angle = math.mod(slot, slots) * (2 * math.pi / slots)
+        + math.mod(seed or 0, 7) * 0.7
+    local radius = Park.RingRadius + ring * Park.RingStep
+    local cosA = math.cos(angle)
+    local sinA = math.sin(angle)
+
+    local point = {
+        center[1] + cosA * radius,
+        center[2],
+        center[3] + sinA * radius,
+    }
+    if IsPointInsidePolygon(point, domain.Polygon) then
+        return point
+    end
+
+    point[1] = center[1] + cosA * (radius * 0.5)
+    point[3] = center[3] + sinA * (radius * 0.5)
+    if IsPointInsidePolygon(point, domain.Polygon) then
+        return point
+    end
+
+    return { center[1], center[2], center[3] }
+end
+
 --- The safe spot of one member: a slot on the ring of a shield generator (the
 --- roster is dealt round-robin over the shields, so 15 engineers spread over all
---- of them instead of stacking on one), the generator itself when the ring spot
---- falls outside the domain, or the domain centre when no shield is parked on.
+--- of them instead of stacking on one) or a slot on the ring of the domain
+--- centre when there is no shield. Nieces neither point is ever shared.
 function Park.Spot(domain, unit)
     local center = GetDomainCenter(domain)
-    local shields = Park.Shields(domain)
-    local count = table.getn(shields)
-    if count == 0 or not center then
-        return center
+    if not center then
+        return false
     end
 
     local ranks = Park.Ranks(domain)
     local rank = ranks[unit]
     if not rank then
-        return center
+        return { center[1], center[2], center[3] }
+    end
+
+    local shields = Park.Shields(domain)
+    local count = table.getn(shields)
+    if count == 0 then
+        local slot = rank - 1
+        local centreSlots = Park.CentreSlots
+        local ring = math.floor(slot / centreSlots)
+        if ring >= Park.MaxRing then
+            ring = Park.MaxRing - 1
+        end
+        local angle = math.mod(slot, centreSlots) * (2 * math.pi / centreSlots)
+        local radius = Park.CentreRadius + ring * Park.CentreStep
+        local spot = {
+            center[1] + math.cos(angle) * radius,
+            center[2],
+            center[3] + math.sin(angle) * radius,
+        }
+        if IsPointInsidePolygon(spot, domain.Polygon) then
+            return spot
+        end
+        return { center[1], center[2], center[3] }
     end
 
     local which = math.mod(rank - 1, count) + 1
     local slot = math.floor((rank - 1) / count)
-    if slot >= Park.PerShield then
-        return center      -- more engineers than ring slots: the centre takes them
-    end
+    local shield = shields[which]
 
-    local pos = shields[which].Pos
-    if slot == 0 then
-        return { pos[1], pos[2], pos[3] }
-    end
-
-    local angle = (slot - 1) * (2 * math.pi / (Park.PerShield - 1))
-    local spot = {
-        pos[1] + math.cos(angle) * Park.RingRadius,
-        pos[2],
-        pos[3] + math.sin(angle) * Park.RingRadius,
-    }
-    if not IsPointInsidePolygon(spot, domain.Polygon) then
-        return { pos[1], pos[2], pos[3] }
-    end
-
-    return spot
+    return Park.RingSpot(domain, shield.Pos, slot, shield.Unit.EntityId or 0)
 end
 
 function Park.SpotFor(domain, unit)
@@ -3041,11 +3094,68 @@ function Park.SpotFor(domain, unit)
     return Park.Spot(domain, unit)
 end
 
+--- True when the domain still owns a real job (repair / rebuild / assist).
+--- Shield recharges are free-time work, so they do not count as "busy".
+function Park.HasRealJobs(domain)
+    local jobs = domain.Jobs
+    if type(jobs) ~= "table" then
+        return false
+    end
+
+    for _, job in pairs(jobs) do
+        if not job.ShieldRecharge then
+            return true
+        end
+    end
+
+    return false
+end
+
+--- True when real work still waits for a free engineer. Then nobody is sent to
+--- a parking slot: a walk would only cost availability, and the job engine gets
+--- the man right now.
+function Park.NeedsWorkers(domain)
+    -- Reads domain.Jobs directly: DomainJobs() is declared further down the file
+    -- (next to the job engine) and is not in scope here.
+    local jobs = domain.Jobs
+    if type(jobs) ~= "table" then
+        return false
+    end
+
+    for _, job in pairs(jobs) do
+        if not job.ShieldRecharge and (job.WorkerCount or 0) < RecruitWorkRoom(job) then
+            return true
+        end
+    end
+
+    return false
+end
+
 --- Walk every idle member to its spot. Busy units are left alone: a released
 --- engineer still carries a tracked move, and TryIssueDomainMove refuses that by
 --- itself, so no extra order can ever overwrite a player command.
+---
+--- v39: a member that already stands inside the parking area is not sent
+--- anywhere - unless a neighbour is shoulder to shoulder with it (closer than
+--- ClumpSq) and its own slot is further away than that. Then it steps aside to
+--- its slot, so ten engineers waiting in the centre of a zone without shields do
+--- not end up in one pile on the same coordinate.
 function Park.Tick(domain)
     if not CanWorkDomain(domain) then
+        return 0
+    end
+
+    -- Parking only happens in real free time: a domain with a job in flight, or
+    -- with work still waiting for an engineer, keeps everybody where they are.
+    -- The two-pass delay also stops a freshly hired engineer from being sent for
+    -- a walk one tick before a job appears - walking costs availability.
+    if Park.HasRealJobs(domain) or Park.NeedsWorkers(domain) then
+        domain.ParkIdlePasses = 0
+        return 0
+    end
+
+    domain.ParkIdlePasses = (domain.ParkIdlePasses or 0) + 1
+    if domain.ParkIdlePasses < Park.IdlePassesBeforePark then
         return 0
     end
 
@@ -3054,17 +3164,33 @@ function Park.Tick(domain)
         return 0
     end
 
+    local positions = {}
+    for index = 1, ranks.Count do
+        positions[index] = ReadUnitPosition(ranks.Order[index])
+    end
+
     local moved = 0
     for index = 1, ranks.Count do
         local unit = ranks.Order[index]
         if JobByUnit[unit] == nil then
+            local pos = positions[index]
             local spot = Park.Spot(domain, unit)
-            if spot then
-                local pos = ReadUnitPosition(unit)
-                if pos and DistanceSquared2D(pos, spot) > Park.RadiusSq then
-                    if TryIssueDomainMove(domain, unit, spot) then
-                        moved = moved + 1
+            if spot and pos then
+                local toSpot = DistanceSquared2D(pos, spot)
+                local go = toSpot > Park.RadiusSq
+                if not go and toSpot > Park.ClumpSq then
+                    for other = 1, ranks.Count do
+                        if other ~= index and positions[other] ~= false
+                            and DistanceSquared2D(pos, positions[other]) < Park.ClumpSq
+                        then
+                            go = true
+                            break
+                        end
                     end
+                end
+
+                if go and TryIssueDomainMove(domain, unit, spot) then
+                    moved = moved + 1
                 end
             end
         end

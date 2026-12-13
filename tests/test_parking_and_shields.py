@@ -140,8 +140,9 @@ class ParkingAndShieldTests(unittest.TestCase):
 
             assert(jobMetrics().ShieldRecharged == 1)
             assert(table.getn(GetJobsSnapshot().Domains["1"].Jobs) == 0, "no job left behind")
-            assert(lastMovePosition[1] == 30 and lastMovePosition[3] == 30,
-                "the freed engineer parks on its shield")
+            local dx = lastMovePosition[1] - 30
+            local dz = lastMovePosition[3] - 30
+            assert(math.sqrt(dx * dx + dz * dz) < 20, "the freed engineer parks on its shield ring")
         """)
 
     def test_shield_recharge_waits_while_anything_is_broken(self):
@@ -193,20 +194,156 @@ class ParkingAndShieldTests(unittest.TestCase):
             assert(table.getn(repairCalls) == 0)
         """)
 
-    def test_without_shields_the_centre_is_the_parking_lot(self):
+    def test_without_shields_the_centre_ring_is_the_parking_lot(self):
         lua = self.runtime()
         lua.execute(BIG_RECT + r"""
             local engineer = makeJobEngineer({ 14, 0, 14 })
             ArmyBrains[1].Engineers = { engineer }
 
+            -- Parking waits for two job-free passes (v39): walking costs
+            -- availability, so nobody is sent for a stroll the moment they exist.
+            RosterTick()
             RosterTick()
 
             local parking = GetParkingSnapshot().Domains["1"]
             assert(parking.Shields == 0)
             assert(table.getn(parking.Members) == 1)
-            assert(parking.Members[1].Spot[1] == 30 and parking.Members[1].Spot[3] == 30,
-                "no shield: the domain centre is the safe spot")
-            assert(lastMovePosition[1] == 30 and lastMovePosition[3] == 30)
+            local spot = parking.Members[1].Spot
+            local dx = spot[1] - 30
+            local dz = spot[3] - 30
+            local dist = math.sqrt(dx * dx + dz * dz)
+            assert(dist > 1 and dist < 13, "no shield: a slot on the centre ring")
+            assert(lastMovePosition[1] == spot[1] and lastMovePosition[3] == spot[3])
+        """)
+
+
+    def test_no_two_members_share_a_parking_coordinate(self):
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            -- One shield, six staffed engineers: six distinct slots on its rings,
+            -- never the same point twice and never a pile on the generator.
+            local shield = makeStructure({ 30, 0, 30 }, { Shield = true, ShieldRatio = 1 })
+            ArmyBrains[1].Structures = { shield }
+
+            local engineers = {}
+            for index = 1, 6 do
+                table.insert(engineers, makeJobEngineer({ 28 + index, 0, 28 }))
+            end
+            ArmyBrains[1].Engineers = engineers
+
+            local function validator(selection)
+                return selection
+            end
+            for _, engineer in pairs(engineers) do
+                AssignSelectionToDomain({ Position = { 30, 0, 30 } }, { engineer }, validator)
+            end
+
+            RosterTick()
+
+            local members = GetParkingSnapshot().Domains["1"].Members
+            assert(table.getn(members) == 6)
+            for a = 1, 6 do
+                local spot = members[a].Spot
+                local distToShield = math.sqrt((spot[1] - 30) * (spot[1] - 30)
+                    + (spot[3] - 30) * (spot[3] - 30))
+                assert(distToShield > 1, "nobody stands on the generator itself")
+                assert(distToShield < 30, "slots stay on the shield rings")
+                for b = a + 1, 6 do
+                    local other = members[b].Spot
+                    local dx = spot[1] - other[1]
+                    local dz = spot[3] - other[3]
+                    assert(math.sqrt(dx * dx + dz * dz) > 4,
+                        "two engineers never share a coordinate")
+                end
+            end
+        """)
+
+    def test_the_centre_parking_lot_is_a_ring_not_one_point(self):
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            -- No shields at all: the centre itself is a ring of slots, so a big
+            -- staff does not end up in one pile on the middle of the zone.
+            local engineers = {}
+            for index = 1, 6 do
+                table.insert(engineers, makeJobEngineer({ 30 + index, 0, 30 }))
+            end
+            ArmyBrains[1].Engineers = engineers
+
+            local function validator(selection)
+                return selection
+            end
+            for _, engineer in pairs(engineers) do
+                AssignSelectionToDomain({ Position = { 30, 0, 30 } }, { engineer }, validator)
+            end
+
+            RosterTick()
+
+            local members = GetParkingSnapshot().Domains["1"].Members
+            assert(table.getn(members) == 6)
+            for a = 1, 6 do
+                local spot = members[a].Spot
+                local dist = math.sqrt((spot[1] - 30) * (spot[1] - 30)
+                    + (spot[3] - 30) * (spot[3] - 30))
+                assert(dist > 1, "not the exact centre point")
+                assert(dist < 20, "still inside the zone centre area")
+                for b = a + 1, 6 do
+                    local other = members[b].Spot
+                    local dx = spot[1] - other[1]
+                    local dz = spot[3] - other[3]
+                    assert(math.sqrt(dx * dx + dz * dz) > 4,
+                        "the centre ring keeps engineers apart")
+                end
+            end
+        """)
+
+    def test_shoulder_to_shoulder_engineers_step_apart(self):
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            -- Two engineers were staffed onto the same click point and stand in
+            -- one spot. In free time each walks to its own slot.
+            local e1 = makeJobEngineer({ 30, 0, 30 })
+            local e2 = makeJobEngineer({ 30, 0, 30 })
+            ArmyBrains[1].Engineers = { e1, e2 }
+
+            local function validator(selection)
+                return selection
+            end
+            AssignSelectionToDomain({ Position = { 30, 0, 30 } }, { e1 }, validator)
+            AssignSelectionToDomain({ Position = { 30, 0, 30 } }, { e2 }, validator)
+
+            -- The staff moves (to the click point) are done, both stand still.
+            e1.Queue = {}
+            e1.Idle = true
+            e2.Queue = {}
+            e2.Idle = true
+            local movesBefore = moveCalls
+
+            RosterTick()
+            RosterTick()
+
+            assert(moveCalls == movesBefore + 2, "both clumped engineers step aside")
+
+            local members = GetParkingSnapshot().Domains["1"].Members
+            local s1 = members[1].Spot
+            local s2 = members[2].Spot
+            local spotGap = math.sqrt((s1[1] - s2[1]) * (s1[1] - s2[1])
+                + (s1[3] - s2[3]) * (s1[3] - s2[3]))
+            assert(spotGap > 4, "their slots are not the same coordinate")
+        """)
+
+    def test_a_lone_member_is_not_nudged(self):
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            -- One engineer, already inside the parking area: no walk, because a
+            -- pointless stroll would cost it the next job.
+            local engineer = makeJobEngineer({ 33, 0, 30 })
+            ArmyBrains[1].Engineers = { engineer }
+
+            RosterTick()
+            RosterTick()
+            RosterTick()
+
+            assert(moveCalls == 0, "a lone parked engineer is left alone")
         """)
 
 

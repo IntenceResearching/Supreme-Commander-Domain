@@ -330,8 +330,10 @@ class DomainJobsTests(unittest.TestCase):
             assert(metrics.Released == 1)
             assert(clearCalls == 1, "the owned repair order was cleared")
             assert(moveCalls == 1, "worker walked home")
-            assert(lastMovePosition[1] == 20 and lastMovePosition[3] == 20,
-                "home is the domain centre")
+            local homeX = lastMovePosition[1] - 20
+            local homeZ = lastMovePosition[3] - 20
+            assert(math.sqrt(homeX * homeX + homeZ * homeZ) < 13,
+                "home is a parking slot on the domain centre ring")
             assert(table.getn(engineer.Queue) == 1)
             assert(engineer.Queue[1].commandType == 2)
 
