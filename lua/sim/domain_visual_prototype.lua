@@ -5431,9 +5431,23 @@ function Cascade.TryPreemptTier(domain, job)
         return false
     end
 
-    -- How good is what is walking right now?
+    -- How good is what is walking right now - and has it started? The structure
+    -- snapshot lags one scan, so the unit state is the authority here: an engineer
+    -- that is Building has already put something on the cell, and a better engineer
+    -- could only replace it by reclaiming that foundation first. That is never done
+    -- behind the player's back: the placed building is finished, and the tier is
+    -- reached by the upgrade chain afterwards.
     local currentTier = 0
     for unit in pairs(job.Workers) do
+        if IsEngineFunction(unit.IsUnitState) then
+            local stateRead, started = pcall(function()
+                return unit:IsUnitState("Building") or unit:IsUnitState("Repairing")
+            end)
+            if stateRead and started then
+                return false
+            end
+        end
+
         local tier = ParseTechTier(unit) or 0
         if tier > currentTier then
             currentTier = tier
