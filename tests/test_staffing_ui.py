@@ -425,7 +425,9 @@ class StaffingUiTests(unittest.TestCase):
             assert(Buttons[3].label.text == "Delete")
             assert(Buttons[4].label.text == "View: all")
             assert(Buttons[5].label.text == "Change Activity")
-            assert(Buttons[6].label.text == "Lang: EN")
+            -- v43: the panel follows the game language until pinned, and the
+            -- label says "(auto)" while it is simply following.
+            assert(Buttons[6].label.text == "Lang: EN (auto)")
 
             local window = Windows[1]
             -- v41: the caption fits the folded 166 px column; the stock title
@@ -1380,7 +1382,7 @@ class StaffingUiTests(unittest.TestCase):
 
             -- English is the source language and stays available.
             assert(Buttons[1].label.text == "Create Domain (draw)")
-            assert(Buttons[6].label.text == "Lang: EN")
+            assert(Buttons[6].label.text == "Lang: EN (auto)")
             assert(string.sub(Texts[1].text, 1, 9) == "1 domains")
 
             prototype.ToggleLanguageMode()
@@ -1398,10 +1400,12 @@ class StaffingUiTests(unittest.TestCase):
                 "jobs line follows, got " .. tostring(Texts[2].text))
             assert(storedPreferences["supreme_commander_domain_language"] == "ru")
 
-            -- Back to English, and the preference follows.
+            -- Second press goes back to following the game, and that is what is
+            -- remembered: the game language (English in this mock).
             prototype.ToggleLanguageMode()
             assert(Buttons[1].label.text == "Create Domain (draw)")
-            assert(storedPreferences["supreme_commander_domain_language"] == "en")
+            assert(Buttons[6].label.text == "Lang: EN (auto)")
+            assert(storedPreferences["supreme_commander_domain_language"] == "auto")
         """)
 
     def test_the_language_button_starts_in_the_stored_language(self):
@@ -1660,6 +1664,99 @@ class StaffingUiTests(unittest.TestCase):
             prototype.SetOverlayHidden(true)
             assert(prototype.Tooltip.Shown == false)
             prototype.SetOverlayHidden(false)
+        """)
+
+
+    def test_the_panel_speaks_the_language_the_game_is_set_to(self):
+        """v43: a Russian game gets a Russian panel with nothing to press."""
+        cases = (
+            ("ru", "ru", "Язык: RU (авто)", "Создать домен", "1 доменов"),
+            ("us", "en", "Lang: EN (auto)", "Create Domain (draw)", "1 domains"),
+            # Languages without a translation here fall back to English.
+            ("de", "en", "Lang: EN (auto)", "Create Domain (draw)", "1 domains"),
+        )
+        for game_language, expected, label, first_button, summary in cases:
+            lua = self.runtime(
+                "CreateButtons = CreateButtons, ProcessSync = ProcessSync",
+                prelude='__language = "{}"'.format(game_language)
+            )
+            lua.execute(r"""
+                __active_mods = {
+                    { uid = "supreme_commander_domain_43", location = "/mock-mod" },
+                }
+                local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
+                prototype.ProcessSync({
+                    { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 1 } },
+                })
+                prototype.CreateButtons({})
+                assert(Buttons[1].label.text == "%s",
+                    "button, got " .. tostring(Buttons[1].label.text))
+                assert(Buttons[6].label.text == "%s",
+                    "language button, got " .. tostring(Buttons[6].label.text))
+                assert(string.find(Texts[1].text, "%s", 1, true) ~= nil,
+                    "summary, got " .. tostring(Texts[1].text))
+                -- Nothing was written: following the game is not a choice of the
+                -- player, so the preference stays empty until the button is used.
+                assert(storedPreferences["supreme_commander_domain_language"] == nil)
+            """ % (first_button, label, summary))
+
+    def test_a_pinned_language_wins_over_the_game_language(self):
+        """The button is an override: the stored choice beats the game setting."""
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ToggleLanguageMode = ToggleLanguageMode",
+            prelude='__language = "ru"\n'
+                    'storedPreferences["supreme_commander_domain_language"] = "en"'
+        )
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_43", location = "/mock-mod" },
+            }
+            prototype.CreateButtons({})
+            assert(Buttons[1].label.text == "Create Domain (draw)")
+            -- Pinned, so no "(auto)" marker: the panel is not following the game.
+            assert(Buttons[6].label.text == "Lang: EN",
+                "label, got " .. tostring(Buttons[6].label.text))
+
+            -- One press drops the pin and follows the game again (Russian
+            -- here); the next one pins the other language (English).
+            prototype.ToggleLanguageMode()
+            assert(Buttons[6].label.text == "Язык: RU (авто)",
+                "after one press, got " .. tostring(Buttons[6].label.text))
+            assert(storedPreferences["supreme_commander_domain_language"] == "auto")
+
+            prototype.ToggleLanguageMode()
+            assert(Buttons[6].label.text == "Lang: EN",
+                "after two presses, got " .. tostring(Buttons[6].label.text))
+            assert(storedPreferences["supreme_commander_domain_language"] == "en")
+        """)
+
+    def test_the_panel_still_works_without_language_information(self):
+        """No __language, no preference API: English, no crash."""
+        for prelude in ('storedPreferences = false', '__language = nil'):
+            lua = self.runtime("CreateButtons = CreateButtons", prelude=prelude)
+            lua.execute(r"""
+                __active_mods = {
+                    { uid = "supreme_commander_domain_43", location = "/mock-mod" },
+                }
+                prototype.CreateButtons({})
+                assert(Buttons[1].label.text == "Create Domain (draw)")
+                assert(Buttons[6].label.text == "Lang: EN (auto)")
+            """)
+
+    def test_the_game_language_is_read_from_the_options_when_absent(self):
+        """__language missing: the stored game option is used instead."""
+        lua = self.runtime("CreateButtons = CreateButtons")
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_43", location = "/mock-mod" },
+            }
+            -- Only the client preference knows the game language here.
+            storedPreferences["options_overrides.language"] = "ru"
+            DomainLocaleModule.Initialise()
+            prototype.CreateButtons({})
+            assert(Buttons[1].label.text == "Создать домен",
+                "button, got " .. tostring(Buttons[1].label.text))
+            assert(Buttons[6].label.text == "Язык: RU (авто)")
         """)
 
 
