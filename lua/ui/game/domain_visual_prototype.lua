@@ -13,6 +13,71 @@ local WorldMesh = import("/lua/ui/controls/worldmesh.lua").WorldMesh
 local CommandMeshResources = import("/lua/ui/game/commandmeshes.lua").commandMeshResources
 local WorldViewManager = import("/lua/ui/game/worldview.lua")
 
+-- v41: the panel speaks English and Russian. The strings live in a separate
+-- module next to this file (lua/ui/game/domain_locale.lua); it is found through
+-- the active mod list, because the mod folder is named after the release uid
+-- and changes with every Vault update. A missing module is not an error: the
+-- English defaults below keep the panel usable.
+local LocaleModule = false
+local function LoadDomainLocale(force)
+    if LocaleModule then
+        return LocaleModule
+    end
+    if not force then
+        return LocaleModule
+    end
+
+    local ok, mods = pcall(function()
+        return __active_mods
+    end)
+    if ok and type(mods) == "table" then
+        for _, activeMod in pairs(mods) do
+            local uid = string.lower(tostring(activeMod.uid or ""))
+            -- FA runs Lua 5.0: no # length operator (use string.len).
+            if uid:sub(1, string.len("supreme_commander_domain")) == "supreme_commander_domain" then
+                local loaded, module = pcall(
+                    import,
+                    tostring(activeMod.location) .. "/lua/ui/game/domain_locale.lua"
+                )
+                if loaded and type(module) == "table" and type(module.Text) == "function" then
+                    LocaleModule = module
+                    return LocaleModule
+                end
+            end
+        end
+    end
+
+    return LocaleModule
+end
+
+-- English fallback, used only when the locale module cannot be loaded. It is a
+-- copy of the English table on purpose: a broken install shows readable English
+-- labels instead of raw keys or empty buttons.
+local DefaultStrings = {
+    title = "SC Domains",
+    draw = "Create Domain (draw)",
+    appoint = "Appoint Engineers",
+    remove = "Delete",
+    view = "View: %s",
+    activity = "Change Activity",
+    language = "Lang: %s",
+    viewAll = "all",
+    viewNone = "none",
+    viewHover = "cursor",
+    viewOwn = "own",
+    viewOwnHover = "own cursor",
+    summary = "%d domains | %d eng | rep %d reb %d | unbuilt %d",
+    unstaffed = " | %d unstaffed",
+    above = " | %d above",
+    below = " | +%d below",
+    empty = "no domains yet - press Create Domain, then drag two corners",
+    row = "#%d  eng %d  rep %d  reb %d  unbuilt %d  wrk %d/%d",
+    queued = " queued %d",
+    owner = "[%d] ",
+    noScan = "no scan data yet",
+    jobs = "jobs %d | done %d | rejects %d | errors %d",
+}
+
 local RectangleVertexCount = 4
 local MinimumRectangleSideLength = 1
 local MinimumRectangleArea = 16
@@ -74,10 +139,19 @@ local PanelWheelStep = 3          -- rows per mouse wheel notch
 local PanelWheelNotchLimit = 4    -- one event never scrolls more than this
 local WheelNotchRotation = 120    -- FAF reports one notch as +/-120
 local DomainState = {}       -- domain id -> merged upsert/staff/jobs state
-local JobsSummaryText = "no scan data yet"
+-- Empty means "the first jobs snapshot has not arrived yet"; the panel then
+-- shows the localized placeholder (see RenderPanel). The numbers are kept, not
+-- the formatted line, so switching the language re-formats the line too.
+local JobsSummaryArgs = false
 local DrawButton = false
 local DeleteButton = false
 local ViewButton = false
+local StaffButton = false
+local ActivityButton = false
+local LanguageButton = false
+-- Remembered expanded width: folding shrinks the window down to the button
+-- column, unfolding restores what the player had (v41).
+local PanelExpandedWidth = false
 local FrameDriver = false
 local AnimationClock = 0
 local AnimationFrame = 0
@@ -105,18 +179,33 @@ local PanelDefaultBottom = 464
 local PanelRowHeight = 15
 local PanelRowFontSize = 11
 local PanelRowLimit = 32
--- Folded height: room for the title bar, the two totals lines and the three
--- buttons, so a folded panel is still a usable block instead of two stray lines.
-local PanelCollapsedHeight = 120
-local PanelMinimumHeight = 150
-local PanelButtonWidth = 112
-local PanelButtonHeight = 26
-local PanelButtonGap = 6
-local PanelMinimumWidth = 600
--- Window height spent on the title bar and frame, and on the two header lines
--- plus the button row: the remainder is the space the domain rows may use.
+-- v41 layout: the action buttons stand in one vertical column at the left edge
+-- of the panel and the domain list fills the column on the right, so a long
+-- button name gets a wide button instead of squeezing six names into one row.
+-- Every text control is clipped to its column (see the text fitting helpers).
+local PanelLayout = {
+    ButtonWidth = 150,      -- wide enough for "Create Domain (draw)"
+    ButtonHeight = 26,
+    ButtonGap = 6,
+    ButtonFontSize = 11,    -- label size; shrinks down to ButtonMinFontSize
+    ButtonMinFontSize = 8,
+    ButtonCount = 6,        -- draw, appoint, delete, view, activity, language
+    Padding = 8,            -- inner margin of the panel on every side
+    ListGap = 10,           -- gap between the button column and the list
+    ListMinWidth = 300,     -- the list never gets narrower than this
+    RowsTop = 2 * PanelRowHeight + 8,   -- two header lines above the rows
+}
+-- Folded panel: only the button column, so a collapsed panel is a clean vertical
+-- bar instead of an empty box.
+local PanelCollapsedWidth = PanelLayout.Padding * 2 + PanelLayout.ButtonWidth
+local PanelCollapsedHeight = PanelLayout.Padding * 2
+    + PanelLayout.ButtonCount * PanelLayout.ButtonHeight
+    + (PanelLayout.ButtonCount - 1) * PanelLayout.ButtonGap
+local PanelMinimumHeight = PanelCollapsedHeight
+local PanelMinimumWidth = PanelCollapsedWidth + PanelLayout.ListGap + PanelLayout.ListMinWidth
+-- Window height spent on the title bar and frame: the remainder is split
+-- between the two header lines and the domain rows.
 local PanelWindowChrome = 40
-local PanelRowsOverhead = PanelButtonHeight + 28
 
 -- v21 view modes: which domains are drawn in the world at all. v28 adds the
 -- two "own" modes, so one button now walks five states in this order:
@@ -127,13 +216,13 @@ local PanelRowsOverhead = PanelButtonHeight + 28
 --   "ownHover" - the same filter, but only the own zone under the cursor
 local ViewModePreferenceId = "supreme_commander_domain_view"
 local ViewModeOrder = { "all", "none", "hover", "own", "ownHover" }
--- Labels stay short: the button is 100 px wide.
+-- Locale keys, not literals: the label follows the panel language.
 local ViewModeLabels = {
-    all = "all",
-    none = "none",
-    hover = "cursor",
-    own = "own",
-    ownHover = "own cursor",
+    all = "viewAll",
+    none = "viewNone",
+    hover = "viewHover",
+    own = "viewOwn",
+    ownHover = "viewOwnHover",
 }
 local ViewMode = "all"
 local PanelColorNormal = "ffe3e3e3"
@@ -142,16 +231,253 @@ local PanelColorWarn = "ffffd479"
 local PanelColorAlarm = "ffff8a7a"
 -- Our own backdrop: the stock window frame comes from skinnable textures, and
 -- with some UI mods they are almost invisible, which left the panel as floating
--- text without edges. A solid 1px frame plus a 90% dark fill always reads as a
--- panel, and the fill keeps it "slightly" translucent instead of see-through.
-local PanelFrameColor = "ff5e7c8c"
-local PanelBackdropColor = "e60b0f12"
+-- text without edges. A thin cold frame plus a dark wash always reads as a
+-- panel. v41 makes the wash genuinely semi-transparent (about 45%): the map
+-- stays visible under the panel, but rows keep enough contrast to be read.
+local PanelFrameColor = "cc5e7c8c"
+local PanelBackdropColor = "730b0f12"
+local PanelWindowAlpha = 0.6
+-- A lit plate drawn over the active toggle button: the stock Button only knows
+-- up/down/over/disabled textures, so "this mode is on" is shown by an overlay
+-- that glows in the option colour plus a brighter label.
+local PanelGlowColor = "66ffd479"
+local PanelGlowTextColor = "fff6f0c8"
+
+--- Panel text lookup. Everything the player reads goes through here, so a
+--- language switch only has to refresh the labels.
+local function LocaleText(key)
+    local module = LocaleModule
+    if not module then
+        module = LoadDomainLocale(true)
+    end
+
+    if type(module) == "table" and type(module.Text) == "function" then
+        local ok, text = pcall(function()
+            return module.Text(key)
+        end)
+        if ok and type(text) == "string" and string.len(text) > 0 then
+            return text
+        end
+    end
+
+    local fallback = DefaultStrings[key]
+    if type(fallback) == "string" then
+        return fallback
+    end
+
+    return key
+end
+
+local function LocaleLanguageLabel()
+    local module = LocaleModule
+    if type(module) == "table" and type(module.Label) == "function" then
+        local ok, label = pcall(function()
+            return module.Label()
+        end)
+        if ok and type(label) == "string" then
+            return label
+        end
+    end
+
+    return "EN"
+end
+
+local function LocaleSupportedLanguages()
+    local module = LocaleModule
+    if type(module) == "table" and type(module.Languages) == "table" and table.getn(module.Languages) > 0 then
+        return module.Languages
+    end
+
+    return { "en" }
+end
+
+--- Cycles the panel language and remembers the choice. Returns the language.
+function CyclePanelLanguage()
+    local module = LocaleModule
+    if type(module) == "table" and type(module.Cycle) == "function" then
+        local ok, language = pcall(function()
+            return module.Cycle()
+        end)
+        if ok and type(language) == "string" then
+            return language
+        end
+    end
+
+    return "en"
+end
 
 local function IsFiniteNumber(value)
     return type(value) == "number"
         and value == value
         and value >= -MaximumFiniteInput
         and value <= MaximumFiniteInput
+end
+
+-- ---------------------------------------------------------------------------
+-- v41 text fitting.
+--
+-- A MAUI Text control sizes itself to its string: it has no idea how wide its
+-- parent is, so a long label used to paint straight over the map and over the
+-- neighbouring controls (the v38/v39 screenshots show it). Three helpers fix
+-- that for good:
+--   EstimateTextWidth  - byte walk that knows Cyrillic costs two bytes but one
+--                        glyph, so Russian is not truncated twice as early;
+--   TruncateToWidth    - cuts on glyph boundaries and appends "...";
+--   ClipTextToColumn   - the engine-side guarantee: Text:SetClipToWidth makes
+--                        the control paint only between its Left and Right, so
+--                        even a wrong estimate cannot spill outside the column.
+-- ---------------------------------------------------------------------------
+
+--- Glyph count, not byte count: 0xC0..0xFF start a multi-byte glyph, 0x80..0xBF
+--- continue one.
+local function Utf8GlyphCount(text)
+    if type(text) ~= "string" then
+        return 0
+    end
+
+    local length = string.len(text)
+    local count = 0
+    for index = 1, length do
+        local byte = string.byte(text, index)
+        if byte < 128 then
+            count = count + 1
+        elseif byte >= 192 then
+            count = count + 1
+        end
+    end
+
+    return count
+end
+
+--- Width in pixels, good enough to decide "shrink" and "truncate" without a
+--- font engine: the stock body font averages about half the point size per
+--- Latin glyph and a little more per Cyrillic one.
+local function EstimateTextWidth(text, size)
+    if type(text) ~= "string" or not IsFiniteNumber(size) or size <= 0 then
+        return 0
+    end
+
+    local width = 0
+    local length = string.len(text)
+    for index = 1, length do
+        local byte = string.byte(text, index)
+        if byte < 128 then
+            width = width + size * 0.52
+        elseif byte >= 192 then
+            width = width + size * 0.62
+        end
+    end
+
+    return math.floor(width)
+end
+
+--- Real advance width when the engine can measure it, our estimate otherwise.
+--- TextAdvance is a MAUI Text method; older clients simply do not have it.
+local function MeasureText(textControl, text, size)
+    if textControl and type(textControl.TextAdvance) == "function" then
+        local ok, advance = pcall(function()
+            return textControl:TextAdvance()
+        end)
+        if ok and IsFiniteNumber(advance) and advance > 0 then
+            return advance
+        end
+    end
+
+    return EstimateTextWidth(text, size)
+end
+
+--- Cuts the string on a glyph boundary so the result fits `maxWidth` together
+--- with the trailing "...".
+local function TruncateToWidth(text, size, maxWidth)
+    if type(text) ~= "string" then
+        return ""
+    end
+    if not IsFiniteNumber(maxWidth) or maxWidth <= 0 then
+        return ""
+    end
+    if EstimateTextWidth(text, size) <= maxWidth then
+        return text
+    end
+
+    local suffix = "..."
+    local budget = maxWidth - EstimateTextWidth(suffix, size)
+    if budget <= 0 then
+        return suffix
+    end
+
+    local length = string.len(text)
+    local index = 1
+    local cut = 0
+    while index <= length do
+        local byte = string.byte(text, index)
+        local nextIndex = index + 1
+        if byte >= 240 then
+            nextIndex = index + 4
+        elseif byte >= 224 then
+            nextIndex = index + 3
+        elseif byte >= 192 then
+            nextIndex = index + 2
+        end
+
+        local candidate = string.sub(text, 1, nextIndex - 1)
+        if EstimateTextWidth(candidate, size) > budget then
+            break
+        end
+
+        cut = nextIndex - 1
+        index = nextIndex
+    end
+
+    if cut <= 0 then
+        return suffix
+    end
+
+    return string.sub(text, 1, cut) .. suffix
+end
+
+--- Engine-side clipping. SetClipToWidth derives the control width from
+--- Right-Left and stops the text at that edge, so nothing can be painted outside
+--- the column even when the estimate above is off.
+local function ClipTextToColumn(textControl, width)
+    -- A zero-width column means the list is folded away: leave the text alone
+    -- instead of clipping it to nothing, so it is correct the moment the panel
+    -- opens again.
+    if not textControl or not IsFiniteNumber(width) or width <= 0 then
+        return
+    end
+
+    pcall(function()
+        if type(textControl.SetClipToWidth) == "function" then
+            textControl:SetClipToWidth(true)
+        end
+        local left = textControl.Left()
+        if IsFiniteNumber(left) then
+            textControl.Right:Set(left + math.max(width, 0))
+        end
+    end)
+end
+
+--- One panel line: truncate to the column, then clip as a hard guarantee.
+local function FitPanelText(textControl, text, size, width)
+    if not textControl then
+        return text
+    end
+
+    if not IsFiniteNumber(width) or width <= 0 then
+        pcall(function()
+            textControl:SetText(text)
+        end)
+        return text
+    end
+
+    local fitted = TruncateToWidth(text, size, width)
+    pcall(function()
+        textControl:SetText(fitted)
+        if type(textControl.SetClipToWidth) == "function" then
+            textControl:SetClipToWidth(true)
+        end
+    end)
+    return fitted
 end
 
 local function IsValidPosition(position)
@@ -726,6 +1052,39 @@ local function EnsureDomainState(id)
     return state
 end
 
+--- Width of the list column: the client area minus the button column and the
+--- inner margins. Every header line and every row is clipped to it.
+local function GetPanelColumnWidth()
+    if Panel and Panel.ClientGroup then
+        local ok, width = pcall(function()
+            return Panel.ClientGroup.Width()
+        end)
+        if ok and IsFiniteNumber(width) then
+            return math.max(width - PanelCollapsedWidth - PanelLayout.ListGap - PanelLayout.Padding, 0)
+        end
+    end
+
+    return PanelLayout.ListMinWidth
+end
+
+--- Binds a panel text to the list column: the control's box follows the panel
+--- width, so dragging the window narrower re-clips instead of leaving a stale
+--- box behind (the truncation happens on the next render).
+local function BindTextToColumn(textControl)
+    if not textControl then
+        return
+    end
+
+    pcall(function()
+        if type(textControl.SetClipToWidth) == "function" then
+            textControl:SetClipToWidth(true)
+        end
+        textControl.Right:Set(function()
+            return textControl.Left() + GetPanelColumnWidth()
+        end)
+    end)
+end
+
 -- Open a panel row: rows are pooled, because a full snapshot arrives every
 -- five seconds and recreating one Text control per domain would churn the UI.
 local function GetPanelRow(index)
@@ -742,6 +1101,16 @@ local function GetPanelRow(index)
     row:DisableHitTest()
     LayoutHelpers.AtLeftTopIn(row, PanelRowsGroup, 2, (index - 1) * PanelRowHeight)
     LayoutHelpers.DepthOverParent(row, PanelRowsGroup, 1)
+    -- A row never paints past the list column, however long the numbers get.
+    pcall(function()
+        if type(row.SetClipToWidth) == "function" then
+            row:SetClipToWidth(true)
+        end
+        row.Right:Set(function()
+            return row.Left() + math.max(GetPanelColumnWidth() - 4, 0)
+        end)
+    end)
+    row.IsPanelRow = true
     PanelRows[index] = row
     return row
 end
@@ -793,13 +1162,12 @@ local function ApplyJobsSnapshot(event)
         end
     end
 
-    JobsSummaryText = string.format(
-        "jobs %d | done %d | rejects %d | errors %d",
+    JobsSummaryArgs = {
         Counter(metrics.Assigned),
         Counter(metrics.Completed),
         Counter(metrics.Rejects),
-        Counter(metrics.Errors)
-    )
+        Counter(metrics.Errors),
+    }
 end
 
 local function ReadFocusArmy()
@@ -919,7 +1287,7 @@ end
 
 local function BuildRowText(state, showOwner)
     local text = string.format(
-        "#%d  eng %d  rep %d  reb %d  unbuilt %d  wrk %d/%d",
+        LocaleText("row"),
         state.Id,
         state.Staff,
         state.Repair,
@@ -930,11 +1298,11 @@ local function BuildRowText(state, showOwner)
     )
 
     if state.Pending > 0 then
-        text = text .. "  queued " .. tostring(state.Pending)
+        text = text .. string.format(LocaleText("queued"), state.Pending)
     end
 
     if showOwner and IsFiniteNumber(state.Owner) then
-        text = "[" .. tostring(state.Owner) .. "] " .. text
+        text = string.format(LocaleText("owner"), state.Owner) .. text
     end
 
     return text
@@ -975,8 +1343,11 @@ local function GetPanelRowsHeight()
     end
 
     local expanded = PanelExpandedHeight or (PanelDefaultBottom - PanelDefaultTop)
-    return expanded - PanelWindowChrome - PanelRowsOverhead
+    return expanded - PanelWindowChrome - PanelLayout.RowsTop - PanelLayout.Padding
 end
+
+
+
 
 local function GetVisibleRowCount()
     local height = GetPanelRowsHeight()
@@ -1007,7 +1378,7 @@ local function EnsurePanelFitsRows(count)
     if rows > PanelRowLimit then
         rows = PanelRowLimit
     end
-    local needed = PanelWindowChrome + PanelRowsOverhead + rows * PanelRowHeight
+    local needed = PanelWindowChrome + PanelLayout.RowsTop + PanelLayout.Padding + rows * PanelRowHeight
 
     local heightOk, height = pcall(function()
         return Panel.Height()
@@ -1066,9 +1437,11 @@ local function RenderPanel()
         end
     end
 
+    local columnWidth = GetPanelColumnWidth()
+
     if PanelSummary then
         local summary = string.format(
-            "%d domains | %d eng | rep %d reb %d | unbuilt %d",
+            LocaleText("summary"),
             count,
             staffTotal,
             repairTotal,
@@ -1076,22 +1449,34 @@ local function RenderPanel()
             unbuiltTotal
         )
         if idleDomains > 0 then
-            summary = summary .. " | " .. idleDomains .. " unstaffed"
+            summary = summary .. string.format(LocaleText("unstaffed"), idleDomains)
         end
         local scrollMax = GetPanelScrollMax(count)
         local above = PanelScroll
         local below = scrollMax - PanelScroll
         if above > 0 then
-            summary = summary .. " | " .. above .. " above"
+            summary = summary .. string.format(LocaleText("above"), above)
         end
         if below > 0 then
-            summary = summary .. " | +" .. below .. " below"
+            summary = summary .. string.format(LocaleText("below"), below)
         end
-        PanelSummary:SetText(summary)
+        -- v41: the line is truncated to the column and clipped, so a narrow
+        -- panel shows "12 domains | 5 eng ..." instead of painting over the map.
+        FitPanelText(PanelSummary, summary, PanelRowFontSize, columnWidth)
     end
 
     if PanelJobsLine then
-        PanelJobsLine:SetText(JobsSummaryText)
+        local jobsLine = LocaleText("noScan")
+        if type(JobsSummaryArgs) == "table" then
+            jobsLine = string.format(
+                LocaleText("jobs"),
+                JobsSummaryArgs[1],
+                JobsSummaryArgs[2],
+                JobsSummaryArgs[3],
+                JobsSummaryArgs[4]
+            )
+        end
+        FitPanelText(PanelJobsLine, jobsLine, PanelRowFontSize - 1, columnWidth)
     end
 
     if not PanelRowsGroup then
@@ -1129,7 +1514,7 @@ local function RenderPanel()
     if count == 0 then
         local row = GetPanelRow(1)
         if row then
-            row:SetText("no domains yet - press Draw, then drag two corners")
+            FitPanelText(row, LocaleText("empty"), PanelRowFontSize, columnWidth)
             row:SetColor(PanelColorDim)
             row:Show()
         end
@@ -1139,7 +1524,7 @@ local function RenderPanel()
             local state = DomainState[ids[index + PanelScroll]]
             local row = GetPanelRow(index)
             if row then
-                row:SetText(BuildRowText(state, showOthers))
+                FitPanelText(row, BuildRowText(state, showOthers), PanelRowFontSize, columnWidth)
                 row:SetColor(GetRowColor(state))
                 row:Show()
             end
@@ -1185,6 +1570,23 @@ local function ApplyCollapsedState()
         return
     end
 
+    -- v41: folded, the panel is a clean vertical button bar. The two header
+    -- lines and the list belong to the expanded panel, so they are hidden
+    -- instead of being squeezed into 166 px.
+    if PanelSummary then
+        if PanelCollapsed then
+            PanelSummary:Hide()
+        else
+            PanelSummary:Show()
+        end
+    end
+    if PanelJobsLine then
+        if PanelCollapsed then
+            PanelJobsLine:Hide()
+        else
+            PanelJobsLine:Show()
+        end
+    end
     if PanelRowsGroup then
         if PanelCollapsed then
             PanelRowsGroup:Hide()
@@ -1193,12 +1595,20 @@ local function ApplyCollapsedState()
         end
     end
 
-    local expanded = PanelExpandedHeight or (PanelDefaultBottom - PanelDefaultTop)
+    local expandedHeight = PanelExpandedHeight or (PanelDefaultBottom - PanelDefaultTop)
+    local width = PanelExpandedWidth or PanelMinimumWidth
     if PanelCollapsed then
+        width = PanelCollapsedWidth
         Panel.Bottom:Set(Panel.Top() + PanelCollapsedHeight)
     else
-        Panel.Bottom:Set(Panel.Top() + expanded)
+        Panel.Bottom:Set(Panel.Top() + expandedHeight)
     end
+
+    -- The width follows the state, so a folded panel does not sit on the map as
+    -- an empty box the width of the list.
+    pcall(function()
+        Panel.Right:Set(Panel.Left() + width)
+    end)
 end
 
 -- The window close button collapses the list instead of destroying the panel:
@@ -1211,6 +1621,14 @@ local function TogglePanelCollapsed()
 
     if not PanelCollapsed then
         PanelExpandedHeight = math.max(Panel.Height(), PanelMinimumHeight)
+        local widthOk, width = pcall(function()
+            return Panel.Width()
+        end)
+        if widthOk and IsFiniteNumber(width) and width > PanelMinimumWidth then
+            PanelExpandedWidth = width
+        else
+            PanelExpandedWidth = PanelMinimumWidth
+        end
         PanelCollapsed = true
     else
         PanelCollapsed = false
@@ -1223,17 +1641,122 @@ local function TogglePanelCollapsed()
     RenderPanel()
 end
 
-local function CreatePanelButton(parent, label, column, onClick)
-    local button = UIUtil.CreateButtonStd(parent, "/game/medium-btn/medium", label, 10)
-    LayoutHelpers.SetDimensions(button, PanelButtonWidth, PanelButtonHeight)
-    LayoutHelpers.AtLeftBottomIn(
+--- Label font family of a stock button. UIUtil keeps these as LazyVars, and
+--- SetFont accepts a LazyVar, so it is passed straight through.
+local function ButtonLabelFont()
+    local family = UIUtil.buttonFont
+    if family == nil then
+        family = UIUtil.bodyFont
+    end
+    return family
+end
+
+--- Writes a label into a stock button and keeps it inside the button box:
+--- shrink the point size first, truncate with "..." after that, and clip as the
+--- last resort. Without this a translation or a long name simply painted over
+--- the neighbouring button and over the map.
+local function SetButtonLabel(button, text)
+    if not button or not button.label then
+        return
+    end
+
+    local label = button.label
+    local available = PanelLayout.ButtonWidth - 10
+    local size = PanelLayout.ButtonFontSize
+
+    local function apply(candidate, pointSize)
+        pcall(function()
+            label:SetFont(ButtonLabelFont(), pointSize)
+        end)
+        pcall(function()
+            label:SetText(candidate)
+        end)
+        return MeasureText(label, candidate, pointSize)
+    end
+
+    local width = apply(text, size)
+    while width > available and size > PanelLayout.ButtonMinFontSize do
+        size = size - 1
+        width = apply(text, size)
+    end
+
+    if width > available then
+        local fitted = text
+        local budget = available
+        local guard = 0
+        while width > available and guard < 12 do
+            budget = budget - size
+            fitted = TruncateToWidth(text, size, budget)
+            width = apply(fitted, size)
+            guard = guard + 1
+        end
+
+        if width > available then
+            ClipTextToColumn(label, available)
+        end
+    end
+end
+
+--- "Lit" state of a toggle button: the stock Button only ships up/down/over/
+--- disabled textures, so an active mode gets a glowing plate over the button
+--- plus a brighter label. No textures, no extra assets.
+local function SetButtonGlow(button, active)
+    if not button then
+        return
+    end
+
+    if button.Glow then
+        pcall(function()
+            if active then
+                button.Glow:Show()
+            else
+                button.Glow:Hide()
+            end
+        end)
+    end
+
+    if button.label then
+        pcall(function()
+            button.label:SetColor(active and PanelGlowTextColor or PanelColorNormal)
+        end)
+    end
+end
+
+local function CreatePanelButton(parent, key, row, onClick)
+    local button = UIUtil.CreateButtonStd(parent, "/game/medium-btn/medium", "", PanelLayout.ButtonFontSize)
+    LayoutHelpers.SetDimensions(button, PanelLayout.ButtonWidth, PanelLayout.ButtonHeight)
+    LayoutHelpers.AtLeftTopIn(
         button,
         parent,
-        8 + (column - 1) * (PanelButtonWidth + PanelButtonGap),
-        8
+        PanelLayout.Padding,
+        PanelLayout.Padding + (row - 1) * (PanelLayout.ButtonHeight + PanelLayout.ButtonGap)
     )
     LayoutHelpers.DepthOverParent(button, parent, 1)
     button.OnClick = onClick
+    button.LocaleKey = key
+
+    -- The plate is created after the button, so MAUI paints it on top; it never
+    -- takes a click. Failure to build it only costs the glow, not the button.
+    local glowOk, glow = pcall(function()
+        local plate = Bitmap(parent)
+        plate:SetSolidColor(PanelGlowColor)
+        LayoutHelpers.AtLeftTopIn(
+            plate,
+            parent,
+            PanelLayout.Padding,
+            PanelLayout.Padding + (row - 1) * (PanelLayout.ButtonHeight + PanelLayout.ButtonGap)
+        )
+        LayoutHelpers.SetDimensions(plate, PanelLayout.ButtonWidth, PanelLayout.ButtonHeight)
+        plate:DisableHitTest()
+        LayoutHelpers.DepthOverParent(plate, parent, 3)
+        plate:Hide()
+        return plate
+    end)
+    if glowOk and glow then
+        button.Glow = glow
+    end
+
+    SetButtonLabel(button, LocaleText(key))
     table.insert(PanelActions, button)
     return button
 end
@@ -1297,31 +1820,59 @@ function ProcessSync(events)
     end
 end
 
+--- v41: the label no longer carries an "ON" suffix. An active mode glows
+--- instead, and the name stays the same length in both states.
 local function RefreshButtons()
-    if DrawButton and DrawButton.label then
-        local label = CurrentMode == "draw" and "Draw ON" or "Draw"
-        DrawButton.label:SetText(label)
+    if DrawButton then
+        SetButtonLabel(DrawButton, LocaleText("draw"))
+        SetButtonGlow(DrawButton, CurrentMode == "draw")
     end
 
-    if DeleteButton and DeleteButton.label then
-        local label = CurrentMode == "delete" and "Delete ON" or "Delete"
-        DeleteButton.label:SetText(label)
+    if StaffButton then
+        SetButtonLabel(StaffButton, LocaleText("appoint"))
+        SetButtonGlow(StaffButton, CurrentMode == "staff")
     end
 
-    if StaffButton and StaffButton.label then
-        local label = CurrentMode == "staff" and "Staff ON" or "Staff"
-        StaffButton.label:SetText(label)
+    if DeleteButton then
+        SetButtonLabel(DeleteButton, LocaleText("remove"))
+        SetButtonGlow(DeleteButton, CurrentMode == "delete")
     end
 
-    if ActivityButton and ActivityButton.label then
-        local label = CurrentMode == "activity" and "Activity ON" or "Change Activity"
-        ActivityButton.label:SetText(label)
+    if ActivityButton then
+        SetButtonLabel(ActivityButton, LocaleText("activity"))
+        SetButtonGlow(ActivityButton, CurrentMode == "activity")
     end
 
-    if ViewButton and ViewButton.label then
-        local label = ViewModeLabels[ViewMode] or "all"
-        ViewButton.label:SetText("View: " .. label)
+    if ViewButton then
+        local modeKey = ViewModeLabels[ViewMode] or "viewAll"
+        SetButtonLabel(ViewButton, string.format(LocaleText("view"), LocaleText(modeKey)))
     end
+
+    if LanguageButton then
+        SetButtonLabel(LanguageButton, string.format(LocaleText("language"), LocaleLanguageLabel()))
+    end
+end
+
+--- v41: switches the panel language (en <-> ru) and repaints everything that
+--- carries text. The choice is stored in the client preferences by the locale
+--- module, so the game keeps the chosen language after a restart.
+function ToggleLanguageMode()
+    local language = CyclePanelLanguage()
+
+    RefreshButtons()
+    RenderPanel()
+
+    -- The window title comes from the stock frame; it is localized too, but a
+    -- missing SetTitle must never break the panel.
+    if Panel then
+        pcall(function()
+            if type(Panel.SetTitle) == "function" then
+                Panel:SetTitle(LocaleText("title"))
+            end
+        end)
+    end
+
+    return language
 end
 
 -- ---------------------------------------------------------------------------
@@ -2019,14 +2570,32 @@ local function CreatePanelWindow(parent)
     end
 
     Panel = panel
+    -- Remember the width the window opens with, so folding down to the button
+    -- column and unfolding again gives the player their panel back (v41).
+    pcall(function()
+        local width = Panel.Width()
+        if IsFiniteNumber(width) and width > PanelMinimumWidth then
+            PanelExpandedWidth = width
+        end
+    end)
     if type(Panel.SetWindowAlpha) == "function" then
-        -- The stock frame stays fully opaque; the "slightly translucent" look
-        -- comes from our own backdrop, which is drawn over the client area.
-        Panel:SetWindowAlpha(1)
+        -- v41: the stock frame itself goes translucent, so the map shows through
+        -- the window chrome. SetWindowAlpha walks the frame texture group only -
+        -- the client group (buttons, rows) keeps full contrast, which is exactly
+        -- what a readable translucent panel needs.
+        Panel:SetWindowAlpha(PanelWindowAlpha)
     end
     if type(Panel.SetMinimumResize) == "function" then
-        Panel:SetMinimumResize(PanelMinimumWidth, PanelCollapsedHeight)
+        -- Folded, the panel is just the button column; expanding widens it.
+        Panel:SetMinimumResize(PanelCollapsedWidth, PanelCollapsedHeight)
     end
+
+    -- The stock title is English; the panel title follows the chosen language.
+    pcall(function()
+        if type(Panel.SetTitle) == "function" then
+            Panel:SetTitle(LocaleText("title"))
+        end
+    end)
 
     PanelExpandedHeight = math.max(Panel.Height(), PanelMinimumHeight)
     -- v27: the panel opens collapsed (title, totals, three buttons). The map
@@ -2078,58 +2647,79 @@ local function CreatePanelBackdrop(client)
 end
 
 local function CreatePanelTexts(client)
-    PanelSummary = UIUtil.CreateText(client, "Domains 0", PanelRowFontSize, UIUtil.bodyFont, true)
-    PanelSummary:DisableHitTest()
-    LayoutHelpers.AtLeftTopIn(PanelSummary, client, 8, 4)
+    -- v41: the two summary lines sit above the list column, not above the
+    -- buttons: the button column owns the left edge of the panel.
+    local columnLeft = PanelCollapsedWidth + PanelLayout.ListGap
 
-    PanelJobsLine = UIUtil.CreateText(client, JobsSummaryText, PanelRowFontSize - 1, UIUtil.bodyFont, true)
+    PanelSummary = UIUtil.CreateText(client, "", PanelRowFontSize, UIUtil.bodyFont, true)
+    PanelSummary:DisableHitTest()
+    LayoutHelpers.AtLeftTopIn(PanelSummary, client, columnLeft, 4)
+    BindTextToColumn(PanelSummary)
+
+    PanelJobsLine = UIUtil.CreateText(client, "", PanelRowFontSize - 1, UIUtil.bodyFont, true)
     PanelJobsLine:DisableHitTest()
     PanelJobsLine:SetColor(PanelColorDim)
-    LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, 8, 4 + PanelRowHeight)
+    LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, columnLeft, 4 + PanelRowHeight)
+    BindTextToColumn(PanelJobsLine)
 end
 
 local function CreatePanelRowsGroup(client)
     PanelRowsGroup = Group(client, "Supreme Commander Domain rows")
-    LayoutHelpers.AtLeftTopIn(PanelRowsGroup, client, 6, 4 + PanelRowHeight * 2 + 2)
+    LayoutHelpers.AtLeftTopIn(
+        PanelRowsGroup,
+        client,
+        PanelCollapsedWidth + PanelLayout.ListGap,
+        PanelLayout.RowsTop
+    )
     PanelRowsGroup:DisableHitTest()
+    PanelRowsGroup.IsPanelRows = true
     PanelRowsGroup.Width:Set(function()
-        return math.max(client.Width() - 12, 0)
+        return GetPanelColumnWidth()
     end)
     PanelRowsGroup.Height:Set(function()
-        return math.max(client.Height() - (PanelButtonHeight + 28), 0)
+        return math.max(client.Height() - PanelLayout.RowsTop - PanelLayout.Padding, 0)
     end)
 end
 
 local function CreatePanelButtons(client)
-    DrawButton = CreatePanelButton(client, "Draw", 1, function()
+    -- v41: one vertical column, widest label first. The names say what the
+    -- button does: "Create Domain (draw)" and "Appoint Engineers".
+    DrawButton = CreatePanelButton(client, "draw", 1, function()
         ToggleCreateMode()
     end)
-    DeleteButton = CreatePanelButton(client, "Delete", 2, function()
+    -- v32: manual engineer assignment on top of the automatic roster: select
+    -- engineers, press Appoint Engineers, click inside a domain. A second click
+    -- on an appointed engineer in that domain releases it again.
+    StaffButton = CreatePanelButton(client, "appoint", 2, function()
+        ToggleStaffMode()
+    end)
+    DeleteButton = CreatePanelButton(client, "remove", 3, function()
         ToggleDeleteMode()
     end)
-    ViewButton = CreatePanelButton(client, "View: all", 3, function()
+    ViewButton = CreatePanelButton(client, "view", 4, function()
         CycleViewMode()
-    end)
-    -- v32: manual staff assignment is back on top of the automatic roster:
-    -- select engineers, press Staff, click inside a domain. A second click on a
-    -- pinned engineer in that domain releases it again.
-    StaffButton = CreatePanelButton(client, "Staff", 4, function()
-        ToggleStaffMode()
     end)
     -- v33: cold <-> hot for the domain under the cursor. A cold domain only
     -- remembers what was destroyed; a hot one hires and rebuilds as before.
-    ActivityButton = CreatePanelButton(client, "Change Activity", 5, function()
+    ActivityButton = CreatePanelButton(client, "activity", 5, function()
         ToggleActivityMode()
+    end)
+    -- v41: English and Russian, side by side; the choice is remembered.
+    LanguageButton = CreatePanelButton(client, "language", 6, function()
+        ToggleLanguageMode()
     end)
 end
 
 local function EnsurePanelWidthFitsButtons()
-    -- A saved panel position from v19/v20 can be narrower than the three button
-    -- columns, and CreateWindowStd restores that width. Widen it once, so the
-    -- View button is never clipped off the panel.
-    local requiredWidth = 8 + 5 * PanelButtonWidth + 4 * PanelButtonGap + 8
+    -- A saved panel position from an older release can be narrower than the
+    -- button column plus the list, and CreateWindowStd restores that width.
+    -- Widen it once, so no button and no row is clipped off the panel.
+    local requiredWidth = PanelCollapsed and PanelCollapsedWidth or PanelMinimumWidth
     pcall(function()
-        if Panel.Width() < requiredWidth then
+        local ok, width = pcall(function()
+            return Panel.Width()
+        end)
+        if ok and IsFiniteNumber(width) and width < requiredWidth then
             Panel.Right:Set(Panel.Left() + requiredWidth)
         end
     end)
@@ -2155,6 +2745,29 @@ local function CreateDecorationDriver(parent)
     end
 end
 
+--- Releases every panel reference. Rebuilding the UI and tearing it down share
+--- this, and it keeps CreateButtons/OnUIDestroyed inside Lua 5.0's 32-upvalue
+--- limit (they used to close over each button local individually).
+local function ResetPanelState()
+    PanelRows = {}
+    PanelActions = {}
+    PanelRowsGroup = false
+    PanelSummary = false
+    PanelJobsLine = false
+    PanelFrame = false
+    PanelBackdrop = false
+    PanelScroll = 0
+    PanelRenderedCapacity = 0
+    PanelRenderedCount = -1
+    PanelExpandedWidth = PanelMinimumWidth
+    DrawButton = false
+    StaffButton = false
+    DeleteButton = false
+    ViewButton = false
+    ActivityButton = false
+    LanguageButton = false
+end
+
 function CreateButtons(parent)
     if ActiveDragger then
         CancelActiveDragger()
@@ -2167,16 +2780,7 @@ function CreateButtons(parent)
         Panel = false
     end
 
-    PanelRows = {}
-    PanelActions = {}
-    PanelRowsGroup = false
-    PanelSummary = false
-    PanelJobsLine = false
-    PanelFrame = false
-    PanelBackdrop = false
-    PanelScroll = 0
-    PanelRenderedCapacity = 0
-    PanelRenderedCount = -1
+    ResetPanelState()
     CurrentMode = false
 
     if not CreatePanelWindow(parent) then
@@ -2250,25 +2854,13 @@ function OnUIDestroyed()
     end
 
     CurrentMode = false
-    PanelRowsGroup = false
     -- The backdrop bitmaps are children of the client group, so destroying the
     -- window disposes of them; the references only have to be released.
-    PanelFrame = false
-    PanelBackdrop = false
-    PanelSummary = false
-    PanelJobsLine = false
-    PanelRows = {}
-    PanelActions = {}
+    ResetPanelState()
     PanelCollapsed = false
     PanelExpandedHeight = false
-    PanelScroll = 0
-    PanelRenderedCapacity = 0
-    PanelRenderedCount = -1
     DomainState = {}
-    JobsSummaryText = "no scan data yet"
-    DrawButton = false
-    DeleteButton = false
-    ViewButton = false
+    JobsSummaryArgs = false
     LastCursorPosition = false
     LastCursorScreenX = false
     LastCursorScreenY = false

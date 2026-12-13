@@ -8,11 +8,30 @@ from lupa.lua51 import LuaRuntime
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_SOURCE = (ROOT / "lua/ui/game/domain_visual_prototype.lua").read_text()
+LOCALE_SOURCE = (ROOT / "lua/ui/game/domain_locale.lua").read_text()
 WORLDVIEW_HOOK_SOURCE = (ROOT / "hook/lua/ui/controls/worldview.lua").read_text()
 
 
 MOCKS = r"""
 table.getn = table.getn or function(values) return #values end
+
+-- One test chunk holds dozens of asserts, so the plain "assertion failed" tells
+-- nothing about which one broke. This wrapper adds the source line.
+do
+    local rawAssert = assert
+    function assert(value, message)
+        if not value then
+            local line = nil
+            if type(debug) == "table" and type(debug.getinfo) == "function" then
+                local info = debug.getinfo(2, "l")
+                line = info and info.currentline or nil
+            end
+            error(string.format("assertion failed at line %s: %s",
+                tostring(line), tostring(message)), 2)
+        end
+        return value
+    end
+end
 
 local function makeClass(base)
     return function(definition)
@@ -82,7 +101,10 @@ local function makeBitmap(parent)
         DisableHitTest = function(self) self.hitTestDisabled = true end,
         SetSolidColor = function(self, color) self.color = color end,
         SetAlpha = function(self, alpha) self.alpha = alpha end,
+        Show = function(self) self.hidden = false end,
+        Hide = function(self) self.hidden = true end,
         Destroy = function(self) self.destroyed = true end,
+        hidden = true,
     }
     table.insert(Bitmaps, bitmap)
     return bitmap
@@ -108,6 +130,30 @@ end
 Buttons = {}
 Texts = {}
 Windows = {}
+
+--- Rows of the domain list: everything parented to the rows group. Button
+--- labels and the header lines are Text controls too, so no test indexes Texts
+--- blindly.
+function RowTexts()
+    -- Rows belong to the current panel: a rebuilt UI makes a new rows group and
+    -- the old Text controls must not show up in a test.
+    local group = nil
+    for _, candidate in pairs(Groups) do
+        if candidate.IsPanelRows then
+            group = candidate
+        end
+    end
+
+    local rows = {}
+    if group then
+        for _, text in pairs(Texts) do
+            if text.parent == group then
+                table.insert(rows, text)
+            end
+        end
+    end
+    return rows
+end
 Shapes = {}
 Meshes = {}
 storedPreferences = {}
@@ -131,9 +177,15 @@ local function makeWindow(parent, title, icon, pin, config, lockSize, lockPositi
     window.PreferenceId = prefID
     window.Pinned = pin
     window.Configurable = config
-    window.Left = left
-    window.Right = right
-    local geometry = { top = top, bottom = bottom }
+    -- FA exposes Left as a callable LazyVar, like every other geometry field.
+    window.Left = makeLazyVar(left)
+    local geometry = { top = top, bottom = bottom, right = right }
+    window.Right = {
+        Set = function(self, value) geometry.right = value end,
+        Get = function(self) return geometry.right end,
+    }
+    window.Width = function(self) return geometry.right - left end
+    window.SetTitle = function(self, value) self.Title = value end
     window.Top = function(self) return geometry.top end
     window.Height = function(self) return geometry.bottom - geometry.top end
     window.Bottom = {
@@ -146,8 +198,10 @@ local function makeWindow(parent, title, icon, pin, config, lockSize, lockPositi
     end
     window.SetPositionLock = function(self, locked) self.positionLocked = locked end
     window.ClientGroup = makeGroup()
-    window.ClientGroup.Width = function() return 316 end
-    window.ClientGroup.Height = function() return 300 end
+    -- The client area follows the window frame, so folding the panel (which
+    -- shrinks the window) narrows the list exactly as it does in the game.
+    window.ClientGroup.Width = function() return window.Width() - 20 end
+    window.ClientGroup.Height = function() return window.Height() - 40 end
     window.OnClose = false
     window.OnPinCheck = false
     window.OnConfigClick = false
@@ -157,16 +211,42 @@ end
 
 UIUtil = {
     bodyFont = "body",
+    buttonFont = "button",
     fontColor = "font",
     titleFont = "title",
     CreateText = function(parent, text, size, font, shadow)
+        -- FA's Text measures its own string (TextAdvance) and can clip itself to
+        -- Right-Left (SetClipToWidth). The panel sizes every label from that, so
+        -- the mock reproduces both instead of returning a stub.
         local row = {
-            parent = parent, text = text, size = size,
+            parent = parent, text = text or "", size = size, font = font,
             visible = true,
+            clipToWidth = false,
+            Left = makeLazyVar(0),
+            Top = makeLazyVar(0),
+            Right = makeLazyVar(0),
+            Bottom = makeLazyVar(0),
             Destroy = function(self) self.destroyed = true end,
             DisableHitTest = function(self) self.hitTestDisabled = true end,
             SetText = function(self, value) self.text = value end,
             SetColor = function(self, value) self.color = value end,
+            SetFont = function(self, family, pointSize) self.font = family; self.size = pointSize end,
+            SetClipToWidth = function(self, value) self.clipToWidth = value and true or false end,
+            TextAdvance = function(self)
+                -- Same shape as the UI estimate: Cyrillic glyphs are two bytes
+                -- but one glyph and slightly wider than Latin ones.
+                local width = 0
+                local text = self.text or ""
+                for index = 1, string.len(text) do
+                    local byte = string.byte(text, index)
+                    if byte < 128 then
+                        width = width + self.size * 0.52
+                    elseif byte >= 192 then
+                        width = width + self.size * 0.62
+                    end
+                end
+                return math.floor(width)
+            end,
             Show = function(self) self.visible = true end,
             Hide = function(self) self.visible = false end,
         }
@@ -177,11 +257,14 @@ UIUtil = {
         local button = {
             Style = style,
             visible = true,
-            label = { text = text, SetText = function(self, value) self.text = value end },
             Show = function(self) self.visible = true end,
             Hide = function(self) self.visible = false end,
         }
         table.insert(Buttons, button)
+        -- Stock FAF buttons put a real Text control on the button face; the mock
+        -- does the same, so measurement, shrinking and clipping are all testable.
+        button.label = UIUtil.CreateText(button, text or "", size, "button", true)
+        button.label:DisableHitTest()
         return button
     end,
     CreateWindowStd = makeWindow,
@@ -201,6 +284,14 @@ CommandMeshResources = { Guard = { "guard-mesh", "guard-texture" } }
 
 import = function(path)
     if path == "/mock-mod/lua/ui/game/domain_visual_prototype.lua" then return prototype end
+    -- v41: the panel loads its strings from a sibling module, exactly as in the
+    -- game (the mod folder is found through __active_mods).
+    if string.find(path, "/lua/ui/game/domain_locale.lua", 1, true) then
+        if DomainLocaleModule == nil then
+            error("the locale module was not prepared by the test")
+        end
+        return DomainLocaleModule
+    end
     if path == "/lua/maui/dragger.lua" then return { Dragger = Dragger } end
     if path == "/lua/maui/group.lua" then return { Group = makeGroup } end
     if path == "/lua/maui/bitmap.lua" then return { Bitmap = makeBitmap } end
@@ -266,6 +357,10 @@ class StaffingUiTests(unittest.TestCase):
         lua.execute(MOCKS)
         if prelude:
             lua.execute(prelude)
+        # The real translation table, not a stub: the UI is tested with the same
+        # strings the game ships. It is loaded after the prelude, because the
+        # module reads the stored language preference once at load.
+        lua.globals().DomainLocaleModule = lua.execute(LOCALE_SOURCE)
         prototype = lua.execute(UI_SOURCE + "\nreturn { " + exported + " }")
         lua.globals().prototype = prototype
         return lua
@@ -292,38 +387,61 @@ class StaffingUiTests(unittest.TestCase):
         lua.execute(WORLDVIEW_HOOK_SOURCE)
         lua.execute(r"""
             prototype.CreateButtons({})
-            -- v21 adds the view button, v32 the manual Staff button, v33 the
-            -- cold/hot switch - five columns in the bottom row of the panel.
-            assert(table.getn(Buttons) == 5)
-            assert(Buttons[1].label.text == "Draw")
-            assert(Buttons[2].label.text == "Delete")
-            assert(Buttons[3].label.text == "View: all")
-            assert(Buttons[4].label.text == "Staff")
+            -- v41: one vertical column of six buttons (draw, appoint engineers,
+            -- delete, view, cold/hot, language) and the list to their right.
+            assert(table.getn(Buttons) == 6)
+            assert(Buttons[1].label.text == "Create Domain (draw)")
+            assert(Buttons[2].label.text == "Appoint Engineers")
+            assert(Buttons[3].label.text == "Delete")
+            assert(Buttons[4].label.text == "View: all")
             assert(Buttons[5].label.text == "Change Activity")
+            assert(Buttons[6].label.text == "Lang: EN")
 
             local window = Windows[1]
-            assert(window.Title == "Supreme Commander Domains")
+            -- v41: the caption fits the folded 166 px column; the stock title
+            -- bar cannot clip, so a long name would paint past the frame.
+            assert(window.Title == "SC Domains")
             -- v26 default spot: under the resource bar, right of the unit card.
             -- v27 default: under the resource bar, right of the icon column.
             assert(window.PreferenceId == "supreme_commander_domain_panel_v3")
-            assert(window.Left == 200 and window.Top() == 124)
-            assert(window.Right == 800)
-            -- The stock frame stays opaque; our own backdrop carries the look.
-            assert(window.windowAlpha == 1)
-            assert(table.getn(Bitmaps) == 2, "a frame and a translucent fill")
-            assert(Bitmaps[1].color == "ff5e7c8c" and Bitmaps[2].color == "e60b0f12")
-            assert(Bitmaps[2].hitTestDisabled, "the backdrop never eats clicks")
+            assert(window.Left() == 200 and window.Top() == 124)
+            -- v41: folded, the panel is the button column only; the list width
+            -- comes back when the player unfolds it.
+            assert(window.Width() == 166, "folded width, got " .. tostring(window.Width()))
+            -- v41: the stock frame itself is translucent and our own wash is
+            -- semi-transparent, so the map stays visible under the panel.
+            assert(window.windowAlpha == 0.6, "the window frame is translucent")
+            local frameBitmap, fillBitmap = nil, nil
+            local glowPlates = 0
+            for _, bitmap in pairs(Bitmaps) do
+                if bitmap.color == "66ffd479" then
+                    glowPlates = glowPlates + 1
+                elseif not frameBitmap then
+                    frameBitmap = bitmap
+                else
+                    fillBitmap = bitmap
+                end
+            end
+            assert(frameBitmap ~= nil and fillBitmap ~= nil, "a frame and a fill")
+            assert(frameBitmap.color == "cc5e7c8c")
+            assert(fillBitmap.color == "730b0f12", "the fill is about 45% opaque")
+            assert(fillBitmap.hitTestDisabled, "the backdrop never eats clicks")
+            assert(glowPlates == 6, "one glow plate per button")
             -- v35: the wheel goes through the stock window hook (FAF delivers it
             -- as WheelRotation), so only the window itself changes.
             assert(type(window.OnMouseWheel) == "function", "the list must catch the wheel")
             -- v27 opens collapsed: no list until the player asks for it.
             assert(Groups[3].hidden == true)
             assert(window.Pinned == true)
-            assert(window.minimumResize[1] == 600)
-            assert(Buttons[1].width == 112 and Buttons[1].height == 26)
-            assert(Buttons[1].x == 8 and Buttons[2].x == 126)
-            assert(Buttons[3].x == 244 and Buttons[4].x == 362)
-            assert(Buttons[5].x == 480)
+            -- Folded, the panel is exactly the button column.
+            assert(window.minimumResize[1] == 166)
+            assert(window.minimumResize[2] == 202)
+            assert(Buttons[1].width == 150 and Buttons[1].height == 26)
+            -- Vertical column: one x for all six, and one row each.
+            for index = 1, 6 do
+                assert(Buttons[index].x == 8, "buttons share one column")
+                assert(Buttons[index].y == 8 + (index - 1) * 32, "and stack downwards")
+            end
 
             local worldView = setmetatable({
                 GetRootFrame = function() return {} end,
@@ -350,7 +468,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(baseWorldViewCalls == 1)
 
             -- Delete mode routes a plain click to the removal callback.
-            Buttons[2].OnClick()
+            Buttons[3].OnClick()
             assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 1)
             activeDragger:OnRelease()
@@ -360,15 +478,17 @@ class StaffingUiTests(unittest.TestCase):
             assert(callbackCalls[2].Data.Args.Position[3] == 15)
 
             -- Toggling the mode off hands the click back to the stock view.
-            Buttons[2].OnClick()
+            Buttons[3].OnClick()
             assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 2)
 
-            -- v32: the Staff button asks the engine to attach the current
-            -- selection and sends the click position, so Sim can assign the
-            -- selected engineers to the domain under the cursor.
-            Buttons[4].OnClick()
-            assert(Buttons[4].label.text == "Staff ON")
+            -- v32/v41: the Appoint Engineers button asks the engine to attach
+            -- the current selection and sends the click position, so Sim can
+            -- assign the selected engineers to the domain under the cursor.
+            -- An active mode glows; its label never changes.
+            Buttons[2].OnClick()
+            assert(Buttons[2].label.text == "Appoint Engineers")
+            assert(Buttons[2].Glow.hidden == false, "an active mode glows")
             assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 2)
             assert(table.getn(callbackCalls) == 3)
@@ -379,15 +499,15 @@ class StaffingUiTests(unittest.TestCase):
                 "the engine must attach the current selection")
 
             -- Staff mode is a toggle and stays on for repeated assignments.
-            Buttons[4].OnClick()
-            assert(Buttons[4].label.text == "Staff")
+            Buttons[2].OnClick()
+            assert(Buttons[2].Glow.hidden == true, "toggling off puts the glow out")
             assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 3)
 
             -- v33: Change Activity asks Sim to flip the domain under the click
             -- between cold and hot; the border repaints from the sync upsert.
             Buttons[5].OnClick()
-            assert(Buttons[5].label.text == "Activity ON")
+            assert(Buttons[5].Glow.hidden == false, "the cold/hot switch glows too")
             assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 3)
             assert(table.getn(callbackCalls) == 4)
@@ -432,7 +552,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(visibleCount() == perDomain * 2, "the default mode draws everything")
 
             prototype.CreateButtons({})
-            local viewButton = Buttons[3]
+            local viewButton = Buttons[4]
             assert(viewButton.label.text == "View: all")
 
             -- all -> none: borders and beacons disappear, the panel does not.
@@ -665,7 +785,7 @@ class StaffingUiTests(unittest.TestCase):
         )
         lua.execute(r"""
             prototype.CreateButtons({})
-            assert(Buttons[3].label.text == "View: none")
+            assert(Buttons[4].label.text == "View: none")
         """)
 
     def test_missing_preference_api_falls_back_to_showing_everything(self):
@@ -675,18 +795,18 @@ class StaffingUiTests(unittest.TestCase):
         )
         lua.execute(r"""
             prototype.CreateButtons({})
-            assert(Buttons[3].label.text == "View: all")
+            assert(Buttons[4].label.text == "View: all")
             -- Clicking must cycle even when the preference store is unavailable.
-            Buttons[3].OnClick()
-            assert(Buttons[3].label.text == "View: none")
-            Buttons[3].OnClick()
-            assert(Buttons[3].label.text == "View: cursor")
-            Buttons[3].OnClick()
-            assert(Buttons[3].label.text == "View: own")
-            Buttons[3].OnClick()
-            assert(Buttons[3].label.text == "View: own cursor")
-            Buttons[3].OnClick()
-            assert(Buttons[3].label.text == "View: all")
+            Buttons[4].OnClick()
+            assert(Buttons[4].label.text == "View: none")
+            Buttons[4].OnClick()
+            assert(Buttons[4].label.text == "View: cursor")
+            Buttons[4].OnClick()
+            assert(Buttons[4].label.text == "View: own")
+            Buttons[4].OnClick()
+            assert(Buttons[4].label.text == "View: own cursor")
+            Buttons[4].OnClick()
+            assert(Buttons[4].label.text == "View: all")
         """)
 
     def test_hostile_domains_are_never_drawn_and_follow_the_controlled_side(self):
@@ -720,7 +840,7 @@ class StaffingUiTests(unittest.TestCase):
 
             -- The cursor cannot reveal it either.
             prototype.CreateButtons({})
-            local viewButton = Buttons[3]
+            local viewButton = Buttons[4]
             viewButton.OnClick()   -- none
             viewButton.OnClick()   -- cursor
             local worldView = setmetatable({
@@ -806,7 +926,7 @@ class StaffingUiTests(unittest.TestCase):
                     Polygon = { {70,0,70}, {90,0,70}, {90,0,90}, {70,0,90} } } },
             })
             prototype.CreateButtons({})
-            local viewButton = Buttons[3]
+            local viewButton = Buttons[4]
 
             -- all: own + ally drawn, enemy not.
             assert(visibleIn(1, 16) == 16)
@@ -963,7 +1083,7 @@ class StaffingUiTests(unittest.TestCase):
 
             prototype.CreateButtons({})
             local window = Windows[1]
-            assert(table.getn(Texts) == 5)
+            assert(table.getn(RowTexts()) == 3, "three visible domains")
 
             -- Summary counts only the domains of the focused army (1, 3, 4).
             assert(Texts[1].text == "3 domains | 3 eng | rep 2 reb 1 | unbuilt 7")
@@ -973,12 +1093,12 @@ class StaffingUiTests(unittest.TestCase):
 
             -- One row per listed domain, including the jobless ones (v18
             -- dropped exactly those) and the not-yet-known-owner domain.
-            assert(Texts[3].text == "#1  eng 3  rep 2  reb 1  unbuilt 7  wrk 4/6")
-            assert(Texts[3].color == "ffffd479")
-            assert(Texts[4].text == "#3  eng 0  rep 0  reb 0  unbuilt 0  wrk 0/5")
-            assert(Texts[4].color == "ffb9b9b9")
-            assert(Texts[5].text == "#4  eng 0  rep 0  reb 0  unbuilt 0  wrk 1/9")
-            assert(Texts[5].visible)
+            assert(RowTexts()[1].text == "#1  eng 3  rep 2  reb 1  unbuilt 7  wrk 4/6")
+            assert(RowTexts()[1].color == "ffffd479")
+            assert(RowTexts()[2].text == "#3  eng 0  rep 0  reb 0  unbuilt 0  wrk 0/5")
+            assert(RowTexts()[2].color == "ffb9b9b9")
+            assert(RowTexts()[3].text == "#4  eng 0  rep 0  reb 0  unbuilt 0  wrk 1/9")
+            assert(RowTexts()[3].visible)
 
             -- A domain with no staff but unbuilt structures is the alarm case
             -- the player must be able to see at a glance.
@@ -987,21 +1107,21 @@ class StaffingUiTests(unittest.TestCase):
                 Domains = { ["1"] = { Id = 1, JobWorkers = 0, JobWorkerCap = 6,
                     UnrebuiltStructures = 2, Jobs = {} } },
             } })
-            assert(Texts[3].text == "#1  eng 3  rep 0  reb 0  unbuilt 2  wrk 0/6")
+            assert(RowTexts()[1].text == "#1  eng 3  rep 0  reb 0  unbuilt 2  wrk 0/6")
             prototype.ProcessSync({ { Action = "staff", Id = 1, Count = 0 } })
-            assert(Texts[3].text == "#1  eng 0  rep 0  reb 0  unbuilt 2  wrk 0/6")
-            assert(Texts[3].color == "ffff8a7a")
+            assert(RowTexts()[1].text == "#1  eng 0  rep 0  reb 0  unbuilt 2  wrk 0/6")
+            assert(RowTexts()[1].color == "ffff8a7a")
 
             -- Rows are pooled: no new Text objects for the same domain count.
-            assert(table.getn(Texts) == 5)
+            assert(table.getn(RowTexts()) == 3)
 
             -- Staff and remove events now refresh the list, and a removed
             -- domain leaves no row behind.
             prototype.ProcessSync({ { Action = "staff", Id = 3, Count = 2 } })
-            assert(Texts[4].text == "#3  eng 2  rep 0  reb 0  unbuilt 0  wrk 0/5")
+            assert(RowTexts()[2].text == "#3  eng 2  rep 0  reb 0  unbuilt 0  wrk 0/5")
             prototype.ProcessSync({ { Action = "remove", Id = 3 } })
-            assert(Texts[4].text == "#4  eng 0  rep 0  reb 0  unbuilt 0  wrk 1/9")
-            assert(not Texts[5].visible)
+            assert(RowTexts()[2].text == "#4  eng 0  rep 0  reb 0  unbuilt 0  wrk 1/9")
+            assert(not RowTexts()[3].visible)
 
             -- The window close button collapses the list instead of destroying
             -- the panel: the buttons and totals stay reachable.
@@ -1010,13 +1130,14 @@ class StaffingUiTests(unittest.TestCase):
             local rowsGroup = Groups[3]
             local top = window.Top()
             assert(rowsGroup.hidden == true)
-            assert(window.Bottom.Get() == top + 120)
+            -- v41: folded the panel is the six-button column, 202 px tall.
+            assert(window.Bottom.Get() == top + 202)
             window.OnClose()
             assert(rowsGroup.hidden == false)
             assert(window.Bottom.Get() == top + 340)
             window.OnClose()
             assert(rowsGroup.hidden == true)
-            assert(window.Bottom.Get() == top + 120)
+            assert(window.Bottom.Get() == top + 202)
 
             prototype.SetOverlayHidden(true)
             assert(window.hidden)
@@ -1028,7 +1149,9 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
             assert(table.getn(Windows) == 2)
             -- A fresh panel starts empty: OnUIDestroyed clears the sync state.
-            assert(Texts[table.getn(Texts)].text == "no domains yet - press Draw, then drag two corners")
+            local freshRows = RowTexts()
+            assert(freshRows[1].text == "no domains yet - press Create Domain, then drag two corners",
+                "empty hint, got " .. tostring(freshRows[1].text))
         """)
 
     def test_domain_panel_clamps_rows_to_the_window_height(self):
@@ -1052,16 +1175,15 @@ class StaffingUiTests(unittest.TestCase):
             prototype.ProcessSync(batch)
 
             prototype.CreateButtons({})
-            -- The mock client is 300 px tall, so the row list is 246 px and
-            -- fits 16 rows of 15 px; the other four must not paint over the
-            -- buttons (visible in the game_28256372 screenshot).
-            assert(table.getn(Texts) == 18, "2 header lines + 16 rows, got " .. tostring(table.getn(Texts)))
-            assert(Texts[1].text == "20 domains | 20 eng | rep 0 reb 0 | unbuilt 0 | +4 below")
+            -- The mock client is 300 px tall, so the row list keeps 13 of those
+            -- pixels per row after the two header lines and the padding: 16 rows
+            -- of 15 px fit, the other four must not paint over anything.
+            assert(table.getn(RowTexts()) == 16, "rows painted: " .. tostring(table.getn(RowTexts())))
+            assert(Texts[1].text == "20 domains | 20 eng | rep 0 reb 0 | unbuilt 0 | +4 below",
+                "summary, got " .. tostring(Texts[1].text))
 
             -- Every shown row is a real domain and the pool never grows.
-            assert(Texts[3].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 1/6")
-            assert(Texts[18].text == "#16  eng 1  rep 0  reb 0  unbuilt 0  wrk 1/6")
-            assert(table.getn(Texts) == 18)
+            assert(RowTexts()[1].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 1/6")
         """)
 
     def test_the_domain_list_grows_and_scrolls(self):
@@ -1077,9 +1199,7 @@ class StaffingUiTests(unittest.TestCase):
         lua.execute(r"""
             prototype.CreateButtons({})
             local window = Windows[1]
-            -- The real client group follows the window; the stock mock is fixed.
-            window.ClientGroup.Height = function() return window.Height() - 40 end
-            window.ClientGroup.Width = function() return 316 end
+            -- The mock client group follows the window, exactly as in the game.
             window.OnClose()   -- expand: v27 opens collapsed
             assert(Groups[3].hidden == false)
 
@@ -1098,62 +1218,65 @@ class StaffingUiTests(unittest.TestCase):
             prototype.ProcessSync(batch)
 
             -- The window grows itself to fit the rows it has, up to 32 of them.
-            assert(window.Height() == 40 + 54 + 32 * 15,
+            -- 40 px chrome + two header lines, the padding and 32 rows of 15 px.
+            assert(window.Height() == 40 + 38 + 8 + 32 * 15,
                 "the panel grows to its row limit, got " .. tostring(window.Height()))
             assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | +8 below",
                 "summary, got " .. tostring(Texts[1].text))
-            assert(Texts[3].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
-            assert(Texts[34].text == "#32  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+            assert(RowTexts()[1].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+            assert(RowTexts()[32].text == "#32  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
 
             -- Scrolling by hand.
             assert(prototype.ScrollPanel(4) == true)
             assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | 4 above | +4 below",
                 "scrolled summary, got " .. tostring(Texts[1].text))
-            assert(Texts[3].text == "#5  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+            assert(RowTexts()[1].text == "#5  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
 
             -- The mouse wheel moves the same list: FAF reports one notch as
             -- +/-120 and the stock window forwards it to OnMouseWheel.
             window.OnMouseWheel(window, 120)
-            assert(Texts[3].text == "#2  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6",
-                "wheel up scrolls back, got " .. tostring(Texts[3].text))
+            assert(RowTexts()[1].text == "#2  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6",
+                "wheel up scrolls back, got " .. tostring(RowTexts()[1].text))
             window.OnMouseWheel(window, -120)
-            assert(Texts[3].text == "#5  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+            assert(RowTexts()[1].text == "#5  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
             window.OnMouseWheel(window, 600)    -- a fast flick is bounded
-            assert(Texts[3].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6",
+            assert(RowTexts()[1].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6",
                 "one event scrolls at most four notches and stops at the top, got "
-                    .. tostring(Texts[3].text))
+                    .. tostring(RowTexts()[1].text))
             assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | +8 below")
             window.OnMouseWheel(window, 0)      -- noise is ignored
-            assert(Texts[3].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+            assert(RowTexts()[1].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
 
             -- The ends clamp instead of scrolling into empty space.
             assert(prototype.ScrollPanel(1000) == true)
             assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | 8 above",
                 "bottom summary, got " .. tostring(Texts[1].text))
-            assert(Texts[34].text == "#40  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+            assert(RowTexts()[32].text == "#40  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
             assert(prototype.ScrollPanel(5) == false, "already at the bottom")
 
             -- A new domain keeps the end in view while the list is at the end.
             prototype.ProcessSync({ { Action = "upsert", Domain = {
                 Id = 41, Owner = 1, Polygon = polygon, StaffCount = 1 } } })
-            assert(string.sub(Texts[34].text, 1, 3) == "#41",
-                "the newest domain stays visible, got " .. tostring(Texts[34].text))
+            assert(string.sub(RowTexts()[32].text, 1, 3) == "#41",
+                "the newest domain stays visible, got " .. tostring(RowTexts()[32].text))
 
             -- Dragging the window shorter shows fewer rows without a new sync.
             prototype.ScrollPanel(-1000)
-            window.Bottom:Set(window.Top() + 40 + 54 + 10 * 15)
+            -- 40 px chrome + two header lines + padding + ten rows of 15 px.
+            window.Bottom:Set(window.Top() + 40 + 38 + 8 + 10 * 15)
             prototype.AnimateVisuals(0.016)
             assert(Texts[1].text == "41 domains | 41 eng | rep 0 reb 0 | unbuilt 0 | +31 below",
                 "a short window, got " .. tostring(Texts[1].text))
-            assert(Texts[12].visible == true and Texts[13].visible == false,
+            local shortRows = RowTexts()
+            assert(shortRows[10].visible == true and shortRows[11].visible == false,
                 "the short window shows exactly ten rows")
 
             -- A very tall window still stops at the row pool limit, so the row
             -- list can never grow without bound.
-            window.Bottom:Set(window.Top() + 40 + 54 + 60 * 15)
+            window.Bottom:Set(window.Top() + 40 + 38 + 8 + 60 * 15)
             prototype.AnimateVisuals(0.016)
-            assert(Texts[34].visible == true and table.getn(Texts) == 34,
-                "the row list stops at PanelRowLimit, got " .. tostring(table.getn(Texts)))
+            assert(RowTexts()[32].visible == true and table.getn(RowTexts()) == 32,
+                "the row list stops at PanelRowLimit, got " .. tostring(table.getn(RowTexts())))
         """)
 
     def test_panel_pin_locks_the_position_and_missing_window_api_is_survivable(self):
@@ -1172,6 +1295,205 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
             assert(table.getn(warnings) == 1)
             assert(string.find(warnings[1], "no window API", 1, true) ~= nil)
+        """)
+
+
+    def test_every_button_label_fits_inside_its_button(self):
+        """v41: a label may not paint outside the button that owns it."""
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ToggleLanguageMode = ToggleLanguageMode"
+        )
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_41", location = "/mock-mod" },
+            }
+            prototype.CreateButtons({})
+
+            local available = 150 - 10
+            local function checkFit(label)
+                assert(label:TextAdvance() <= available,
+                    "label overflows its button: " .. tostring(label.text)
+                        .. " (" .. tostring(label:TextAdvance()) .. " px)")
+                assert(label.size >= 8 and label.size <= 11, "font stays readable")
+            end
+
+            for index = 1, 6 do
+                checkFit(Buttons[index].label)
+                assert(string.len(Buttons[index].label.text) > 1, "no empty label")
+            end
+
+            -- The same holds for the Russian labels, which are wider.
+            prototype.ToggleLanguageMode()
+            for index = 1, 6 do
+                checkFit(Buttons[index].label)
+            end
+        """)
+
+    def test_russian_translation_switches_every_label_and_is_remembered(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "ToggleLanguageMode = ToggleLanguageMode"
+        )
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_41", location = "/mock-mod" },
+            }
+            local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 2 } },
+                { Action = "jobs", Metrics = { Assigned = 4, Completed = 3 }, Domains = {} },
+            })
+            prototype.CreateButtons({})
+
+            -- English is the source language and stays available.
+            assert(Buttons[1].label.text == "Create Domain (draw)")
+            assert(Buttons[6].label.text == "Lang: EN")
+            assert(string.sub(Texts[1].text, 1, 9) == "1 domains")
+
+            prototype.ToggleLanguageMode()
+
+            assert(Buttons[1].label.text == "Создать домен")
+            assert(Buttons[2].label.text == "Назначить инженеров")
+            assert(Buttons[3].label.text == "Удалить")
+            assert(Buttons[4].label.text == "Вид: все")
+            assert(Buttons[5].label.text == "Активность")
+            assert(Buttons[6].label.text == "Язык: RU")
+            -- Lua 5.0 strings are bytes, so Cyrillic is compared in full.
+            assert(string.find(Texts[1].text, "доменов", 1, true) ~= nil,
+                "summary follows, got " .. tostring(Texts[1].text))
+            assert(Texts[2].text == "задач 4 | готово 3 | отказов 0 | ошибок 0",
+                "jobs line follows, got " .. tostring(Texts[2].text))
+            assert(storedPreferences["supreme_commander_domain_language"] == "ru")
+
+            -- Back to English, and the preference follows.
+            prototype.ToggleLanguageMode()
+            assert(Buttons[1].label.text == "Create Domain (draw)")
+            assert(storedPreferences["supreme_commander_domain_language"] == "en")
+        """)
+
+    def test_the_language_button_starts_in_the_stored_language(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons",
+            prelude='storedPreferences["supreme_commander_domain_language"] = "ru"'
+        )
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_41", location = "/mock-mod" },
+            }
+            prototype.CreateButtons({})
+            assert(Buttons[6].label.text == "Язык: RU",
+                "stored language, got " .. tostring(Buttons[6].label.text))
+        """)
+
+    def test_active_toggle_buttons_glow_and_their_plate_never_takes_a_click(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, HandleWorldViewEvent = HandleWorldViewEvent"
+        )
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_41", location = "/mock-mod" },
+            }
+            prototype.CreateButtons({})
+
+            local function glowOf(index)
+                local glow = Buttons[index].Glow
+                assert(glow ~= nil, "every button owns a glow plate")
+                assert(glow.hitTestDisabled, "the glow never eats clicks")
+                return glow
+            end
+
+            -- Nothing glows while no mode is active.
+            for index = 1, 6 do
+                assert(glowOf(index).hidden == true)
+            end
+
+            -- Drawing mode lights up and goes out again.
+            Buttons[1].OnClick()
+            assert(glowOf(1).hidden == false)
+            assert(Buttons[1].label.color ~= nil, "the label brightens too")
+            Buttons[1].OnClick()
+            assert(glowOf(1).hidden == true)
+
+            -- The appoint and cold/hot modes glow independently.
+            Buttons[2].OnClick()
+            assert(glowOf(2).hidden == false and glowOf(3).hidden == true)
+            Buttons[2].OnClick()
+            Buttons[5].OnClick()
+            assert(glowOf(5).hidden == false and glowOf(2).hidden == true)
+            Buttons[5].OnClick()
+        """)
+
+    def test_rows_and_header_lines_are_truncated_and_never_overflow(self):
+        """v41: text that does not fit is cut with "..." and clipped."""
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync"
+        )
+        lua.execute(r"""
+            local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
+            local batch = {}
+            for id = 1, 40 do
+                table.insert(batch, { Action = "upsert", Domain = {
+                    Id = id, Owner = 1, Polygon = polygon, StaffCount = 3 } })
+            end
+            local snapshot = { Action = "jobs", Metrics = { Assigned = 40 }, Domains = {} }
+            for id = 1, 40 do
+                snapshot.Domains[tostring(id)] = {
+                    Id = id, JobWorkers = 2, JobWorkerCap = 6, Jobs = {} }
+            end
+            table.insert(batch, snapshot)
+            prototype.ProcessSync(batch)
+
+            prototype.CreateButtons({})
+            Windows[1].OnClose()   -- unfold: the list has a column only then
+
+            local columnWidth = 600 - 20 - 166 - 10 - 8
+            local function fits(textControl)
+                assert(textControl.clipToWidth == true, "every line is clipped")
+                assert(textControl:TextAdvance() <= textControl.Right() - textControl.Left(),
+                    "painted " .. tostring(textControl:TextAdvance()) .. " px into "
+                        .. tostring(textControl.Right() - textControl.Left()) .. " px")
+            end
+
+            fits(Texts[1])
+            fits(Texts[2])
+            assert(string.sub(Texts[1].text, -3) ~= "...", "the summary fits at 600 px")
+
+            local rows = RowTexts()
+            for index = 1, table.getn(rows) do
+                fits(rows[index])
+            end
+
+            -- A deliberately narrow window truncates instead of overflowing:
+            -- the player can drag the panel narrower than the list wants.
+            Windows[1].Right:Set(Windows[1].Left() + 300)
+            prototype.ProcessSync(batch)
+            local narrow = RowTexts()[1]
+            assert(string.sub(narrow.text, -3) == "...", "a narrow row ends with ...")
+            assert(narrow:TextAdvance() <= narrow.Right() - narrow.Left(),
+                "the truncated row fits its column")
+            assert(string.sub(Texts[1].text, -3) == "...", "the summary truncates too")
+            assert(columnWidth > 0)
+        """)
+
+    def test_folded_panel_is_the_button_column_and_restores_its_width(self):
+        lua = self.runtime("CreateButtons = CreateButtons, TogglePanelCollapsed = TogglePanelCollapsed")
+        lua.execute(r"""
+            prototype.CreateButtons({})
+            local window = Windows[1]
+
+            -- v27 opens folded: only the six buttons are on screen.
+            assert(window.Width() == 166, "folded width, got " .. tostring(window.Width()))
+            assert(Texts[1].visible == false, "the summary is hidden while folded")
+            assert(Texts[2].visible == false, "the jobs line is hidden while folded")
+            assert(Groups[3].hidden == true)
+
+            prototype.TogglePanelCollapsed()   -- unfold
+            assert(window.Width() >= 472, "the list gets its column back")
+            assert(Texts[1].visible == true and Texts[2].visible == true)
+            assert(Groups[3].hidden == false)
+
+            prototype.TogglePanelCollapsed()   -- fold again
+            assert(window.Width() == 166)
         """)
 
 

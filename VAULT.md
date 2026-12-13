@@ -184,6 +184,55 @@ UI-модуля: FA отдаёт из `import()` пустую таблицу д�
 `description` дополнено одним предложением про отпечаток (1959 символа), `author` без
 изменений.
 
+## 3x. Релиз v41 (2026-12-12): вертикальные кнопки, список справа, подсветка, русский язык
+
+`uid = supreme_commander_domain_41`, `version = 41`.
+
+Семь правок интерфейса по замечаниям пользователя; логика доменов не менялась.
+
+1. **Раскладка.** `PanelLayout` — таблица констант: кнопки 150×26, шаг 6,
+   отступ 8. Шесть кнопок стоят в вертикальной колонке у левого края
+   (`AtLeftTopIn`, x = 8, y = 8 + (ряд−1)·32), список — справа
+   (`GetPanelColumnWidth()` = ширина клиента − 166 − 10 − 8). Свёрнутая панель
+   сузилась до 166 px (`PanelCollapsedWidth`) и стала 202 px высотой
+   (`PanelCollapsedHeight` = 6·26 + 5·6 + 16); развёрнутая возвращает
+   `PanelExpandedWidth` (запоминается при создании и при складывании).
+   Свёрнутая — только колонка кнопок: сводка, строка задач и список скрыты.
+2. **Полупрозрачность.** `Panel:SetWindowAlpha(0.6)` — движок гасит только
+   группу текстур рамки (`Window:SetWindowAlpha` → `_windowGroup:SetAlpha`), а
+   клиентская группа остаётся контрастной; своя заливка — `730b0f12` (тёмная,
+   45%), рамка — `cc5e7c8c`.
+3. **Вписывание текста.** `EstimateTextWidth` (побайтовый обход: кириллица — два
+   байта, но один глиф), `TruncateToWidth` (режет по границам глифов, добавляет
+   «...»), `ClipTextToColumn` / `BindTextToColumn` (`SetClipToWidth(true)` +
+   ленивый `Right` через `GetPanelColumnWidth`). Сводка, строка задач и строки
+   доменов проходят через `FitPanelText`; при нулевой ширине (панель свёрнута)
+   текст не портится.
+4. **Кнопки.** `Create Domain (draw)`, `Appoint Engineers`, `Delete`,
+   `View: …`, `Change Activity`, `Lang: EN|RU`.
+5. **Подсветка.** `SetButtonGlow` показывает/скрывает `Bitmap` цвета
+   `66ffd479` поверх кнопки (создаётся после неё, `DisableHitTest`) и меняет
+   цвет подписи на `fff6f0c8`; активны `draw`, `staff`, `delete`, `activity`.
+   Суффикс `ON` из подписей убран. `SetButtonLabel` подгоняет подпись: измеряет
+   `TextAdvance`, уменьшает шрифт 11→8 pt, затем обрезает и в крайнем случае
+   клипует.
+6. **Локализация.** Новый модуль `lua/ui/game/domain_locale.lua`: таблицы `en` и
+   `ru`, `Locale.Text(key)`, `Locale.Cycle()`, предпочтение
+   `supreme_commander_domain_language`. Панель находит модуль по
+   `__active_mods` (uid-префикс) и при неудаче остаётся на английских строках из
+   `DefaultStrings`. Строка задач форматируется на рендере (`JobsSummaryArgs`),
+   поэтому переключение языка переводит и её. Заголовок окна —
+   `SC Domains` / `Домены` (короткий: стоковый тайтл-бар не умеет клипать).
+7. **Тесты.** 196/196. Новые: `test_every_button_label_fits_inside_its_button`,
+   `test_russian_translation_switches_every_label_and_is_remembered`,
+   `test_the_language_button_starts_in_the_stored_language`,
+   `test_active_toggle_buttons_glow_and_their_plate_never_takes_a_click`,
+   `test_rows_and_header_lines_are_truncated_and_never_overflow`,
+   `test_folded_panel_is_the_button_column_and_restores_its_width`. Мок UI
+   получил `Text:TextAdvance/SetFont/SetClipToWidth`, `Bitmap:Show/Hide`,
+   `Window:SetTitle/Width` и помощник `RowTexts()`; общие проверки переведены с
+   индексов `Texts[i]` на `RowTexts()`.
+
 ## 3w. Релиз v40 (2026-12-12): в архиве только файлы мода
 
 `uid = supreme_commander_domain_40`, `version = 40`.
