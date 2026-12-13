@@ -106,6 +106,8 @@ local function NewMemo()
         UpgradesFrom = {},        -- childBp -> { [parentBp] = boolean }
         BuilderFocus = {},        -- owner -> builder focus tables (when under construction)
         RecruitCenters = {},      -- owner -> recruiting domains with their centres (v36)
+        OpenWork = {},            -- domain id -> jobs that still need workers (v37)
+        WorkScore = {},           -- unit -> domain id -> walk to its work (v37)
     }
 end
 
@@ -1779,11 +1781,26 @@ local function ScoreRecruitCandidate(unit, armyFaction, domainBlueprints)
     }
 end
 
---- v36: an engineer joins the **nearest** domain that wants staff, not the
---- domain that happens to be scanned first. game_28259025 drew fifteen domains
---- over half an hour; the oldest ones kept taking every free engineer, so a new
---- zone stayed empty even with idle engineers standing next to it.
-local function CollectRecruitCenters(owner)
+--- v36/v37: who hires which engineer. The arbitration needs the recruiting
+--- domains of an army, their centres, their open work and the walk each of them
+--- asks for - all of it lives on one table so the chunk stays inside FA's 200
+--- local variables (FA compiles mods with Lua 5.0, where locals are few).
+---
+--- v36 answer to "the oldest domain takes every free engineer": an engineer goes
+--- to the nearest domain that still has a room. v37 answer to "the domain is
+--- near, but its broken building is far": the walk is measured to the work, not
+--- to the centre - a zone whose damage sits next door wins even if its centre is
+--- farther away.
+local RecruitWork = {}
+
+local function RecruitWorkPoint(position, x, z)
+    local dx = position[1] - x
+    local dz = position[3] - z
+    return dx * dx + dz * dz
+end
+
+--- Hot domains of one army with their centres, cached for the pass.
+function RecruitWork.Centers(owner)
     local cache = Memo ~= false and Memo.RecruitCenters or false
     if cache then
         local cached = cache[owner]
@@ -1809,26 +1826,138 @@ local function CollectRecruitCenters(owner)
     return list
 end
 
-local function DistanceSquared2DToPoint(position, x, z)
-    local dx = position[1] - x
-    local dz = position[3] - z
-    return dx * dx + dz * dz
+--- How many workers a job may still take (mirrors GetMaxWorkersForJob, which
+--- lives further down the file next to the job engine).
+local function RecruitWorkRoom(job)
+    if job.Kind == "repair" then
+        return MaxWorkersPerRepairJob
+    end
+    if job.Kind == "rebuild" and job.Target == false then
+        return 1
+    end
+
+    return MaxWorkersPerRebuildJob
 end
 
---- True when a closer domain of the same army still has a free slot: the
---- engineer waits for that one instead of walking to this far one.
-local function IsNearerDomainWaiting(owner, position, distSq, domainId)
-    local list = CollectRecruitCenters(owner)
+--- v37: the tasks of one domain ordered by their walk from its centre, cached
+--- for the pass. Only the first RecruitWorkJobCap entries can ever be the nearest
+--- open one, so the per-engineer comparison never walks the whole job list.
+function RecruitWork.Open(domain)
+    local JobCap = 12
+    local cache = Memo ~= false and Memo.OpenWork or false
+    if cache then
+        local cached = cache[domain.Id]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local list = {}
+    local jobs = domain.Jobs
+    local center = GetDomainCenter(domain)
+    if type(jobs) == "table" and center then
+        for _, job in pairs(jobs) do
+            if type(job) == "table" and type(job.Pos) == "table" then
+                table.insert(list, {
+                    Job = job,
+                    LegSq = RecruitWorkPoint(job.Pos, center[1], center[3]),
+                })
+            end
+        end
+        if table.getn(list) > 1 then
+            table.sort(list, function(a, b) return a.LegSq < b.LegSq end)
+        end
+        while table.getn(list) > JobCap do
+            table.remove(list)
+        end
+    end
+
+    if cache then
+        cache[domain.Id] = list
+    end
+
+    return list
+end
+
+--- A rebuild job counts only for an engineer that can build that blueprint;
+--- repairs and assists are open to any engineer (the engine validates the
+--- target when the order is issued).
+local function RecruitWorkOpenFor(job, unit)
+    if (job.WorkerCount or 0) >= RecruitWorkRoom(job) then
+        return false
+    end
+
+    if job.Kind == "rebuild" and job.BlueprintId then
+        if type(ResolveBuildableBlueprint) ~= "function" then
+            return true
+        end
+        return ResolveBuildableBlueprint(unit, job.BlueprintId) ~= nil
+    end
+
+    return true
+end
+
+--- The walk this domain really asks of an engineer: its centre (where the hire
+--- order sends it) plus the leg from the centre to the nearest task the engineer
+--- can take. Real work waiting is worth about 30 m of extra walking, so a zone
+--- with a broken building wins a modest detour but never a long one: a fresh
+--- zone drawn next to idle engineers still gets staffed (v36 behaviour).
+local function RecruitWorkWalk(domain, unit, position, centerX, centerZ)
+    local WorkPatience = 30
+    -- One pair (domain, engineer) is compared by every domain that wants that
+    -- engineer, so the walk is worked out once per pass.
+    local cache = Memo ~= false and Memo.WorkScore or false
+    local perUnit = cache and cache[unit] or false
+    if perUnit then
+        local cached = perUnit[domain.Id]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local centerDist = RecruitWorkPoint(position, centerX, centerZ)
+    local legs = RecruitWork.Open(domain)
+    local bestLeg = false
+    for index = 1, table.getn(legs) do
+        local entry = legs[index]
+        if RecruitWorkOpenFor(entry.Job, unit) then
+            bestLeg = entry.LegSq   -- the list is sorted: this is the nearest one
+            break
+        end
+    end
+
+    -- Legs are summed, not their squares: sqrt(a) + sqrt(b) keeps the ordering
+    -- of two walks honest.
+    local score = math.sqrt(centerDist)
+    if bestLeg then
+        score = score + math.sqrt(bestLeg) - WorkPatience
+    end
+
+    if cache then
+        if not perUnit then
+            perUnit = {}
+            cache[unit] = perUnit
+        end
+        perUnit[domain.Id] = score
+    end
+
+    return score
+end
+
+--- True when another domain of the same army is a better place for this engineer:
+--- it gets it to real work sooner, or - with no work anywhere - its centre is
+--- closer. A free slot is required; an exact tie goes to the older domain.
+function RecruitWork.Better(domain, unit, position, center)
+    local myScore = RecruitWorkWalk(domain, unit, position, center[1], center[3])
+    local list = RecruitWork.Centers(domain.Owner)
     for index = 1, table.getn(list) do
         local entry = list[index]
-        local otherId = entry.Domain.Id
-        if otherId ~= domainId then
-            local dist = DistanceSquared2DToPoint(position, entry.X, entry.Z)
-            local closer = dist < distSq - 0.0625   -- a quarter of a metre decides
-            if not closer and dist <= distSq + 0.0625 and otherId < domainId then
-                closer = true                        -- an exact tie: the older domain wins
-            end
-            if closer and CountMembers(entry.Domain) < AutoRecruitTarget then
+        local other = entry.Domain
+        if other.Id ~= domain.Id and CountMembers(other) < AutoRecruitTarget then
+            local otherScore = RecruitWorkWalk(other, unit, position, entry.X, entry.Z)
+            local better = otherScore < myScore - 0.25
+                or (otherScore <= myScore + 0.25 and other.Id < domain.Id)
+            if better then
                 return true
             end
         end
@@ -1953,11 +2082,11 @@ local function AutoRecruitForDomain(domain)
         local entry = eligible[index]
         local unit = entry.Unit
         if EngineerDomainByUnit[unit] == nil and domain.Members[unit] == nil then
-            -- v36: do not pull an engineer across the map when a closer zone still
-            -- needs staff - unless it already stands inside this one.
+            -- v36/v37: do not pull an engineer across the map when another zone
+            -- gets it to real work sooner - unless it already stands inside this one.
             local deferToNeighbour = entry.Inside ~= true
                 and entry.Position ~= nil
-                and IsNearerDomainWaiting(domain.Owner, entry.Position, entry.DistSq, domain.Id)
+                and RecruitWork.Better(domain, unit, entry.Position, target)
 
             -- Engineers already standing inside the domain need no navmesh
             -- query at all; moving one in needs a single bounded probe.
