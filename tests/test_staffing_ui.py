@@ -115,10 +115,14 @@ local function makeGroup(parent)
     local group = {
         parent = parent,
         Depth = { Set = function(self, value) end },
+        Left = makeLazyVar(0),
+        Top = makeLazyVar(0),
+        Right = makeLazyVar(0),
         Width = makeLazyVar(0),
         Height = makeLazyVar(0),
         Bottom = makeLazyVar(0),
         DisableHitTest = function(self) self.hitTestDisabled = true end,
+        EnableHitTest = function(self) self.hitTestDisabled = false end,
         Destroy = function(self) self.destroyed = true end,
         Hide = function(self) self.hidden = true end,
         Show = function(self) self.hidden = false end,
@@ -130,6 +134,27 @@ end
 Buttons = {}
 Texts = {}
 Windows = {}
+
+--- Puts the cursor on a control for `seconds`, the way MAUI would: a MouseEnter
+--- event, then the frame driver ticks the hover timer.
+function HoverFor(control, seconds)
+    if type(control.HandleEvent) ~= "function" then
+        return false
+    end
+    control.HandleEvent(control, { Type = "MouseEnter" })
+    local elapsed = 0
+    while elapsed < seconds do
+        prototype.AnimateVisuals(0.25)
+        elapsed = elapsed + 0.25
+    end
+    return true
+end
+
+function LeaveControl(control)
+    if type(control.HandleEvent) == "function" then
+        control.HandleEvent(control, { Type = "MouseExit" })
+    end
+end
 
 --- Rows of the domain list: everything parented to the rows group. Button
 --- labels and the header lines are Text controls too, so no test indexes Texts
@@ -228,6 +253,7 @@ UIUtil = {
             Bottom = makeLazyVar(0),
             Destroy = function(self) self.destroyed = true end,
             DisableHitTest = function(self) self.hitTestDisabled = true end,
+            EnableHitTest = function(self) self.hitTestDisabled = false end,
             SetText = function(self, value) self.text = value end,
             SetColor = function(self, value) self.color = value end,
             SetFont = function(self, family, pointSize) self.font = family; self.size = pointSize end,
@@ -259,6 +285,10 @@ UIUtil = {
             visible = true,
             Show = function(self) self.visible = true end,
             Hide = function(self) self.visible = false end,
+            EnableHitTest = function(self) self.hitTestDisabled = false end,
+            DisableHitTest = function(self) self.hitTestDisabled = true end,
+            -- MAUI buttons consume the event; the hover help wraps this method.
+            HandleEvent = function(self, event) return true end,
         }
         table.insert(Buttons, button)
         -- Stock FAF buttons put a real Text control on the button face; the mock
@@ -1089,7 +1119,10 @@ class StaffingUiTests(unittest.TestCase):
             assert(Texts[1].text == "3 domains | 3 eng | rep 2 reb 1 | unbuilt 7")
             assert(Texts[2].text == "jobs 14 | done 9 | rejects 0 | errors 0")
             assert(Texts[2].color == "ffb9b9b9")
-            assert(Texts[1].hitTestDisabled and Texts[2].hitTestDisabled)
+            -- v42: the header lines take the cursor for the hover help, but they
+            -- never consume an event, so clicks still reach the panel.
+            assert(Texts[1].hitTestDisabled == false and Texts[2].hitTestDisabled == false)
+            assert(Texts[1].HandleEvent(Texts[1], { Type = "MouseMotion" }) == false)
 
             -- One row per listed domain, including the jobless ones (v18
             -- dropped exactly those) and the not-yet-known-owner domain.
@@ -1494,6 +1527,139 @@ class StaffingUiTests(unittest.TestCase):
 
             prototype.TogglePanelCollapsed()   -- fold again
             assert(window.Width() == 166)
+        """)
+
+
+    def test_hovering_a_button_explains_it_after_a_short_rest(self):
+        """v42: the bubble waits ~1.5 s and describes the control under it."""
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, AnimateVisuals = AnimateVisuals, "
+            "Tooltip = Tooltip, ToggleLanguageMode = ToggleLanguageMode"
+        )
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_42", location = "/mock-mod" },
+            }
+            prototype.CreateButtons({})
+
+            local draw = Buttons[1]
+            -- A quick pass over the button shows nothing.
+            HoverFor(draw, 1.0)
+            assert(prototype.Tooltip.Shown == false, "no bubble after one second")
+
+            -- Resting on it opens the bubble.
+            HoverFor(draw, 0.75)
+            assert(prototype.Tooltip.Shown == true, "the bubble opens after 1.5 s")
+            assert(prototype.Tooltip.Group.hidden == false)
+            assert(prototype.Tooltip.Lines[1].text == "Create Domain (draw)",
+                "title, got " .. tostring(prototype.Tooltip.Lines[1].text))
+            local body = ""
+            for index = 2, table.getn(prototype.Tooltip.Lines) do
+                body = body .. " " .. tostring(prototype.Tooltip.Lines[index].text)
+            end
+            assert(string.find(body, "rectangle", 1, true) ~= nil,
+                "the body explains the mode, got " .. body)
+
+            -- The bubble sits beside the panel, not on top of it.
+            local client = Windows[1].ClientGroup
+            assert(prototype.Tooltip.Group.Left() >= client.Width(),
+                "bubble x " .. tostring(prototype.Tooltip.Group.Left())
+                    .. " must be right of the " .. tostring(client.Width()) .. " px panel")
+
+            -- Leaving the button closes it.
+            LeaveControl(draw)
+            assert(prototype.Tooltip.Shown == false)
+            assert(prototype.Tooltip.Group.hidden == true)
+
+            -- Another button explains itself, in the same language.
+            HoverFor(Buttons[2], 1.6)
+            assert(prototype.Tooltip.Lines[1].text == "Appoint Engineers")
+
+            -- And in Russian after the switch.
+            LeaveControl(Buttons[2])
+            prototype.ToggleLanguageMode()
+            HoverFor(Buttons[6], 1.6)
+            assert(prototype.Tooltip.Lines[1].text == "Язык: RU",
+                "title, got " .. tostring(prototype.Tooltip.Lines[1].text))
+            local russian = ""
+            for index = 2, table.getn(prototype.Tooltip.Lines) do
+                russian = russian .. " " .. tostring(prototype.Tooltip.Lines[index].text)
+            end
+            assert(string.find(russian, "язык", 1, true) ~= nil, "Russian body, got " .. russian)
+        """)
+
+    def test_hovering_a_row_describes_that_zone(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "AnimateVisuals = AnimateVisuals, Tooltip = Tooltip"
+        )
+        lua.execute(r"""
+            local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 3, Active = true } },
+                { Action = "upsert", Domain = { Id = 2, Owner = 1, Polygon = polygon, StaffCount = 0 } },
+                { Action = "jobs", Metrics = { Assigned = 5 }, Domains = {
+                    ["1"] = { Id = 1, JobWorkers = 4, JobWorkerCap = 6, UnrebuiltStructures = 2, Jobs = {
+                        { Kind = "repair" }, { Kind = "rebuild" }, { Kind = "repair" },
+                    } },
+                    ["2"] = { Id = 2, JobWorkers = 0, JobWorkerCap = 5, Jobs = {} },
+                } },
+            })
+            prototype.CreateButtons({})
+            Windows[1].OnClose()   -- the list is only visible unfolded
+
+            local rows = RowTexts()
+            assert(table.getn(rows) == 2)
+
+            -- Row 1: a hot zone with work in flight.
+            HoverFor(rows[1], 1.6)
+            assert(prototype.Tooltip.Shown == true)
+            assert(prototype.Tooltip.Lines[1].text == "Zone #1",
+                "title, got " .. tostring(prototype.Tooltip.Lines[1].text))
+            local body = ""
+            for index = 2, table.getn(prototype.Tooltip.Lines) do
+                body = body .. " " .. tostring(prototype.Tooltip.Lines[index].text)
+            end
+            assert(string.find(body, "engineers 3", 1, true) ~= nil, "staff, got " .. body)
+            assert(string.find(body, "workers 4/6", 1, true) ~= nil, "busy workers, got " .. body)
+            assert(string.find(body, "Hot:", 1, true) ~= nil, "a hot zone says so")
+
+            -- Row 2: nobody on staff, so the help says it out loud.
+            LeaveControl(rows[1])
+            HoverFor(rows[2], 1.6)
+            assert(prototype.Tooltip.Lines[1].text == "Zone #2")
+            local second = ""
+            for index = 2, table.getn(prototype.Tooltip.Lines) do
+                second = second .. " " .. tostring(prototype.Tooltip.Lines[index].text)
+            end
+            assert(string.find(second, "Cold:", 1, true) ~= nil, "cold note, got " .. second)
+            assert(string.find(second, "No engineers", 1, true) ~= nil, "staff warning, got " .. second)
+        """)
+
+    def test_the_hover_bubble_never_hangs_around(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, SetOverlayHidden = SetOverlayHidden, "
+            "TogglePanelCollapsed = TogglePanelCollapsed, AnimateVisuals = AnimateVisuals, "
+            "Tooltip = Tooltip"
+        )
+        lua.execute(r"""
+            prototype.CreateButtons({})
+            prototype.TogglePanelCollapsed()   -- v27 opens folded; unfold first
+            HoverFor(Buttons[1], 1.6)
+            assert(prototype.Tooltip.Shown == true)
+
+            -- Folding the panel must not leave a bubble floating over the map.
+            prototype.TogglePanelCollapsed()
+            assert(prototype.Tooltip.Shown == false)
+            assert(prototype.Tooltip.Group.hidden == true)
+
+            -- Nor must hiding the overlay.
+            prototype.TogglePanelCollapsed()
+            HoverFor(Buttons[1], 1.6)
+            assert(prototype.Tooltip.Shown == true)
+            prototype.SetOverlayHidden(true)
+            assert(prototype.Tooltip.Shown == false)
+            prototype.SetOverlayHidden(false)
         """)
 
 
