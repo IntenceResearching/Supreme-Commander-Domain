@@ -184,6 +184,50 @@ UI-модуля: FA отдаёт из `import()` пустую таблицу д�
 `description` дополнено одним предложением про отпечаток (1959 символа), `author` без
 изменений.
 
+## 3z. Релиз v43 (2026-12-12): язык панели из игры
+
+Запрос: «в игре выбор языка применяется для всего интерфейса. Если в игре ру — мод
+должен быть на ру, если англ — англ». То есть `Lang` не должен быть единственным
+способом получить русский интерфейс.
+
+Как язык игры устроен в FAF (исходники `develop`):
+
+- `lua/system/Localization.lua`: глобальная `__language` — код (`us` для
+  английского, `ru`, `de`, …), `okLanguage` подставляет `us`, если запрошенного
+  языка нет; `language(la)` пишет `options_overrides.language` через
+  `SetPreference`.
+- `lua/userInit.lua`: `__language = GetPreference('options_overrides.language', '')`,
+  затем при наличии `import('/lua/user/prefs.lua'):GetFromCurrentProfile('options').selectedlanguage`
+  перезаписывает `__language` и перечитывает `Localization.lua`. Комментарий там
+  же: для sim-состояния движок выставляет `__language` сам.
+- `lua/options/options.lua`: пункт «Language», `key = 'selectedlanguage'`,
+  `default = __language`, состояния — установленные каталоги `/loc/*/strings_db.lua`.
+
+Реализация в `domain_locale.lua`:
+
+- Модель стала двухуровневой: `Locale.Mode` ∈ {`auto`, `en`, `ru`} — что выбрал
+  игрок, и `Locale.Language` ∈ {`en`, `ru`} — на чём реально говорит панель
+  (`Locale.Modes`, `Locale.Mode`, `Locale.IsMode`, `Locale.Resolve`).
+- `Locale.GameLanguage()` читает `__language` в `pcall`, при пустом значении —
+  `GetPreference("options_overrides.language", "")`; `ru` → `ru`, всё остальное
+  (включая `us` и непереведённые `de`/`fr`/`pl`) → `en`. Без данных — `en`.
+- `Locale.Initialise()`: `Mode = ReadPreference() or "auto"`,
+  `Language = Resolve(Mode)`. `ReadPreference` теперь проверяет `IsMode`, поэтому
+  старый сохранённый `en`/`ru` из v41–v42 продолжает работать как закрепление.
+- `Locale.Cycle()`: из `auto` закрепляет **другой** язык (первое нажатие всегда
+  меняет то, что на экране), из закреплённого — возвращает `auto`.
+  `Locale.SetLanguage` нормализует `Language` через `Resolve` и пишет в настройки
+  уже режим (`auto`/`en`/`ru`).
+- `Locale.Label()`: `EN (auto)` / `RU (авто)` в режиме следования за игрой и
+  просто `EN`/`RU` при закреплении; ключ `auto`/`авто` добавлен в оба языка.
+  Надпись уходит и в кнопку, и в заголовок подсказки v42.
+- Текст подсказки `tipLanguage` переписан под новую механику (оба языка +
+  `DefaultStrings` прототипа).
+
+Тесты: 203 (4 новых — русская игра, английская и неподдерживаемая `de`,
+закрепление важнее языка игры с проверкой `(авто)`, отсутствие `__language` и
+настроек).
+
 ## 3y. Релиз v42 (2026-12-12): подсказки при наведении
 
 Запрос: по наведению, спустя ~1.5 с, показывать описание функционала **того

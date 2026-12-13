@@ -5,13 +5,24 @@
 -- own English defaults). Russian lives here as a full translation, so both
 -- languages are edited in one place and one cannot silently fall behind.
 --
--- The chosen language is stored in the client preferences, so it survives a
--- restart. The panel owns a "Lang: EN / Язык: RU" button that cycles it.
+-- The panel speaks the language the game itself is set to: FAF localises the
+-- whole interface from `__language` ("us" for English, "ru" for Russian, and so
+-- on), and the panel reads the same value, so a Russian game gets a Russian
+-- panel without the player doing anything. Only two translations exist here, so
+-- every other game language falls back to English.
+--
+-- The "Lang" button is an override for the rare case the player wants the panel
+-- in the other language than the rest of the game: the first press pins the
+-- other language, the second one goes back to following the game. Whatever is
+-- pinned is stored in the client preferences and survives a restart.
 local Locale = {}
 
 Locale.PreferenceId = "supreme_commander_domain_language"
+-- Languages with a translation here, and the modes the button switches between.
 Locale.Languages = { "en", "ru" }
-Locale.Language = "en"
+Locale.Modes = { "auto", "en", "ru" }
+Locale.Mode = "auto"      -- "auto" = follow the game, "en"/"ru" = pinned
+Locale.Language = "en"    -- the language actually used, always "en" or "ru"
 
 Locale.Strings = {
     en = {
@@ -39,6 +50,7 @@ Locale.Strings = {
         owner = "[%d] ",
         noScan = "no scan data yet",
         jobs = "jobs %d | done %d | rejects %d | errors %d",
+        auto = "auto",
 
         -- v42 hover help: one entry per control the cursor can rest on.
         tipDraw = "Drag a rectangle on the map to mark a new zone. A new zone starts cold: its frame is paler and it only remembers what gets destroyed - press Change Activity and click it to make it hire and rebuild.",
@@ -46,7 +58,7 @@ Locale.Strings = {
         tipRemove = "Click a zone to delete it. Its engineers are released, nothing inside is demolished and the map itself is never touched.",
         tipView = "Cycles what is drawn on the map: every zone, none, only the zone under the cursor, only your own zones, only your own zone under the cursor.",
         tipActivity = "Click a zone to switch it cold or hot. A cold zone only remembers destroyed buildings and waits; a hot zone hires engineers, repairs damage and rebuilds on its own.",
-        tipLanguage = "Switches the panel between English and Russian. The choice is remembered for the next game.",
+        tipLanguage = "By default the panel is in the language the game itself is set to. Press once to pin the other language, press again to follow the game again; the choice is remembered for the next game.",
         tipSummaryTitle = "Zone totals",
         tipSummaryBody = "Zones listed, engineers on staff, repair and rebuild jobs, unbuilt structures, and how many rows are scrolled out of sight.",
         tipJobsTitle = "Job engine",
@@ -82,6 +94,7 @@ Locale.Strings = {
         owner = "[%d] ",
         noScan = "нет данных скана",
         jobs = "задач %d | готово %d | отказов %d | ошибок %d",
+        auto = "авто",
 
         -- v42: подсказки при наведении.
         tipDraw = "Растяните прямоугольник на карте — появится новый домен. Новый домен холодный: рамка светлее, и он только запоминает разрушенное. Нажмите «Активность» и кликните по нему, чтобы он начал нанимать и восстанавливать.",
@@ -89,7 +102,7 @@ Locale.Strings = {
         tipRemove = "Кликните по домену, чтобы удалить его. Инженеры освобождаются, постройки внутри не сносятся, карта не меняется.",
         tipView = "Переключает, что рисуется на карте: все домены, ни одного, только домен под курсором, только свои, только свой под курсором.",
         tipActivity = "Кликните по домену, чтобы сделать его холодным или горячим. Холодный только помнит разрушенное и ждёт; горячий сам нанимает инженеров, чинит и восстанавливает.",
-        tipLanguage = "Переключает язык панели: английский или русский. Выбор запоминается до следующей игры.",
+        tipLanguage = "По умолчанию панель на том же языке, что и вся игра. Одно нажатие фиксирует другой язык, второе — снова следовать за игрой; выбор запоминается до следующей игры.",
         tipSummaryTitle = "Итого по доменам",
         tipSummaryBody = "Сколько доменов в списке, сколько инженеров в штате, задачи ремонта и восстановления, недостроенные здания и сколько строк прокручено за пределы окна.",
         tipJobsTitle = "Движок задач",
@@ -103,6 +116,60 @@ Locale.Strings = {
         rowHelpPending = "Часть заявок на восстановление стоит в очереди.",
     },
 }
+
+--- The language the game itself is localised with, mapped onto the two the
+--- panel ships: Russian stays Russian, everything else is English.
+function Locale.GameLanguage()
+    local code = false
+
+    -- `__language` is the code FAF localises its whole interface with ("us" for
+    -- English, "ru" for Russian, "de", "fr", ...). userInit.lua sets it from the
+    -- preferences at start-up and the engine sets it for the sim.
+    pcall(function()
+        code = __language
+    end)
+
+    if type(code) ~= "string" or string.len(code) == 0 then
+        pcall(function()
+            code = GetPreference("options_overrides.language", "")
+        end)
+    end
+
+    if type(code) ~= "string" then
+        return "en"
+    end
+
+    if string.lower(code) == "ru" then
+        return "ru"
+    end
+
+    return "en"
+end
+
+--- Which language a mode means: a pinned one as it is, "auto" as the game's.
+function Locale.Resolve(mode)
+    if mode == "en" or mode == "ru" then
+        return mode
+    end
+
+    return Locale.GameLanguage()
+end
+
+--- True when `mode` is "auto" or one of the pinned languages.
+function Locale.IsMode(mode)
+    if type(mode) ~= "string" then
+        return false
+    end
+
+    local lowered = string.lower(mode)
+    for index = 1, table.getn(Locale.Modes) do
+        if Locale.Modes[index] == lowered then
+            return true
+        end
+    end
+
+    return false
+end
 
 --- True when `code` is one of the languages this module actually ships.
 function Locale.IsSupported(code)
@@ -127,7 +194,7 @@ function Locale.ReadPreference()
     local ok, value = pcall(function()
         return GetPreference(Locale.PreferenceId)
     end)
-    if ok and Locale.IsSupported(value) then
+    if ok and Locale.IsMode(value) then
         return string.lower(value)
     end
 
@@ -140,15 +207,16 @@ function Locale.WritePreference(language)
     end)
 end
 
---- Switches the panel language. Unknown codes are ignored, so a stale
+--- Sets the mode ("auto", "en" or "ru"). Unknown codes are ignored, so a stale
 --- preference file can never leave the UI without strings.
 function Locale.SetLanguage(language)
-    if not Locale.IsSupported(language) then
+    if not Locale.IsMode(language) then
         return false
     end
 
-    Locale.Language = string.lower(language)
-    Locale.WritePreference(Locale.Language)
+    Locale.Mode = string.lower(language)
+    Locale.Language = Locale.Resolve(Locale.Mode)
+    Locale.WritePreference(Locale.Mode)
     return true
 end
 
@@ -172,36 +240,38 @@ function Locale.Text(key)
     return key
 end
 
---- Upper-case language code for the toggle button ("EN", "RU").
+--- Label for the toggle button: the language in use, plus "auto" while it
+--- simply follows the game ("EN (auto)", "RU (авто)").
 function Locale.Label()
-    return string.upper(Locale.Language)
-end
-
---- en -> ru -> en ... The panel button calls this; the preference is written,
---- so the choice is remembered.
-function Locale.Cycle()
-    local count = table.getn(Locale.Languages)
-    for index = 1, count do
-        if Locale.Languages[index] == Locale.Language then
-            local nextIndex = index + 1
-            if nextIndex > count then
-                nextIndex = 1
-            end
-            Locale.SetLanguage(Locale.Languages[nextIndex])
-            return Locale.Language
-        end
+    local label = string.upper(Locale.Language)
+    if Locale.Mode == "auto" then
+        return label .. " (" .. Locale.Text("auto") .. ")"
     end
 
-    Locale.SetLanguage(Locale.Languages[1])
+    return label
+end
+
+--- Follows the game, then pins the other language, then follows it again. The
+--- first press always changes what is on screen (it pins the language the game
+--- is *not* using), the second one goes back to the game's language.
+function Locale.Cycle()
+    if Locale.Mode == "auto" then
+        local other = "ru"
+        if Locale.Language == "ru" then
+            other = "en"
+        end
+        Locale.SetLanguage(other)
+    else
+        Locale.SetLanguage("auto")
+    end
+
     return Locale.Language
 end
 
---- Called once at load: a stored choice wins, otherwise English.
+--- Called once at load: a pinned choice wins, otherwise the game's language.
 function Locale.Initialise()
-    local stored = Locale.ReadPreference()
-    if stored then
-        Locale.Language = stored
-    end
+    Locale.Mode = Locale.ReadPreference() or "auto"
+    Locale.Language = Locale.Resolve(Locale.Mode)
     return Locale.Language
 end
 
