@@ -539,6 +539,56 @@ class TierCascadeTests(unittest.TestCase):
             assert(calls == 2, "a started build is never pulled from under the builder")
         """)
 
+    def test_a_builder_that_started_is_never_pulled_off_the_foundation(self):
+        """The snapshot lags a scan: an engineer already Building is not replaced."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                ueb1303 = { General = { UpgradesFrom = "ueb1302" } },
+                ueb1302 = { General = { UpgradesFrom = "ueb1301" } },
+                ueb1301 = { General = {} },
+            }
+
+            local mex = makeStructure({ 15, 0, 15 }, { Bp = "ueb1303" })
+            local t2 = makeJobEngineer({ 12, 0, 12 })
+            t2.CanBuild = function(self, blueprintId)
+                return blueprintId == "ueb1301" or blueprintId == "ueb1302"
+            end
+            local t3 = makeJobEngineer({ 18, 0, 18 })
+            t3.CanBuild = function(self, blueprintId) return true end
+            pushOrder(t3, 9)
+
+            ArmyBrains[1].Structures = { mex }
+            ArmyBrains[1].Engineers = { t2, t3 }
+            RosterTick()
+
+            mex.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            for _ = 1, 60 do
+                RosterTick()
+            end
+            assert(table.getn(buildCalls) == 1, "calls: " .. tostring(table.getn(buildCalls)))
+            assert(buildCalls[1].Unit == t2)
+
+            -- The T2 has started laying the foundation, but the scan has not seen
+            -- it yet: nothing may be taken away, because putting a better building
+            -- there would mean reclaiming this one first.
+            t2.States.Building = true
+            t3.Idle = true
+            t3.Queue = {}
+            for _ = 1, 3 do
+                RosterTick()
+            end
+
+            assert(table.getn(buildCalls) == 1,
+                "the started foundation stays with its builder, calls: "
+                .. tostring(table.getn(buildCalls)))
+            assert(jobMetrics().TierPreemptions == 0,
+                "preemptions: " .. tostring(jobMetrics().TierPreemptions))
+            assert(JobCount(1) == 1, "the request is still open")
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()
