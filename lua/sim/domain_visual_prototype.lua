@@ -64,8 +64,9 @@ local WorkerArriveRadiusSq = 100          -- fallback arrival radius (10 m) only
 local RebuildExactCellSnapSq = 0.25       -- 0.5 m exact-cell snap (strictly < 1.0 m adjacent 1x1 wall spacing)
 local RebuildDowngradeSnapSq = 1.0        -- 1.0 m snap only when upgrade-chain downgrade shifts skirt parity
 -- v47 tier cascade: a rebuild asks for the building the domain lost, and only an
--- engineer that can place THAT blueprint gets it for the first minute. After that
--- one tier lower is allowed, then the next one every three minutes, and so on:
+-- engineer that can place THAT blueprint gets it for the first two minutes - a
+-- busy engineer of the right tier is worth waiting for. After that one tier lower
+-- is allowed, then the next one every three minutes, and so on:
 -- the order never silently disappears, it only waits its turn. An engineer that
 -- can build a lower tier puts that up and the mod immediately orders the upgrade
 -- back to the requested blueprint (the engine turns a build on an occupied cell
@@ -73,7 +74,7 @@ local RebuildDowngradeSnapSq = 1.0        -- 1.0 m snap only when upgrade-chain 
 -- stands on the cell.
 -- One namespace instead of seven locals: the chunk sits on Lua 5.0's limit.
 local Cascade = {
-    FirstWaitScans = 12,      -- 12 scans (60 s) at the requested tier
+    FirstWaitScans = 24,      -- 24 scans (120 s) at the requested tier
     StepScans = 36,           -- +36 scans (180 s) for every tier lower
     MaxSkip = 8,              -- never walk more than the upgrade chain
     UpgradeAttempts = 6,      -- upgrade orders tried before the job waits quietly
@@ -2636,6 +2637,7 @@ ResolveBuildableBlueprint = function(unit, blueprintId)
     local visited = {}
     visited[blueprintId] = true
     local currentId = blueprintId
+    local fallbackBp, fallbackHops = false, 0
     for hops = 1, 8 do
         local bp = LookupBlueprintTable(currentId)
         local general = bp and bp.General
@@ -2647,12 +2649,32 @@ ResolveBuildableBlueprint = function(unit, blueprintId)
         end
         visited[parentId] = true
         if CanEngineerBuildBlueprint(unit, parentId) then
-            if bucket ~= false then
-                bucket[blueprintId] = { Resolved = parentId, Hops = hops }
+            -- A blueprint that exists on its own is what an empty cell takes:
+            -- asking the engine for an upgrade-only blueprint ("a T2 HQ from
+            -- scratch") is refused, and that is the impossible building the
+            -- player reported. The highest such blueprint wins, so a T2 engineer
+            -- rebuilds a T3 HQ as a T1 HQ, not as a T2 that cannot be placed.
+            if not Cascade.ParentBp(parentId) then
+                if bucket ~= false then
+                    bucket[blueprintId] = { Resolved = parentId, Hops = hops }
+                end
+                return parentId, hops
             end
-            return parentId, hops
+            -- Nothing placeable is reachable: keep the old downgrade answer so a
+            -- chain whose base is not in this engineer's menu still gets rebuilt
+            -- as far up the chain as it can.
+            if not fallbackBp then
+                fallbackBp, fallbackHops = parentId, hops
+            end
         end
         currentId = parentId
+    end
+
+    if fallbackBp then
+        if bucket ~= false then
+            bucket[blueprintId] = { Resolved = fallbackBp, Hops = fallbackHops }
+        end
+        return fallbackBp, fallbackHops
     end
 
     if bucket ~= false then
@@ -2798,6 +2820,8 @@ local JobsMetrics = {
     CascadeBuilds = 0,         -- v47: rebuilds started one tier lower
     CascadeUpgrades = 0,       -- v47: upgrade orders issued on a cascade build
     CascadeRestarts = 0,       -- v47: interim buildings lost and rebuilt
+    CascadeUpgradeWaits = 0,   -- v47: upgrades held back while a factory produces
+    CascadeNoStep = 0,         -- v47: requests with no in-place upgrade chain
 
     RejectQueue = 0,
     RejectAi = 0,
@@ -4197,6 +4221,7 @@ local function CreateJob(domain, key, kind, position, blueprintId, target, ancho
         TierUpBp = false,         -- blueprint the rebuild really asks for
         TierInterimBp = false,    -- what was actually ordered instead
         TierPhase = false,        -- "upgrade" while waiting for the interim to grow
+        TierStepBp = false,       -- blueprint of the next upgrade step in place
         TierUpAttempts = 0,       -- upgrade orders tried
         TierUpRetryTick = 0,      -- earliest scan of the next upgrade attempt
     }
@@ -5221,6 +5246,77 @@ end
 --- v47: is `blueprintId` the building the request really means? The engine swaps
 --- the unit's blueprint in place on an upgrade, so "the asked-for building stands
 --- here" is a blueprint id comparison.
+--- v47: the blueprint `blueprintId` is upgraded in place from, or false when it
+--- stands on its own. Upgrade chains are one-directional blueprint data, so this
+--- is the only place that knows how to read them.
+function Cascade.ParentBp(blueprintId)
+    if type(blueprintId) ~= "string" then
+        return false
+    end
+
+    local bp = LookupBlueprintTable(blueprintId)
+    local general = bp and bp.General
+    local parent = general and (general.UpgradesFrom or general.UpgradesFromBase)
+    if type(parent) ~= "string" or string.len(parent) == 0 or parent == "none" then
+        return false
+    end
+
+    return parent
+end
+
+--- v47: the blueprint the engine will accept for an in-place upgrade that moves
+--- `currentBp` one step towards `requestedBp`. Upgrades go one step at a time - a
+--- T1 HQ cannot be turned into a T3 HQ by a single order - and a support factory
+--- has no upgrade chain at all, so `false` here means "this cell can only be built
+--- from scratch".
+function Cascade.NextStep(currentBp, requestedBp)
+    if type(currentBp) ~= "string" or type(requestedBp) ~= "string" then
+        return false
+    end
+    if string.lower(currentBp) == string.lower(requestedBp) then
+        return requestedBp
+    end
+
+    local levelBp = requestedBp
+    local visited = {}
+    for _ = 1, 12 do
+        visited[levelBp] = true
+        local parent = Cascade.ParentBp(levelBp)
+        if not parent or visited[parent] then
+            return false
+        end
+        if string.lower(parent) == string.lower(currentBp) then
+            return levelBp
+        end
+        levelBp = parent
+    end
+
+    return false
+end
+
+--- v47: is the player producing from this factory right now? An upgrade order
+--- drops whatever the factory was building, so the cascade waits for it to fall
+--- idle instead of wiping the player's queue.
+function Cascade.FactoryBusy(rec)
+    local unit = rec and rec.Unit
+    if unit == nil then
+        return false
+    end
+
+    local ok, beingBuilt = pcall(function()
+        return unit.UnitBeingBuilt
+    end)
+    if ok and beingBuilt ~= nil then
+        return true
+    end
+
+    local queueOk, queue = pcall(function()
+        return unit:GetCommandQueue()
+    end)
+
+    return queueOk and type(queue) == "table" and table.getn(queue) > 0
+end
+
 function Cascade.IsRequested(blueprintId, expectedBp)
     if type(blueprintId) ~= "string" or type(expectedBp) ~= "string" then
         return false
@@ -5233,7 +5329,7 @@ end
 --- that can place the requested blueprint itself will do: the upgrade order is
 --- that blueprint, and handing a lower tier to the engine is exactly what left the
 --- domain with a T2 where a T3 stood.
-function Cascade.FindEngineer(domain, job)
+function Cascade.FindEngineer(domain, job, stepBp)
     local units = CollectAutoRecruitUnits(domain.Owner)
     if not units then
         return false
@@ -5248,11 +5344,11 @@ function Cascade.FindEngineer(domain, job)
         then
             local freeOk = CheckFreeUnitState(unit, domain.Owner)
             if freeOk then
-                -- The upgrade order is the asked-for blueprint itself. There is
-                -- no "one tier down" here: the engine would refuse it, and a
-                -- lower tier ordered instead is exactly the mistake that made
-                -- the report.
-                if CanEngineerBuildBlueprint(unit, job.TierUpBp) then
+                -- The upgrade order is this exact step of the chain. There is no
+                -- "one tier down" here: the engine would refuse it, and a lower
+                -- tier ordered instead is exactly the mistake that made the
+                -- report.
+                if CanEngineerBuildBlueprint(unit, stepBp) then
                     local pos = ReadUnitPosition(unit)
                     local dist = pos and DistanceSquared2D(pos, job.Pos) or MaximumFiniteInput
                     if dist < bestDist then
@@ -5269,7 +5365,7 @@ end
 --- v47: puts the requested blueprint on the cell where the interim building
 --- stands. For the engine that is an in-place upgrade, and it is the whole point
 --- of the cascade: the lower tier only bridges the wait.
-function Cascade.OrderUpgrade(domain, job, unit)
+function Cascade.OrderUpgrade(domain, job, unit, stepBp)
     if not IsEngineFunction(IssueBuildMobile) or unit == nil then
         return false
     end
@@ -5288,7 +5384,7 @@ function Cascade.OrderUpgrade(domain, job, unit)
     job.TierUpAttempts = (job.TierUpAttempts or 0) + 1
     job.TierUpRetryTick = JobsTickCounter + Cascade.UpgradeRetryScans
 
-    local ordered = pcall(IssueBuildMobile, { unit }, job.Pos, job.TierUpBp, {})
+    local ordered = pcall(IssueBuildMobile, { unit }, job.Pos, stepBp or job.TierUpBp, {})
     if not ordered then
         return false
     end
@@ -5301,8 +5397,10 @@ function Cascade.OrderUpgrade(domain, job, unit)
     JobsMetrics.CascadeUpgrades = (JobsMetrics.CascadeUpgrades or 0) + 1
     JobsDirty = true
     LOG(string.format(
-        "Supreme Commander Domain E4: job %s orders the upgrade back to %s at (%.1f, %.1f) (attempt %d)",
+        "Supreme Commander Domain E4: job %s orders the upgrade %s -> %s (asking for %s) at (%.1f, %.1f) (attempt %d)",
         tostring(job.Key),
+        tostring(job.TierStepFrom or "?"),
+        tostring(stepBp or job.TierUpBp),
         tostring(job.TierUpBp),
         job.Pos[1],
         job.Pos[3],
@@ -5363,14 +5461,66 @@ function Cascade.Process(domain, job, rec)
             return true
         end
 
-        -- 2b) Order the upgrade when nobody is on it and the retry clock allows.
+        -- 2b) Order the next upgrade step when nobody is on it and the retry
+        --     clock allows. The chain is walked one step at a time: a T1 HQ becomes
+        --     a T2 HQ first, a T3 HQ only after that (the engine refuses to skip).
+        --
+        --     The next rung is recomputed every pass: as soon as an upgrade lands
+        --     the chain moves on, and a new rung starts with a fresh budget
+        --     instead of waiting out the retry pause of the rung before it.
+        local stepBp = false
+        if rec and job.TierUpBp and not Cascade.IsRequested(rec.Bp, job.TierUpBp) then
+            stepBp = Cascade.NextStep(rec.Bp, job.TierUpBp)
+            if stepBp and stepBp ~= job.TierStepBp then
+                job.TierStepBp = stepBp
+                job.TierStepFrom = rec.Bp
+                job.TierUpAttempts = 0
+                job.TierUpRetryTick = 0
+                JobsDirty = true
+            end
+        end
+
         if (job.WorkerCount or 0) == 0
             and (job.TierUpAttempts or 0) < Cascade.UpgradeAttempts
             and JobsTickCounter >= (job.TierUpRetryTick or 0)
         then
-            local engineer = Cascade.FindEngineer(domain, job)
-            if engineer then
-                Cascade.OrderUpgrade(domain, job, engineer)
+            -- A factory the player is producing from stays untouched for now: an
+            -- upgrade order drops whatever it was building, and the mod never
+            -- throws away the player's queue to reach its own goal.
+            if rec and rec.IsFactory and Cascade.FactoryBusy(rec) then
+                job.TierUpRetryTick = JobsTickCounter + Cascade.UpgradeRetryScans
+                if not job.TierBusyLogged then
+                    job.TierBusyLogged = true
+                    JobsMetrics.CascadeUpgradeWaits = (JobsMetrics.CascadeUpgradeWaits or 0) + 1
+                    JobsDirty = true
+                    LOG(string.format(
+                        "Supreme Commander Domain E4: job %s keeps the factory at (%.1f, %.1f) as it is while it produces - the upgrade to %s waits",
+                        tostring(job.Key),
+                        job.Pos[1],
+                        job.Pos[3],
+                        tostring(job.TierUpBp)
+                    ))
+                end
+                return false
+            end
+
+            if stepBp then
+                local engineer = Cascade.FindEngineer(domain, job, stepBp)
+                if engineer then
+                    Cascade.OrderUpgrade(domain, job, engineer, stepBp)
+                end
+            elseif not job.TierNoStepLogged then
+                job.TierNoStepLogged = true
+                JobsMetrics.CascadeNoStep = (JobsMetrics.CascadeNoStep or 0) + 1
+                JobsDirty = true
+                LOG(string.format(
+                    "Supreme Commander Domain E4: job %s cannot upgrade %s to %s at (%.1f, %.1f) - no in-place chain; the request stays open",
+                    tostring(job.Key),
+                    tostring(rec and rec.Bp or "nothing"),
+                    tostring(job.TierUpBp),
+                    job.Pos[1],
+                    job.Pos[3]
+                ))
             end
         end
 
