@@ -26,8 +26,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SUMS = ROOT / "SHA256SUMS.txt"
 
-# Документация, которая едет вместе с игровым модом (как в v20…v29).
-MAIN_DOCS = ("README.md", "VAULT.md", "PLAN.md", "JOBS.md", "E2-TEST.md", "RECONNAISSANCE.md", "DESYNC.md")
+# В архив мода попадают ТОЛЬКО файлы мода: mod_info.lua + hook/ + lua/.
+# Документация (README, PLAN, JOBS, VAULT, E2-TEST, RECONNAISSANCE, DESYNC)
+# остаётся в репозитории и в папку мода не ставится: это не часть мода.
 
 MAIN_PATTERN = "Supreme-Commander-Domain-E4-v{version}.zip"
 PROBE_PATTERN = "Desync-Probe-v{version}.zip"
@@ -131,14 +132,14 @@ def main(argv):
         MAIN_PATTERN.format(version=main_version),
         "faf-base-domains",
         ("hook", "lua"),
-        ("mod_info.lua",) + MAIN_DOCS,
+        ("mod_info.lua",),
     )
     probe_archive, probe_count = build(
         probe_dir,
         PROBE_PATTERN.format(version=probe_version),
         "desync-probe",
         ("hook", "lua"),
-        ("mod_info.lua", "README.md"),
+        ("mod_info.lua",),
     )
 
     removed = []

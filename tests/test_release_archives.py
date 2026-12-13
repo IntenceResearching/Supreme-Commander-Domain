@@ -84,6 +84,29 @@ class ReleaseArchiveTests(unittest.TestCase):
         for prefix, _folder, _source, keep, found in archives():
             self.assertLessEqual(len(found), keep, "{} archives: {}".format(prefix, [path.name for _, path in found]))
 
+    def test_current_archive_ships_only_mod_files(self):
+        """В архиве текущей сборки только то, что грузит движок: mod_info.lua, hook/, lua/.
+
+        Документация (README, PLAN, JOBS, VAULT, E2-TEST, RECONNAISSANCE,
+        DESYNC) живёт в репозитории: в папке мода ей делать нечего. Правило
+        введено в v40; архивы v30…v39 ещё возили доки и лежат в дереве только
+        как история сборок, поэтому проверяется самая свежая сборка каждого мода.
+        """
+        for _prefix, folder, _source, _keep, found in archives():
+            self.assertTrue(found)
+            _version, path = found[-1]
+            with zipfile.ZipFile(path) as handle:
+                names = handle.namelist()
+            for name in names:
+                self.assertTrue(name.startswith(folder + "/"), name)
+                inner = name[len(folder) + 1:]
+                self.assertTrue(
+                    inner == "mod_info.lua" or inner.startswith("hook/") or inner.startswith("lua/"),
+                    "{}: {} не файл мода".format(path.name, name),
+                )
+                self.assertFalse(inner.lower().endswith((".md", ".txt", ".pdf")), name)
+
+
     def test_probe_archive_has_no_options_and_no_ui(self):
         _prefix, _folder, _source, _keep, found = next(item for item in archives() if item[1] == "desync-probe")
         with zipfile.ZipFile(found[-1][1]) as handle:
