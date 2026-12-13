@@ -551,5 +551,116 @@ class AutoRecruitTests(unittest.TestCase):
         """)
 
 
+    def test_an_engineer_goes_where_the_broken_building_is(self):
+        lua = self.runtime()
+        lua.execute(r"""
+            -- The complaint behind v37: a zone next to the engineer whose broken
+            -- building sits far from its own centre, versus a farther zone whose
+            -- damage is next door. The engineer should end up at the work.
+            local function makeDomainStruct(bpId, x, z)
+                local s = {
+                    Army = 1,
+                    Kind = "structure",
+                    Position = { x, 0, z },
+                    Blueprint = { BlueprintId = bpId },
+                }
+                function s:GetPosition() return self.Position end
+                function s:GetBlueprint() return self.Blueprint end
+                return s
+            end
+
+            worldStructures = {
+                makeDomainStruct("ueb1103", 95, 3),   -- inside domain 1, far from its centre (50, 10)
+                makeDomainStruct("ueb1103", 5, 85),   -- inside domain 2, next to its centre (15, 75)
+            }
+            worldUnits = {}
+
+            -- Domain 1: wide strip right in front of the engineer, but its loss
+            -- is at the far end. Domain 2: a small zone much farther away whose
+            -- loss is a few metres from its centre.
+            Create({ Active = true, Polygon = {
+                { 0, 0, 0 }, { 100, 0, 0 }, { 100, 0, 20 }, { 0, 0, 20 },
+            } })
+            Create({ Active = true, Polygon = {
+                { 0, 0, 60 }, { 30, 0, 60 }, { 30, 0, 90 }, { 0, 0, 90 },
+            } })
+
+            RosterTick()          -- baseline structure snapshot
+            worldStructures = {}  -- both buildings destroyed
+            RosterTick()          -- two rebuild jobs registered
+
+            local snap = GetJobsSnapshot()
+            assert(table.getn(snap.Domains["1"].Jobs) == 1)
+            assert(table.getn(snap.Domains["2"].Jobs) == 1)
+
+            local free = makeEngineer({
+                EntityId = 71, Tech = 2, Position = { 30, 0, 35 },
+                Buildable = { ueb1103 = true },
+            })
+            worldUnits = { free }
+
+            RosterTick()
+
+            -- Centre distance says domain 1 (32 m) over domain 2 (43 m); the
+            -- walk to the work says the other way round (78 m vs 57 m).
+            assert(latestStaffCount(2) == 1, "the zone with the work next door hires")
+            assert(latestStaffCount(1) == 0, "the near zone with far-away damage does not")
+            assert(table.getn(moveTargets) == 1)
+            assert(math.abs(moveTargets[1][1] - 15) < 0.0001)
+            assert(math.abs(moveTargets[1][2] - 75) < 0.0001)
+        """)
+
+    def test_a_fresh_zone_next_to_idle_engineers_still_gets_staffed(self):
+        lua = self.runtime()
+        lua.execute(r"""
+            -- The other side of v37: work waiting must not make a fresh zone
+            -- unstaffable. Here the empty zone is clearly closer, while the zone
+            -- with a rebuild is far away, so the engineer still joins the empty one.
+            local function makeDomainStruct(bpId, x, z)
+                local s = {
+                    Army = 1,
+                    Kind = "structure",
+                    Position = { x, 0, z },
+                    Blueprint = { BlueprintId = bpId },
+                }
+                function s:GetPosition() return self.Position end
+                function s:GetBlueprint() return self.Blueprint end
+                return s
+            end
+
+            worldStructures = {
+                makeDomainStruct("ueb1103", 2, 2),   -- inside domain 2 only
+            }
+            worldUnits = {}
+
+            Create({ Active = true, Polygon = {
+                { 20, 0, 30 }, { 40, 0, 30 }, { 40, 0, 50 }, { 20, 0, 50 },
+            } })                                     -- domain 1: empty, centre (30, 40)
+            Create({ Active = true, Polygon = {
+                { 0, 0, 0 }, { 20, 0, 0 }, { 20, 0, 20 }, { 0, 0, 20 },
+            } })                                     -- domain 2: rebuild waiting, centre (10, 10)
+
+            RosterTick()
+            worldStructures = {}
+            RosterTick()
+            assert(table.getn(GetJobsSnapshot().Domains["2"].Jobs) == 1)
+
+            local free = makeEngineer({
+                EntityId = 72, Tech = 2, Position = { 45, 0, 35 },
+                Buildable = { ueb1103 = true },
+            })
+            worldUnits = { free }
+
+            RosterTick()
+
+            -- Empty zone: 16 m to its centre. Working zone: 43 m to its centre
+            -- plus 11 m to the loss. The empty one is close enough to win.
+            assert(latestStaffCount(1) == 1, "a fresh nearby zone is not starved by distant work")
+            assert(latestStaffCount(2) == 0)
+            assert(math.abs(moveTargets[1][1] - 30) < 0.0001)
+            assert(math.abs(moveTargets[1][2] - 40) < 0.0001)
+        """)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
