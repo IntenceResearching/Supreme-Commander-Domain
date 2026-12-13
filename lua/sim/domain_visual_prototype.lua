@@ -108,6 +108,8 @@ local function NewMemo()
         RecruitCenters = {},      -- owner -> recruiting domains with their centres (v36)
         OpenWork = {},            -- domain id -> jobs that still need workers (v37)
         WorkScore = {},           -- unit -> domain id -> walk to its work (v37)
+        ParkRank = {},            -- domain id -> member ranks for parking (v38)
+        ParkShields = {},         -- domain id -> shield generators inside (v38)
     }
 end
 
@@ -1791,6 +1793,19 @@ end
 --- near, but its broken building is far": the walk is measured to the work, not
 --- to the centre - a zone whose damage sits next door wins even if its centre is
 --- farther away.
+--- v38: where idle engineers stand. The table is declared here because
+--- AutoRecruitForDomain needs the parking target, while the helpers are defined
+--- next to the job engine (they read JobByUnit and the structure snapshot).
+local Park = {
+    RadiusSq = 400,        -- 20 m: inside the dome (or near the centre) already counts
+                           -- as parked, so nobody is nudged a few metres and then
+                           -- misses a job that appears while it walks
+    RingRadius = 12,       -- parking ring radius around a shield generator
+    PerShield = 6,         -- parking slots on one shield before the centre takes over
+    RechargeRatio = 0.9,   -- domes below 90% get idle engineers
+    FullRatio = 0.99,      -- a dome at 99% is done
+}
+
 local RecruitWork = {}
 
 local function RecruitWorkPoint(position, x, z)
@@ -2105,9 +2120,21 @@ local function AutoRecruitForDomain(domain)
                 EngineerDomainByUnit[unit] = domain.Id
                 recruited = recruited + 1
 
+                -- v38: walk to the parking spot (under a shield generator when
+                -- the domain has one) instead of the bare centre.
+                local moveTarget = target
+                local parkSpot = Park.SpotFor and Park.SpotFor(domain, unit) or false
+                if parkSpot then
+                    moveTarget = parkSpot
+                end
+
+                -- The navmesh was already probed for `target`; reuse that probe
+                -- only when the parking spot is the same point (no shield in the
+                -- domain), otherwise the new destination needs its own probe.
+                local sameTarget = DistanceSquared2D(moveTarget, target) < 0.0625
                 if entry.Inside then
                     alreadyInside = alreadyInside + 1
-                elseif TryIssueDomainMove(domain, unit, target, not entry.Inside) then
+                elseif TryIssueDomainMove(domain, unit, moveTarget, (not entry.Inside) and sameTarget) then
                     moved = moved + 1
                 end
             end
@@ -2816,6 +2843,238 @@ end
 function ScanMemory.WasCompleted(domain, pKey)
     return type(domain.CompletedPositions) == "table"
         and domain.CompletedPositions[pKey] == true
+end
+
+-- ============================================================================
+-- v38: where idle engineers stand. Standing on the building that was just
+-- repaired keeps them in the line of fire and bunches the whole staff on one
+-- spot, so a member without a job parks under a shield generator of its domain -
+-- spread over all of them - or in the domain centre when there is no shield.
+-- A domain with nothing broken also puts its idle engineers on the domes
+-- themselves: repairing a shield generator recharges the shield (FAF shield
+-- assist), which is exactly the free-time job that was missing.
+-- ============================================================================
+--- A structure with an active shield: FAF's Unit.lua sets MyShield for every
+--- unit whose blueprint carries a shield, and removes it when the shield dies.
+function Park.IsShield(unit)
+    if unit == nil then
+        return false
+    end
+
+    local ok, shield = pcall(function()
+        return unit.MyShield
+    end)
+
+    return ok and shield ~= nil and shield ~= false
+end
+
+--- Shield strength 0..1, or false when the engine cannot tell.
+function Park.Ratio(unit)
+    if unit == nil then
+        return false
+    end
+
+    local ok, ratio = pcall(function()
+        if not IsEngineFunction(unit.GetShieldRatio) then
+            return false
+        end
+        return unit:GetShieldRatio()
+    end)
+    if not ok or not IsFiniteNumber(ratio) or ratio < 0 then
+        return false
+    end
+
+    return ratio
+end
+
+--- False when the player switched the shield off: repairing it would do nothing.
+function Park.IsUp(unit)
+    if unit == nil then
+        return false
+    end
+
+    local ok, up = pcall(function()
+        if not IsEngineFunction(unit.ShieldIsOn) then
+            return true
+        end
+        return unit:ShieldIsOn()
+    end)
+
+    return ok and up == true
+end
+
+--- Shield generators of a domain (alive, not under construction), cached for the
+--- pass. Order is deterministic so parking slots never shuffle by hash order.
+function Park.Shields(domain)
+    local cache = Memo ~= false and Memo.ParkShields or false
+    if cache then
+        local cached = cache[domain.Id]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local list = {}
+    local structures = domain.Structures
+    if type(structures) == "table" then
+        for unit, rec in pairs(structures) do
+            if rec and not rec.BeingBuilt and IsEntity(unit) and not unit.Dead
+                and Park.IsShield(unit)
+            then
+                table.insert(list, { Unit = unit, Pos = rec.Pos })
+            end
+        end
+        table.sort(list, function(a, b)
+            local idA = a.Unit.EntityId or 0
+            local idB = b.Unit.EntityId or 0
+            if idA ~= idB then
+                return idA < idB
+            end
+            return tostring(a.Unit) < tostring(b.Unit)
+        end)
+    end
+
+    if cache then
+        cache[domain.Id] = list
+    end
+
+    return list
+end
+
+--- Members of a domain ordered by EntityId, cached for the pass. The rank drives
+--- both the shield choice and the parking slot, so an engineer keeps its place
+--- while the roster is unchanged.
+function Park.Ranks(domain)
+    local members = domain.Members
+    local empty = { Order = {}, Count = 0, Raw = 0 }
+    if type(members) ~= "table" then
+        return empty
+    end
+
+    local raw = 0
+    for _ in pairs(members) do
+        raw = raw + 1
+    end
+
+    local cache = Memo ~= false and Memo.ParkRank or false
+    if cache then
+        local cached = cache[domain.Id]
+        if cached ~= nil and cached.Raw == raw then
+            return cached
+        end
+    end
+
+    local order = {}
+    for unit in pairs(members) do
+        if IsEntity(unit) and not unit.Dead then
+            table.insert(order, unit)
+        end
+    end
+    table.sort(order, function(a, b)
+        local idA = a.EntityId or 0
+        local idB = b.EntityId or 0
+        if idA ~= idB then
+            return idA < idB
+        end
+        return tostring(a) < tostring(b)
+    end)
+
+    local ranks = { Order = order, Count = table.getn(order), Raw = raw }
+    for index = 1, ranks.Count do
+        ranks[order[index]] = index
+    end
+
+    if cache then
+        cache[domain.Id] = ranks
+    end
+
+    return ranks
+end
+
+--- The safe spot of one member: a slot on the ring of a shield generator (the
+--- roster is dealt round-robin over the shields, so 15 engineers spread over all
+--- of them instead of stacking on one), the generator itself when the ring spot
+--- falls outside the domain, or the domain centre when no shield is parked on.
+function Park.Spot(domain, unit)
+    local center = GetDomainCenter(domain)
+    local shields = Park.Shields(domain)
+    local count = table.getn(shields)
+    if count == 0 or not center then
+        return center
+    end
+
+    local ranks = Park.Ranks(domain)
+    local rank = ranks[unit]
+    if not rank then
+        return center
+    end
+
+    local which = math.mod(rank - 1, count) + 1
+    local slot = math.floor((rank - 1) / count)
+    if slot >= Park.PerShield then
+        return center      -- more engineers than ring slots: the centre takes them
+    end
+
+    local pos = shields[which].Pos
+    if slot == 0 then
+        return { pos[1], pos[2], pos[3] }
+    end
+
+    local angle = (slot - 1) * (2 * math.pi / (Park.PerShield - 1))
+    local spot = {
+        pos[1] + math.cos(angle) * Park.RingRadius,
+        pos[2],
+        pos[3] + math.sin(angle) * Park.RingRadius,
+    }
+    if not IsPointInsidePolygon(spot, domain.Polygon) then
+        return { pos[1], pos[2], pos[3] }
+    end
+
+    return spot
+end
+
+function Park.SpotFor(domain, unit)
+    if not CanWorkDomain(domain) then
+        return false
+    end
+
+    return Park.Spot(domain, unit)
+end
+
+--- Walk every idle member to its spot. Busy units are left alone: a released
+--- engineer still carries a tracked move, and TryIssueDomainMove refuses that by
+--- itself, so no extra order can ever overwrite a player command.
+function Park.Tick(domain)
+    if not CanWorkDomain(domain) then
+        return 0
+    end
+
+    local ranks = Park.Ranks(domain)
+    if ranks.Count == 0 then
+        return 0
+    end
+
+    local moved = 0
+    for index = 1, ranks.Count do
+        local unit = ranks.Order[index]
+        if JobByUnit[unit] == nil then
+            local spot = Park.Spot(domain, unit)
+            if spot then
+                local pos = ReadUnitPosition(unit)
+                if pos and DistanceSquared2D(pos, spot) > Park.RadiusSq then
+                    if TryIssueDomainMove(domain, unit, spot) then
+                        moved = moved + 1
+                    end
+                end
+            end
+        end
+    end
+
+    if moved > 0 then
+        JobsMetrics.ParkMoves = (JobsMetrics.ParkMoves or 0) + moved
+    end
+
+    return moved
 end
 
 -- Engine truth for Ctrl+K, independent of our hook: FAF's lua/selfdestruct.lua
@@ -4691,7 +4950,15 @@ local function ProcessJob(domain, job)
     -- 3) completion checks
     if job.Target and rec then
         if job.Kind == "repair" then
-            if rec.Hp >= RepairHealthThreshold then
+            if job.ShieldRecharge then
+                -- v38: a dome job is done when the shield itself is full.
+                local ratio = Park.Ratio(job.Target)
+                if ratio == false or ratio >= Park.FullRatio then
+                    JobsMetrics.ShieldRecharged = (JobsMetrics.ShieldRecharged or 0) + 1
+                    FinishJob(domain, job, "shield recharged", false)
+                    return
+                end
+            elseif rec.Hp >= RepairHealthThreshold then
                 FinishJob(domain, job, "repaired", false)
                 return
             end
@@ -4716,7 +4983,12 @@ local function ProcessJob(domain, job)
     local progressMetric = false
     if job.Target and rec then
         if job.Kind == "repair" then
-            progressMetric = rec.Hp
+            if job.ShieldRecharge then
+                local ratio = Park.Ratio(job.Target)
+                progressMetric = (ratio == false) and false or ratio
+            else
+                progressMetric = rec.Hp
+            end
         elseif rec.BeingBuilt then
             progressMetric = rec.Progress
         end
@@ -5459,6 +5731,62 @@ local function CollectDomainStructureCandidates(domain, structures)
     return candidates
 end
 
+--- v38: a domain with nothing broken puts its idle engineers on the domes.
+--- Repairing a shield generator recharges the shield itself (FAF shield assist),
+--- so between fights the domes are topped back up instead of the staff standing
+--- around. Kept out of ScanStructuresForDomain: that function is at Lua 5.0's
+--- 32-upvalue ceiling.
+function ScanMemory.CreateShieldJobs(domain, seen)
+    if not CanWorkDomain(domain) then
+        return 0
+    end
+
+    for _ in pairs(DomainJobs(domain)) do
+        return 0   -- real work first: shields wait while anything is broken
+    end
+
+    local domes = {}
+    for unit, rec in pairs(seen) do
+        if not rec.BeingBuilt and Park.IsShield(unit) then
+            local ratio = Park.Ratio(unit)
+            if ratio and ratio < Park.RechargeRatio and Park.IsUp(unit) then
+                table.insert(domes, { Unit = unit, Rec = rec, Ratio = ratio })
+            end
+        end
+    end
+    if table.getn(domes) == 0 then
+        return 0
+    end
+
+    table.sort(domes, function(a, b)
+        if a.Ratio ~= b.Ratio then
+            return a.Ratio < b.Ratio
+        end
+        return (a.Unit.EntityId or 0) < (b.Unit.EntityId or 0)
+    end)
+
+    local created = 0
+    for index = 1, table.getn(domes) do
+        local entry = domes[index]
+        local dome = CreateJob(
+            domain,
+            "shield:" .. tostring(entry.Unit.EntityId or PositionKey(entry.Rec.Pos)),
+            "repair",
+            entry.Rec.Pos,
+            entry.Rec.Bp,
+            entry.Unit,
+            false
+        )
+        if dome then
+            dome.ShieldRecharge = true
+            JobsMetrics.ShieldRecharges = (JobsMetrics.ShieldRecharges or 0) + 1
+            created = created + 1
+        end
+    end
+
+    return created
+end
+
 local function ScanStructuresForDomain(domain, candidates, builderFocus)
     -- Enumeration unavailable this tick: keep the previous snapshot. Diffing
     -- against an empty world would spawn mass rebuild jobs.
@@ -5875,6 +6203,10 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
         end
     end
 
+    -- 4) SHIELD RECHARGE LAST (see ScanMemory.CreateShieldJobs: the scan itself
+    --    is at Lua 5.0's upvalue ceiling, so the phase lives on the table).
+    ScanMemory.CreateShieldJobs(domain, seen)
+
     -- prune bookkeeping for units that left the snapshot
     for unit in pairs(domain.IgnoredStructures) do
         if seen[unit] == nil then
@@ -5900,9 +6232,13 @@ local function ProcessPendingHomeMoves()
         local domain = Domains[entry.DomainId]
 
         if aliveRead and alive and domain then
-            local center = GetDomainCenter(domain)
-            if center then
-                local issued, reason = TryIssueDomainMove(domain, unit, center)
+            -- v38: "home" is the parking spot, not the bare centre.
+            local spot = Park.SpotFor(domain, unit)
+            if not spot then
+                spot = GetDomainCenter(domain)
+            end
+            if spot then
+                local issued, reason = TryIssueDomainMove(domain, unit, spot)
                 if issued or reason == "unit is already at the selected point" then
                     JobsMetrics.HomeMoves = JobsMetrics.HomeMoves + 1
                 else
@@ -5937,6 +6273,7 @@ local function BuildJobsSnapshot()
                 Workers = job.WorkerCount,
                 Anchor = job.Anchor,
                 HasTarget = job.Target and true or false,
+                Shield = job.ShieldRecharge and true or false,
                 AdoptedUnfinished = job.AdoptedUnfinished and true or false,
                 Pos = { job.Pos[1], job.Pos[2], job.Pos[3] },
             })
@@ -6045,6 +6382,10 @@ local function ProcessDomainJobsCycle(domain)
             processList(repairJobs)
         end
     end
+
+    -- v38: everyone who is not on a job walks to the parking spot (a shield
+    -- generator ring or the centre) instead of standing on the repaired building.
+    Park.Tick(domain)
 end
 
 -- Domains are ordered by owner then id so that one army's domains stay
@@ -6358,4 +6699,29 @@ end
 
 function GetJobsSnapshot()
     return BuildJobsSnapshot()
+end
+
+--- v38: read-only view of the parking plan - who stands where and why. Used by
+--- the tests and handy when reading a game log.
+function GetParkingSnapshot()
+    local snapshot = { Domains = {} }
+    for id, domain in pairs(Domains) do
+        local ranks = Park.Ranks(domain)
+        local members = {}
+        for index = 1, ranks.Count do
+            local unit = ranks.Order[index]
+            local spot = Park.Spot(domain, unit)
+            table.insert(members, {
+                Id = unit.EntityId or 0,
+                Spot = spot and { spot[1], spot[2], spot[3] } or false,
+            })
+        end
+        snapshot.Domains[tostring(id)] = {
+            Id = id,
+            Shields = table.getn(Park.Shields(domain)),
+            Members = members,
+        }
+    end
+
+    return snapshot
 end

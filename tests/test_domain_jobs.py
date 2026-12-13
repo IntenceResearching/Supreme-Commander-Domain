@@ -211,7 +211,16 @@ makeStructure = function(position, opts)
         MaxHealth = opts.MaxHp or 100,
         Built = opts.Built or false,
         Work = opts.Progress or 0,
+        ShieldRatio = opts.ShieldRatio,
+        ShieldOn = opts.ShieldOn,
     }
+    -- v38: shield generators carry FAF's MyShield and answer GetShieldRatio /
+    -- ShieldIsOn exactly like the engine's lua/sim/Unit.lua does.
+    if opts.Shield then
+        unit.MyShield = { ShieldType = "Bubble" }
+        function unit:ShieldIsOn() return self.ShieldOn ~= false end
+        function unit:GetShieldRatio() return self.ShieldRatio == nil and 1 or self.ShieldRatio end
+    end
     function unit:GetPosition() return self.Position end
     function unit:GetBlueprint() return self.Blueprint end
     function unit:GetHealth() return self.Health end
