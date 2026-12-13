@@ -277,4 +277,11 @@ end
 
 Locale.Initialise()
 
+-- FA's import() hands back the module ENVIRONMENT, not the value a chunk
+-- returns: everything a file defines at top level is what the importer sees.
+-- The table is therefore published in the environment as well - that is the one
+-- the panel reads in the game - while `return Locale` keeps the same object for
+-- the tests and for any importer that does follow the returned value (v44).
+DomainLocale = Locale
+
 return Locale
