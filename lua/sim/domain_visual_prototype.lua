@@ -63,6 +63,22 @@ local RebuildAssistIntervalScans = 2      -- 2 scans (10s) of active build after
 local WorkerArriveRadiusSq = 100          -- fallback arrival radius (10 m) only for minimal mocks lacking GetFocusUnit
 local RebuildExactCellSnapSq = 0.25       -- 0.5 m exact-cell snap (strictly < 1.0 m adjacent 1x1 wall spacing)
 local RebuildDowngradeSnapSq = 1.0        -- 1.0 m snap only when upgrade-chain downgrade shifts skirt parity
+-- v47 tier cascade: a rebuild asks for the building the domain lost, and only an
+-- engineer that can place THAT blueprint gets it for the first minute. After that
+-- one tier lower is allowed, then the next one every three minutes, and so on:
+-- the order never silently disappears, it only waits its turn. An engineer that
+-- can build a lower tier puts that up and the mod immediately orders the upgrade
+-- back to the requested blueprint (the engine turns a build on an occupied cell
+-- into an in-place upgrade); the job stays open until the asked-for building
+-- stands on the cell.
+-- One namespace instead of seven locals: the chunk sits on Lua 5.0's limit.
+local Cascade = {
+    FirstWaitScans = 12,      -- 12 scans (60 s) at the requested tier
+    StepScans = 36,           -- +36 scans (180 s) for every tier lower
+    MaxSkip = 8,              -- never walk more than the upgrade chain
+    UpgradeAttempts = 6,      -- upgrade orders tried before the job waits quietly
+    UpgradeRetryScans = 12,   -- 60 s between two upgrade attempts
+}
 local RebuildDroughtThresholdScans = 12   -- 12 scans (60s = 1 min) without a completed rebuild starts +1/5s cap ramp
 local MaxDynamicJobWorkerCap = 128        -- safety ceiling for dynamic 1:1 destroyed-building offer scaling
 local AbandonedBuildWaitScans = 3         -- 3 scans (15s) of zero progress after initial builder died before takeover
@@ -112,6 +128,7 @@ local function NewMemo()
         WorkScore = {},           -- unit -> domain id -> walk to its work (v37)
         ParkRank = {},            -- domain id -> member ranks for parking (v38)
         ParkShields = {},         -- domain id -> shield generators inside (v38)
+        ArmyCanBuild = {},        -- owner -> blueprintId -> can anybody build it (v47)
     }
 end
 
@@ -2777,6 +2794,11 @@ local JobsMetrics = {
     HomeMoves = 0,
     RejectNotIdle = 0,
     ParkingPickups = 0,        -- v46: engineers taken while walking to their spot
+    TierWaiting = 0,           -- v47: rebuilds waiting for a higher-tier engineer
+    CascadeBuilds = 0,         -- v47: rebuilds started one tier lower
+    CascadeUpgrades = 0,       -- v47: upgrade orders issued on a cascade build
+    CascadeRestarts = 0,       -- v47: interim buildings lost and rebuilt
+
     RejectQueue = 0,
     RejectAi = 0,
     RejectProtected = 0,
@@ -4169,6 +4191,14 @@ local function CreateJob(domain, key, kind, position, blueprintId, target, ancho
         AdoptedUnfinished = false,
         NoCapableBuilder = false,
         Anchor = anchor and true or false,
+        -- v47 tier cascade (see the constants at the top of the file).
+        TierSkip = 0,             -- how many tiers below the request are allowed now
+        TierDueTick = false,      -- when the next tier down becomes allowed
+        TierUpBp = false,         -- blueprint the rebuild really asks for
+        TierInterimBp = false,    -- what was actually ordered instead
+        TierPhase = false,        -- "upgrade" while waiting for the interim to grow
+        TierUpAttempts = 0,       -- upgrade orders tried
+        TierUpRetryTick = 0,      -- earliest scan of the next upgrade attempt
     }
     jobs[key] = job
     JobsDirty = true
@@ -4227,7 +4257,25 @@ local function JobCapabilityOk(job, unit)
         if not resolvedBpId then
             return false, hopsOrReason, 0
         end
-        return true, resolvedBpId, hopsOrReason or 0
+
+        -- v47: `hops` is how many tiers below the asked-for blueprint this
+        -- engineer would have to build. An engineer that can place the asked-for
+        -- blueprint itself is always welcome; anybody lower has to wait, and the
+        -- wait lets one tier through after a minute, one more every three.
+        local hops = hopsOrReason or 0
+        if hops > (job.TierSkip or 0)
+            and not CanEngineerBuildBlueprint(unit, job.BlueprintId)
+        then
+            -- The wait is only worth it when somebody in the army could place the
+            -- asked-for blueprint: with no such engineer anywhere the order
+            -- cascades at once instead of sitting for nobody.
+            local domain = Domains[job.DomainId]
+            if domain and Cascade.ArmyCanBuild(domain.Owner, job.BlueprintId) then
+                return false, "waiting for a higher-tier engineer", hops
+            end
+        end
+
+        return true, resolvedBpId, hops
     end
 
     local passed, reason = CanEngineerHandleTask(unit, { Type = "repair" })
@@ -4340,6 +4388,28 @@ local function IssueJobOrder(domain, job, unit, resolvedBpId)
 
     if not ok or not orderDispatched or returnedToken == false then
         return false
+    end
+
+    -- v47: the ordered blueprint is below the one the rebuild asks for, so this
+    -- is a cascade build: remember the request, the interim blueprint and start
+    -- the upgrade phase as soon as the interim building is finished.
+    if job.Kind == "rebuild" and job.Target == false and buildBpId
+        and type(job.BlueprintId) == "string"
+        and string.lower(buildBpId) ~= string.lower(job.BlueprintId)
+        and BlueprintUpgradesFrom(job.BlueprintId, buildBpId)
+    then
+        job.TierUpBp = job.BlueprintId
+        job.TierInterimBp = buildBpId
+        JobsMetrics.CascadeBuilds = (JobsMetrics.CascadeBuilds or 0) + 1
+        LOG(string.format(
+            "Supreme Commander Domain E4: job %s rebuilds %s as %s at (%.1f, %.1f) - the request stays open until %s stands there",
+            tostring(job.Key),
+            tostring(job.BlueprintId),
+            tostring(buildBpId),
+            job.Pos[1],
+            job.Pos[3],
+            tostring(job.BlueprintId)
+        ))
     end
 
     local trackedToken = ExtractIssuedOrderToken(unit, returnedToken)
@@ -4456,6 +4526,9 @@ FreeRejectClass = function(reason)
     local text = type(reason) == "string" and reason or ""
     if string.find(text, "not idle", 1, true) then
         return "not_idle"
+    end
+    if string.find(text, "higher-tier", 1, true) then
+        return "tier"
     end
     if string.find(text, "queued orders", 1, true)
         or string.find(text, "queue is unavailable", 1, true)
@@ -5111,6 +5184,222 @@ local function PruneJobWorkers(domain, job)
     end
 end
 
+--- v47: can anybody in this army build `blueprintId`? Asked once per pass and
+--- owner: the answer decides whether a rebuild waits for a better engineer or
+--- goes straight to the tier it can get.
+function Cascade.ArmyCanBuild(owner, blueprintId)
+    local cache = Memo ~= false and Memo.ArmyCanBuild or false
+    local perOwner = cache and cache[owner] or false
+    if perOwner and perOwner[blueprintId] ~= nil then
+        return perOwner[blueprintId]
+    end
+
+    local capable = false
+    local units = CollectAutoRecruitUnits(owner)
+    if units then
+        for _, unit in pairs(units) do
+            if IsEntity(unit) and not unit.Dead
+                and CanEngineerBuildBlueprint(unit, blueprintId)
+            then
+                capable = true
+                break
+            end
+        end
+    end
+
+    if cache then
+        if perOwner == false then
+            perOwner = {}
+            cache[owner] = perOwner
+        end
+        perOwner[blueprintId] = capable
+    end
+
+    return capable
+end
+
+--- v47: is `blueprintId` the building the request really means? The engine swaps
+--- the unit's blueprint in place on an upgrade, so "the asked-for building stands
+--- here" is a blueprint id comparison.
+function Cascade.IsRequested(blueprintId, expectedBp)
+    if type(blueprintId) ~= "string" or type(expectedBp) ~= "string" then
+        return false
+    end
+
+    return string.lower(blueprintId) == string.lower(expectedBp)
+end
+
+--- v47: an engineer for the upgrade step of a cascade build. Only an engineer
+--- that can place the requested blueprint itself will do: the upgrade order is
+--- that blueprint, and handing a lower tier to the engine is exactly what left the
+--- domain with a T2 where a T3 stood.
+function Cascade.FindEngineer(domain, job)
+    local units = CollectAutoRecruitUnits(domain.Owner)
+    if not units then
+        return false
+    end
+
+    local best, bestDist = false, MaximumFiniteInput
+    for _, unit in pairs(units) do
+        if IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
+            and JobByUnit[unit] == nil
+            and domain.AutoExcluded[unit] == nil
+            and IsUnitAllowedForAutomaticJob(domain, unit)
+        then
+            local freeOk = CheckFreeUnitState(unit, domain.Owner)
+            if freeOk then
+                -- The upgrade order is the asked-for blueprint itself. There is
+                -- no "one tier down" here: the engine would refuse it, and a
+                -- lower tier ordered instead is exactly the mistake that made
+                -- the report.
+                if CanEngineerBuildBlueprint(unit, job.TierUpBp) then
+                    local pos = ReadUnitPosition(unit)
+                    local dist = pos and DistanceSquared2D(pos, job.Pos) or MaximumFiniteInput
+                    if dist < bestDist then
+                        best, bestDist = unit, dist
+                    end
+                end
+            end
+        end
+    end
+
+    return best
+end
+
+--- v47: puts the requested blueprint on the cell where the interim building
+--- stands. For the engine that is an in-place upgrade, and it is the whole point
+--- of the cascade: the lower tier only bridges the wait.
+function Cascade.OrderUpgrade(domain, job, unit)
+    if not IsEngineFunction(IssueBuildMobile) or unit == nil then
+        return false
+    end
+
+    local freeOk, freeReason = CheckFreeUnitState(unit, domain.Owner, true)
+    if not freeOk then
+        NoteReject(FreeRejectClass(freeReason), unit, freeReason)
+        return false
+    end
+
+    -- The engineer may still be walking to its parking spot: that walk is ours.
+    if Moves.Has(unit) and not Moves.Release(unit) then
+        return false
+    end
+
+    job.TierUpAttempts = (job.TierUpAttempts or 0) + 1
+    job.TierUpRetryTick = JobsTickCounter + Cascade.UpgradeRetryScans
+
+    local ordered = pcall(IssueBuildMobile, { unit }, job.Pos, job.TierUpBp, {})
+    if not ordered then
+        return false
+    end
+
+    job.Workers[unit] = { Token = PendingQueueToken, IssuedTick = JobsTickCounter }
+    job.WorkerCount = job.WorkerCount + 1
+    domain.JobWorkersCount = domain.JobWorkersCount + 1
+    JobByUnit[unit] = job
+    MemoForgetFreeState(unit)
+    JobsMetrics.CascadeUpgrades = (JobsMetrics.CascadeUpgrades or 0) + 1
+    JobsDirty = true
+    LOG(string.format(
+        "Supreme Commander Domain E4: job %s orders the upgrade back to %s at (%.1f, %.1f) (attempt %d)",
+        tostring(job.Key),
+        tostring(job.TierUpBp),
+        job.Pos[1],
+        job.Pos[3],
+        job.TierUpAttempts
+    ))
+    return true
+end
+
+--- v47: the waiting half of the cascade.
+---
+--- 1) Until somebody can build what the domain lost, the order waits: the first
+---    minute at the requested tier, then one tier lower every three minutes. It
+---    is never dropped - only deferred - so a T3 shield comes back as soon as a
+---    T3 engineer exists, even if that is ten minutes later.
+--- 2) When a lower tier is standing where the request is, the requested
+---    blueprint is ordered onto the same cell (the engine upgrades in place) and
+---    the job stays open until that building is there.
+function Cascade.Process(domain, job, rec)
+    if job.Kind ~= "rebuild" then
+        return false
+    end
+
+    if job.TierDueTick == false then
+        job.TierDueTick = (job.CreatedTick or JobsTickCounter) + Cascade.FirstWaitScans
+    end
+
+    if job.TierPhase == "upgrade" then
+        -- 2z) The interim building was destroyed while the request was still
+        -- open (a lower tier is easy prey). This cell keeps ONE order: the same
+        -- job drops back to its build phase with the tiers already allowed, so
+        -- no second rebuild is queued on a cell where one building stands.
+        if job.TierUpBp and (rec == false or rec.Dead) then
+            job.TierPhase = false
+            job.TierUpAttempts = 0
+            job.TierUpRetryTick = 0
+            job.Target = false
+            job.FoundedProgress = false
+            job.WorkStartedTick = false
+            job.TierDueTick = 0
+            JobsMetrics.CascadeRestarts = (JobsMetrics.CascadeRestarts or 0) + 1
+            JobsDirty = true
+            LOG(string.format(
+                "Supreme Commander Domain E4: job %s lost its interim building at (%.1f, %.1f) - rebuilding it, still asking for %s",
+                tostring(job.Key),
+                job.Pos[1],
+                job.Pos[3],
+                tostring(job.TierUpBp)
+            ))
+            return false
+        end
+
+        -- 2a) The asked-for building is standing: the request is satisfied.
+        if rec and Cascade.IsRequested(rec.Bp, job.TierUpBp) then
+            if job.Target then
+                Approval.RestoreQueue(domain, job, job.Target)
+            end
+            FinishJob(domain, job, "restored to the asked-for building", false)
+            return true
+        end
+
+        -- 2b) Order the upgrade when nobody is on it and the retry clock allows.
+        if (job.WorkerCount or 0) == 0
+            and (job.TierUpAttempts or 0) < Cascade.UpgradeAttempts
+            and JobsTickCounter >= (job.TierUpRetryTick or 0)
+        then
+            local engineer = Cascade.FindEngineer(domain, job)
+            if engineer then
+                Cascade.OrderUpgrade(domain, job, engineer)
+            end
+        end
+
+        return false
+    end
+
+    -- 1) Still waiting for a builder: one more tier down after each wait.
+    if job.Target == false and (job.WorkerCount or 0) == 0
+        and JobsTickCounter >= job.TierDueTick
+        and (job.TierSkip or 0) < Cascade.MaxSkip
+    then
+        job.TierSkip = (job.TierSkip or 0) + 1
+        job.TierDueTick = JobsTickCounter + Cascade.StepScans
+        JobsMetrics.TierWaiting = (JobsMetrics.TierWaiting or 0) + 1
+        JobsDirty = true
+        LOG(string.format(
+            "Supreme Commander Domain E4: job %s waits for an engineer able to build %s at (%.1f, %.1f) in domain %d - one more tier allowed (step %d)",
+            tostring(job.Key),
+            tostring(job.BlueprintId),
+            job.Pos[1],
+            job.Pos[3],
+            domain.Id,
+            job.TierSkip
+        ))
+    end
+
+    return false
+end
+
 local function ProcessJob(domain, job)
     -- 1) prune dead, aborted/idle, or manually-overridden workers
     PruneJobWorkers(domain, job)
@@ -5145,6 +5434,12 @@ local function ProcessJob(domain, job)
         end
     end
 
+    -- 2c) the tier cascade: waiting for a builder, or pushing the interim
+    --     building up to what the domain lost (v47).
+    if Cascade.Process(domain, job, rec) then
+        return
+    end
+
     -- 3) completion checks
     if job.Target and rec then
         if job.Kind == "repair" then
@@ -5162,6 +5457,38 @@ local function ProcessJob(domain, job)
             end
         else
             if not rec.BeingBuilt then
+                -- v47: the lower tier is standing, but the rebuild asked for a
+                -- higher one. The job does not close: it switches to the upgrade
+                -- phase and keeps the request, so nothing is silently lost.
+                if job.TierUpBp and not Cascade.IsRequested(rec.Bp, job.TierUpBp) then
+                    if job.TierPhase ~= "upgrade" then
+                        job.TierPhase = "upgrade"
+                        job.FoundedProgress = false
+                        job.TierUpRetryTick = JobsTickCounter + 1
+                        JobsDirty = true
+
+                        -- The builders of the lower tier are done with it: they go
+                        -- home (the parking manager picks them up) so the upgrade
+                        -- can be given to whoever can actually place it.
+                        local release = {}
+                        for unit in pairs(job.Workers) do
+                            table.insert(release, unit)
+                        end
+                        for index = 1, table.getn(release) do
+                            ReleaseJobWorker(domain, job, release[index], true)
+                        end
+                        LOG(string.format(
+                            "Supreme Commander Domain E4: job %s put %s at (%.1f, %.1f); waiting to upgrade it to %s",
+                            tostring(job.Key),
+                            tostring(rec.Bp),
+                            job.Pos[1],
+                            job.Pos[3],
+                            tostring(job.TierUpBp)
+                        ))
+                    end
+                    return
+                end
+
                 Approval.RestoreQueue(domain, job, job.Target)
                 FinishJob(domain, job, "construction finished", false)
                 return
@@ -6473,6 +6800,11 @@ local function BuildJobsSnapshot()
                 HasTarget = job.Target and true or false,
                 Shield = job.ShieldRecharge and true or false,
                 AdoptedUnfinished = job.AdoptedUnfinished and true or false,
+                -- v47: the tier cascade is visible in the sync snapshot, so the
+                -- panel and a game log can both say what the order is waiting for.
+                TierSkip = job.TierSkip or 0,
+                TierPhase = job.TierPhase or false,
+                TierUpBp = job.TierUpBp or false,
                 Pos = { job.Pos[1], job.Pos[2], job.Pos[3] },
             })
         end
