@@ -280,9 +280,27 @@ UIUtil = {
         return row
     end,
     CreateButtonStd = function(parent, style, text, size)
+        -- Stock FAF buttons are four-texture controls (Button.__init in
+        -- lua/maui/button.lua); the panel switches a button to its own active
+        -- face for the "mode is on" state (v51), so the mock carries the same
+        -- four faces and the same ApplyTextures path.
         local button = {
             Style = style,
             visible = true,
+            mNormal = style .. "-up",
+            mActive = style .. "-down",
+            mHighlight = style .. "-over",
+            mDisabled = style .. "-dis",
+            SetTexture = function(self, texture) self.texture = texture end,
+            SetNewTextures = function(self, normal, active, highlight, disabled)
+                self.mNormal = normal
+                self.mActive = active
+                self.mHighlight = highlight
+                self.mDisabled = disabled
+            end,
+            ApplyTextures = function(self)
+                self.texture = self.mNormal
+            end,
             Show = function(self) self.visible = true end,
             Hide = function(self) self.visible = false end,
             EnableHitTest = function(self) self.hitTestDisabled = false end,
@@ -546,6 +564,71 @@ class StaffingUiTests(unittest.TestCase):
             assert(callbackCalls[4].Data.Func == "FafBaseDomainsE4Activity")
             assert(callbackCalls[4].Data.Args.Position[1] == 15)
             assert(callbackCalls[4].Data.Args.Position[3] == 15)
+        """)
+
+    def test_the_button_of_the_mode_that_is_on_stays_lit(self):
+        """v51: the mode that is waiting for a click is visible, not just a label."""
+        lua = self.runtime("CreateButtons = CreateButtons")
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_20", location = "/mock-mod" },
+            }
+            prototype.CreateButtons({})
+            assert(table.getn(Buttons) == 5)
+
+            local function face(index)
+                return tostring(Buttons[index].texture)
+            end
+            local UP = "/game/medium-btn/medium-up"
+            local DOWN = "/game/medium-btn/medium-down"
+
+            -- Nothing is on at start: every button shows its normal face.
+            for index = 1, 5 do
+                assert(face(index) == UP,
+                    "button " .. index .. " starts unlit, got " .. face(index))
+            end
+
+            -- Draw is a one-shot mode, but while it waits for the drag its button
+            -- is lit, and only that one.
+            Buttons[1].OnClick()
+            assert(face(1) == DOWN, "draw is lit, got " .. face(1))
+            assert(face(2) == UP and face(3) == UP and face(5) == UP,
+                "no other mode button is lit")
+
+            -- Pressing another mode moves the light instead of stacking it.
+            Buttons[2].OnClick()
+            assert(face(1) == UP, "draw went off, got " .. face(1))
+            assert(face(2) == DOWN, "appoint engineers is lit, got " .. face(2))
+
+            -- The same button again turns the mode off.
+            Buttons[2].OnClick()
+            assert(face(2) == UP, "appoint engineers went off, got " .. face(2))
+
+            -- Delete and Change Activity follow the same rule.
+            Buttons[3].OnClick()
+            assert(face(3) == DOWN, "delete is lit, got " .. face(3))
+            Buttons[3].OnClick()
+            assert(face(3) == UP, "delete went off, got " .. face(3))
+            Buttons[5].OnClick()
+            assert(face(5) == DOWN, "change activity is lit, got " .. face(5))
+            Buttons[5].OnClick()
+            assert(face(5) == UP, "change activity went off, got " .. face(5))
+
+            -- The view button is not a mode: it is lit while the view is filtered
+            -- at all, so "where did the borders go" answers itself.
+            assert(face(4) == UP, "the all-view is not lit")
+            Buttons[4].OnClick()
+            assert(face(4) == DOWN, "a filtered view is lit, got " .. face(4))
+            for _ = 1, 4 do
+                Buttons[4].OnClick()
+            end
+            assert(Buttons[4].label.text == "View: all")
+            assert(face(4) == UP, "back to all is unlit, got " .. face(4))
+
+            -- v45 stays true: this is the button's own face, not a painted plate.
+            for index = 1, 5 do
+                assert(Buttons[index].Glow == nil, "no glow plate on button " .. index)
+            end
         """)
 
     def test_view_button_cycles_all_none_and_cursor_modes(self):

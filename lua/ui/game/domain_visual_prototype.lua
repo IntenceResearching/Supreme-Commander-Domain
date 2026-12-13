@@ -327,14 +327,20 @@ local PanelColorAlarm = "ffff8a7a"
 -- text without edges. A thin cold frame plus a dark wash always reads as a
 -- panel. v41 makes the wash genuinely semi-transparent (about 45%): the map
 -- stays visible under the panel, but rows keep enough contrast to be read.
+-- Faces of the panel buttons, as created: v51 keeps the "mode is on" state by
+-- switching a button to its own active face instead of drawing over it.
+local ButtonTextures = {}
+
 local PanelFrameColor = "cc5e7c8c"
 local PanelBackdropColor = "730b0f12"
 local PanelWindowAlpha = 0.6
--- v45: the "lit plate" of v41 is gone. The plate was a plain rectangle over the
--- button, and the two buttons that never passed through the glow code (View and
--- Language) kept it visible on top of themselves for good: a yellow wash over
--- the button with no way to switch it off. The active mode is readable from the
--- label ("View: cursor"), the cursor and the borders themselves.
+-- v45 dropped the v41 "lit plate" - a painted rectangle that could be left
+-- behind on buttons that were never refreshed through it. v51 brings the same
+-- answer back without painting anything: FAF's Button already carries four
+-- textures (normal / active / highlight / disabled), so the panel remembers the
+-- faces it created every button with and switches the whole button to its own
+-- "active" face while its mode is on. Nothing is drawn over the button, so
+-- nothing can be left behind: the face goes back the moment the mode is off.
 -- Hover help bubble: near-opaque (it is read, not looked through) with the same
 -- cold frame colour as the panel.
 local TooltipBackdropColor = "ee0b0f12"
@@ -2187,6 +2193,15 @@ local function CreatePanelButton(parent, key, tipKey, row, onClick)
     button.OnClick = onClick
     button.LocaleKey = key
 
+    -- The faces this button was built with, so a lit state can be applied and
+    -- taken off again without guessing texture names.
+    ButtonTextures[button] = {
+        Normal = button.mNormal,
+        Active = button.mActive or button.mNormal,
+        Highlight = button.mHighlight or button.mNormal,
+        Disabled = button.mDisabled,
+    }
+
     SetButtonLabel(button, LocaleText(key))
 
     -- v42: resting the cursor on a button explains that exact button. The
@@ -2270,10 +2285,58 @@ function ProcessSync(events)
     end
 end
 
+--- v51: shows the "this mode is on right now" state on a button by switching it
+--- to its own active face. The label keeps naming the mode (no "ON" suffix): the
+--- plate is the state, the label is the name.
+local function SetButtonLit(button, lit)
+    if not button then
+        return
+    end
+
+    local faces = ButtonTextures[button]
+    if not faces then
+        return
+    end
+
+    if lit then
+        local face = faces.Active or faces.Normal
+        if type(button.SetNewTextures) == "function" then
+            button:SetNewTextures(face, face, face, faces.Disabled)
+        end
+        if type(button.ApplyTextures) == "function" then
+            button:ApplyTextures()
+        elseif face and type(button.SetTexture) == "function" then
+            button:SetTexture(face)
+        end
+        return
+    end
+
+    if type(button.SetNewTextures) == "function" then
+        button:SetNewTextures(faces.Normal, faces.Active, faces.Highlight, faces.Disabled)
+    end
+    if type(button.ApplyTextures) == "function" then
+        button:ApplyTextures()
+    elseif faces.Normal and type(button.SetTexture) == "function" then
+        button:SetTexture(faces.Normal)
+    end
+end
+
+--- The four mode buttons light up while their mode is waiting for a click; the
+--- view button lights up while the view is filtered at all, so "where did the
+--- borders go" answers itself instead of hiding in the label.
+local function RefreshModeButtons()
+    SetButtonLit(DrawButton, CurrentMode == "draw")
+    SetButtonLit(StaffButton, CurrentMode == "staff")
+    SetButtonLit(DeleteButton, CurrentMode == "delete")
+    SetButtonLit(ActivityButton, CurrentMode == "activity")
+    SetButtonLit(ViewButton, ViewMode ~= "all")
+end
+
 --- Sets every button label. The label alone carries the state: the mode name is
 --- the same in both states (no "ON" suffix), and the view button names the mode
 --- it will switch to next. v45 dropped the glowing plate: it could not be taken
---- off the two buttons that were never refreshed through it.
+--- off the two buttons that were never refreshed through it. v51 replaced the
+--- plate with the button's own active face (see SetButtonLit).
 local function RefreshButtons()
     if DrawButton then
         SetButtonLabel(DrawButton, LocaleText("draw"))
@@ -2295,6 +2358,10 @@ local function RefreshButtons()
         local modeKey = ViewModeLabels[ViewMode] or "viewAll"
         SetButtonLabel(ViewButton, string.format(LocaleText("view"), LocaleText(modeKey)))
     end
+
+    -- One place for the "on" faces: every mode change, view cycle, language
+    -- switch and finished drag already calls this.
+    RefreshModeButtons()
 end
 
 -- ---------------------------------------------------------------------------
