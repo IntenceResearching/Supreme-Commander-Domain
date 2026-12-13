@@ -76,6 +76,23 @@ local DefaultStrings = {
     owner = "[%d] ",
     noScan = "no scan data yet",
     jobs = "jobs %d | done %d | rejects %d | errors %d",
+    tipDraw = "Drag a rectangle on the map to mark a new zone. A new zone starts cold: its frame is paler and it only remembers what gets destroyed - press Change Activity and click it to make it hire and rebuild.",
+    tipAppoint = "Select engineers first, then press this and click a zone: they join its staff and the zone starts working. Clicking an appointed engineer inside the zone again releases it.",
+    tipRemove = "Click a zone to delete it. Its engineers are released, nothing inside is demolished and the map itself is never touched.",
+    tipView = "Cycles what is drawn on the map: every zone, none, only the zone under the cursor, only your own zones, only your own zone under the cursor.",
+    tipActivity = "Click a zone to switch it cold or hot. A cold zone only remembers destroyed buildings and waits; a hot zone hires engineers, repairs damage and rebuilds on its own.",
+    tipLanguage = "Switches the panel between English and Russian. The choice is remembered for the next game.",
+    tipSummaryTitle = "Zone totals",
+    tipSummaryBody = "Zones listed, engineers on staff, repair and rebuild jobs, unbuilt structures, and how many rows are scrolled out of sight.",
+    tipJobsTitle = "Job engine",
+    tipJobsBody = "What the last scan did: jobs handed to engineers, jobs finished, candidates rejected and orders that failed.",
+    rowHelpTitle = "Zone #%d",
+    rowHelpBody = "engineers %d | repair %d rebuild %d assist %d | workers %d/%d | unbuilt %d.",
+    rowHelpHot = "Hot: it hires, repairs and rebuilds on its own.",
+    rowHelpCold = "Cold: it only remembers destroyed buildings until you appoint engineers.",
+    rowHelpNoStaff = "No engineers: nobody will repair this zone.",
+    rowHelpIdle = "Nothing to do right now.",
+    rowHelpPending = "Some rebuild requests are queued.",
 }
 
 local RectangleVertexCount = 4
@@ -242,6 +259,10 @@ local PanelWindowAlpha = 0.6
 -- that glows in the option colour plus a brighter label.
 local PanelGlowColor = "66ffd479"
 local PanelGlowTextColor = "fff6f0c8"
+-- Hover help bubble: near-opaque (it is read, not looked through) with the same
+-- cold frame colour as the panel.
+local TooltipBackdropColor = "ee0b0f12"
+local TooltipTitleColor = "fff6f0c8"
 
 --- Panel text lookup. Everything the player reads goes through here, so a
 --- language switch only has to refresh the labels.
@@ -1052,6 +1073,393 @@ local function EnsureDomainState(id)
     return state
 end
 
+-- ---------------------------------------------------------------------------
+-- v42 hover help.
+--
+-- Resting the cursor on anything in the panel for a moment explains exactly
+-- what that control is: a button describes its mode, a list row describes that
+-- zone (engineers, jobs, busy workers, what is missing). Everything is looked up
+-- at show time through the locale, so both the language switch and a fresh sync
+-- are picked up without rebuilding anything.
+--
+-- Own bubble instead of /lua/ui/game/tooltip.lua on purpose: the panel needs an
+-- exact 1.5 s delay, a position of its own and text that follows the mod
+-- language, and rows are plain Text controls that the stock tooltip cannot be
+-- attached to without enabling hit tests on the whole list.
+-- ---------------------------------------------------------------------------
+local Tooltip = {
+    Delay = 1.5,        -- seconds the cursor must rest before the bubble opens
+    Width = 320,        -- text column of the bubble
+    FontSize = 11,
+    TitleFontSize = 12,
+    LineHeight = 15,
+    Padding = 8,
+    Control = false,    -- control under the cursor
+    Elapsed = 0,        -- seconds spent there
+    Shown = false,
+    Group = false,
+    Backdrop = false,
+    Lines = {},
+}
+
+--- Splits a paragraph into lines that fit `width`. Words are never cut: a word
+--- longer than the column is truncated on its own line.
+function Tooltip.Wrap(text, width, size)
+    local lines = {}
+    if type(text) ~= "string" or string.len(text) == 0 then
+        return lines
+    end
+    if not IsFiniteNumber(width) or width <= 0 then
+        return lines
+    end
+
+    local length = string.len(text)
+    local start = 1
+    local current = ""
+    while start <= length do
+        local space = string.find(text, " ", start, true)
+        local word = ""
+        if space then
+            word = string.sub(text, start, space - 1)
+            start = space + 1
+        else
+            word = string.sub(text, start, length)
+            start = length + 1
+        end
+
+        if string.len(word) > 0 then
+            local candidate = word
+            if string.len(current) > 0 then
+                candidate = current .. " " .. word
+            end
+
+            if string.len(current) > 0 and EstimateTextWidth(candidate, size) > width then
+                table.insert(lines, current)
+                current = word
+            else
+                current = candidate
+            end
+
+            if EstimateTextWidth(current, size) > width then
+                current = TruncateToWidth(current, size, width)
+            end
+        end
+    end
+
+    if string.len(current) > 0 then
+        table.insert(lines, current)
+    end
+
+    return lines
+end
+
+--- Hides the bubble and forgets the hovered control.
+function Tooltip.Hide()
+    Tooltip.Control = false
+    Tooltip.Elapsed = 0
+    Tooltip.Shown = false
+    if Tooltip.Group then
+        pcall(function()
+            Tooltip.Group:Hide()
+        end)
+    end
+end
+
+--- The cursor entered a control: start counting. Nothing is shown yet.
+function Tooltip.Begin(control)
+    if not control then
+        return
+    end
+    if Tooltip.Control == control then
+        return
+    end
+
+    if Tooltip.Group then
+        pcall(function()
+            Tooltip.Group:Hide()
+        end)
+    end
+    Tooltip.Control = control
+    Tooltip.Elapsed = 0
+    Tooltip.Shown = false
+end
+
+function Tooltip.End(control)
+    if control and Tooltip.Control ~= control then
+        return
+    end
+    Tooltip.Hide()
+end
+
+--- Called every frame by the decoration driver: this is the 1.5 s timer.
+function Tooltip.Tick(delta)
+    if not Tooltip.Control or Tooltip.Shown then
+        return
+    end
+    if not IsFiniteNumber(delta) or delta <= 0 then
+        return
+    end
+
+    Tooltip.Elapsed = Tooltip.Elapsed + delta
+    if Tooltip.Elapsed >= Tooltip.Delay then
+        Tooltip.Show(Tooltip.Control)
+    end
+end
+
+--- Title and body of the hover help for one zone row.
+function Tooltip.RowHelp(state)
+    if type(state) ~= "table" or not IsFiniteNumber(state.Id) then
+        return "", ""
+    end
+
+    local title = string.format(LocaleText("rowHelpTitle"), state.Id)
+    local body = string.format(
+        LocaleText("rowHelpBody"),
+        state.Staff,
+        state.Repair,
+        state.Rebuild,
+        state.Assist,
+        state.Workers,
+        state.Cap,
+        state.Unbuilt
+    )
+
+    if state.Active then
+        body = body .. " " .. LocaleText("rowHelpHot")
+    else
+        body = body .. " " .. LocaleText("rowHelpCold")
+    end
+
+    if state.Staff == 0 then
+        body = body .. " " .. LocaleText("rowHelpNoStaff")
+    elseif state.Repair == 0 and state.Rebuild == 0 and state.Assist == 0 and state.Unbuilt == 0 then
+        body = body .. " " .. LocaleText("rowHelpIdle")
+    end
+
+    if state.Pending > 0 then
+        body = body .. " " .. LocaleText("rowHelpPending")
+    end
+
+    return title, body
+end
+
+--- Opens the bubble for `control` now (normally reached from Tick).
+function Tooltip.Show(control)
+    if not control or not Panel then
+        return
+    end
+
+    local client = false
+    pcall(function()
+        client = Panel.ClientGroup
+    end)
+    if not client then
+        return
+    end
+
+    local title, body = "", ""
+    local provider = control.TooltipProvider
+    if type(provider) == "function" then
+        local ok, first, second = pcall(provider)
+        if ok then
+            if type(first) == "string" then
+                title = first
+            end
+            if type(second) == "string" then
+                body = second
+            end
+        end
+    end
+    if string.len(title) == 0 and string.len(body) == 0 then
+        return
+    end
+
+    local lines = {}
+    if string.len(title) > 0 then
+        table.insert(lines, {
+            Text = TruncateToWidth(title, Tooltip.TitleFontSize, Tooltip.Width),
+            Size = Tooltip.TitleFontSize,
+        })
+    end
+    local wrapped = Tooltip.Wrap(body, Tooltip.Width, Tooltip.FontSize)
+    for index = 1, table.getn(wrapped) do
+        table.insert(lines, { Text = wrapped[index], Size = Tooltip.FontSize })
+    end
+    if table.getn(lines) == 0 then
+        return
+    end
+
+    if not Tooltip.Group then
+        local created = pcall(function()
+            local group = Group(client, "Supreme Commander Domain hover help")
+            group:DisableHitTest()
+            LayoutHelpers.DepthOverParent(group, client, 20)
+
+            local backdrop = Bitmap(group)
+            backdrop:SetSolidColor(TooltipBackdropColor)
+            backdrop:DisableHitTest()
+            LayoutHelpers.FillParent(backdrop, group)
+
+            Tooltip.Backdrop = backdrop
+            Tooltip.Group = group
+        end)
+        if not created or not Tooltip.Group then
+            Tooltip.Group = false
+            return
+        end
+    end
+
+    local textWidth = 0
+    for index = 1, table.getn(lines) do
+        local width = EstimateTextWidth(lines[index].Text, lines[index].Size)
+        if width > textWidth then
+            textWidth = width
+        end
+    end
+    local bubbleWidth = textWidth + Tooltip.Padding * 2
+    local bubbleHeight = table.getn(lines) * Tooltip.LineHeight + Tooltip.Padding * 2
+
+    local anchorY = Tooltip.Padding
+    if type(control.TooltipAnchorY) == "function" then
+        local ok, value = pcall(control.TooltipAnchorY)
+        if ok and IsFiniteNumber(value) then
+            anchorY = value
+        end
+    end
+
+    local clientWidth = 0
+    local clientHeight = 0
+    pcall(function()
+        clientWidth = client.Width()
+        clientHeight = client.Height()
+    end)
+    if not IsFiniteNumber(clientWidth) then
+        clientWidth = 0
+    end
+    if not IsFiniteNumber(clientHeight) then
+        clientHeight = 0
+    end
+
+    -- Right of the panel by default; flipped to its left side when the panel
+    -- itself stands near the right edge of the screen.
+    local offsetX = clientWidth + 6
+    local screenRight = false
+    local panelLeft = 0
+    pcall(function()
+        screenRight = GetFrame():Right()
+        panelLeft = Panel.Left()
+    end)
+    if IsFiniteNumber(screenRight) and IsFiniteNumber(panelLeft)
+        and panelLeft + offsetX + bubbleWidth > screenRight then
+        offsetX = -bubbleWidth - 6
+    end
+
+    local offsetY = anchorY
+    if clientHeight > 0 and offsetY + bubbleHeight > clientHeight - 4 then
+        offsetY = clientHeight - bubbleHeight - 4
+    end
+    if offsetY < 4 then
+        offsetY = 4
+    end
+
+    pcall(function()
+        local left = client.Left() + offsetX
+        local top = client.Top() + offsetY
+        Tooltip.Group.Left:Set(left)
+        Tooltip.Group.Top:Set(top)
+        Tooltip.Group.Right:Set(left + bubbleWidth)
+        Tooltip.Group.Bottom:Set(top + bubbleHeight)
+        Tooltip.Group:Show()
+    end)
+
+    for index = 1, table.getn(lines) do
+        local lineControl = Tooltip.Lines[index]
+        if not lineControl then
+            local ok, created = pcall(function()
+                local text = UIUtil.CreateText(Tooltip.Group, "", Tooltip.FontSize, UIUtil.bodyFont, true)
+                text:DisableHitTest()
+                return text
+            end)
+            if ok and created then
+                lineControl = created
+                Tooltip.Lines[index] = lineControl
+            end
+        end
+
+        if lineControl then
+            pcall(function()
+                lineControl:SetFont(UIUtil.bodyFont, lines[index].Size)
+                lineControl:SetText(lines[index].Text)
+                if lines[index].Size == Tooltip.TitleFontSize then
+                    lineControl:SetColor(TooltipTitleColor)
+                else
+                    lineControl:SetColor(PanelColorNormal)
+                end
+                LayoutHelpers.AtLeftTopIn(
+                    lineControl,
+                    Tooltip.Group,
+                    Tooltip.Padding,
+                    Tooltip.Padding + (index - 1) * Tooltip.LineHeight
+                )
+                lineControl:Show()
+            end)
+        end
+    end
+
+    for index = table.getn(lines) + 1, table.getn(Tooltip.Lines) do
+        local extra = Tooltip.Lines[index]
+        if extra then
+            pcall(function()
+                extra:Hide()
+            end)
+        end
+    end
+
+    Tooltip.Shown = true
+    Tooltip.Elapsed = 0
+end
+
+--- Attaches hover help to a control. The provider is evaluated when the bubble
+--- opens, so the text is always current (state, language, view mode).
+function Tooltip.Attach(control, provider, anchorY)
+    if not control then
+        return
+    end
+
+    control.TooltipProvider = provider
+    control.TooltipAnchorY = anchorY
+
+    -- Plain Text controls are created without a hit test; without it the cursor
+    -- never enters them and no hover event exists.
+    pcall(function()
+        if type(control.EnableHitTest) == "function" then
+            control:EnableHitTest()
+        end
+    end)
+
+    if control.TooltipHooked then
+        return
+    end
+    control.TooltipHooked = true
+
+    local original = control.HandleEvent
+    control.HandleEvent = function(self, event)
+        if type(event) == "table" then
+            if event.Type == "MouseEnter" then
+                Tooltip.Begin(self)
+            elseif event.Type == "MouseExit" then
+                Tooltip.End(self)
+            end
+        end
+
+        if type(original) == "function" then
+            return original(self, event)
+        end
+
+        return false
+    end
+end
+
 --- Width of the list column: the client area minus the button column and the
 --- inner margins. Every header line and every row is clipped to it.
 local function GetPanelColumnWidth()
@@ -1111,6 +1519,15 @@ local function GetPanelRow(index)
         end)
     end)
     row.IsPanelRow = true
+    -- v42: the row explains its own zone. The provider reads row.DomainId, which
+    -- RenderPanel keeps current, so no closure is rebuilt on every sync.
+    Tooltip.Attach(
+        row,
+        function()
+            return Tooltip.RowHelp(DomainState[row.DomainId])
+        end,
+        PanelLayout.RowsTop + (index - 1) * PanelRowHeight
+    )
     PanelRows[index] = row
     return row
 end
@@ -1514,6 +1931,7 @@ local function RenderPanel()
     if count == 0 then
         local row = GetPanelRow(1)
         if row then
+            row.DomainId = false
             FitPanelText(row, LocaleText("empty"), PanelRowFontSize, columnWidth)
             row:SetColor(PanelColorDim)
             row:Show()
@@ -1524,6 +1942,7 @@ local function RenderPanel()
             local state = DomainState[ids[index + PanelScroll]]
             local row = GetPanelRow(index)
             if row then
+                row.DomainId = state.Id
                 FitPanelText(row, BuildRowText(state, showOthers), PanelRowFontSize, columnWidth)
                 row:SetColor(GetRowColor(state))
                 row:Show()
@@ -1593,6 +2012,10 @@ local function ApplyCollapsedState()
         else
             PanelRowsGroup:Show()
         end
+    end
+
+    if PanelCollapsed then
+        Tooltip.Hide()
     end
 
     local expandedHeight = PanelExpandedHeight or (PanelDefaultBottom - PanelDefaultTop)
@@ -1722,7 +2145,7 @@ local function SetButtonGlow(button, active)
     end
 end
 
-local function CreatePanelButton(parent, key, row, onClick)
+local function CreatePanelButton(parent, key, tipKey, row, onClick)
     local button = UIUtil.CreateButtonStd(parent, "/game/medium-btn/medium", "", PanelLayout.ButtonFontSize)
     LayoutHelpers.SetDimensions(button, PanelLayout.ButtonWidth, PanelLayout.ButtonHeight)
     LayoutHelpers.AtLeftTopIn(
@@ -1757,6 +2180,25 @@ local function CreatePanelButton(parent, key, row, onClick)
     end
 
     SetButtonLabel(button, LocaleText(key))
+
+    -- v42: resting the cursor on a button explains that exact button. The
+    -- provider is evaluated when the bubble opens, so the language switch and
+    -- the current mode are always reflected.
+    Tooltip.Attach(
+        button,
+        function()
+            -- The title is whatever the button currently shows, so the bubble
+            -- matches the label (including "Lang: RU" and "View: own cursor").
+            local title = LocaleText(key)
+            if button.label and type(button.label.text) == "string"
+                and string.len(button.label.text) > 0 then
+                title = button.label.text
+            end
+            return title, LocaleText(tipKey)
+        end,
+        PanelLayout.Padding + (row - 1) * (PanelLayout.ButtonHeight + PanelLayout.ButtonGap)
+    )
+
     table.insert(PanelActions, button)
     return button
 end
@@ -1859,6 +2301,8 @@ end
 function ToggleLanguageMode()
     local language = CyclePanelLanguage()
 
+    -- The open bubble is in the old language: close it, the next hover is new.
+    Tooltip.Hide()
     RefreshButtons()
     RenderPanel()
 
@@ -1975,6 +2419,9 @@ local function AnimateVisuals(delta)
     if not IsFiniteNumber(delta) or delta <= 0 then
         delta = 0.016
     end
+
+    -- v42: the same frame tick drives the hover help delay (1.5 s).
+    Tooltip.Tick(delta)
 
     -- The frame driver is also the cheap place to notice that the player was
     -- moved to another side (campaign cheat): visibility is re-applied at once.
@@ -2655,12 +3102,18 @@ local function CreatePanelTexts(client)
     PanelSummary:DisableHitTest()
     LayoutHelpers.AtLeftTopIn(PanelSummary, client, columnLeft, 4)
     BindTextToColumn(PanelSummary)
+    Tooltip.Attach(PanelSummary, function()
+        return LocaleText("tipSummaryTitle"), LocaleText("tipSummaryBody")
+    end, 4)
 
     PanelJobsLine = UIUtil.CreateText(client, "", PanelRowFontSize - 1, UIUtil.bodyFont, true)
     PanelJobsLine:DisableHitTest()
     PanelJobsLine:SetColor(PanelColorDim)
     LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, columnLeft, 4 + PanelRowHeight)
     BindTextToColumn(PanelJobsLine)
+    Tooltip.Attach(PanelJobsLine, function()
+        return LocaleText("tipJobsTitle"), LocaleText("tipJobsBody")
+    end, 4 + PanelRowHeight)
 end
 
 local function CreatePanelRowsGroup(client)
@@ -2684,28 +3137,28 @@ end
 local function CreatePanelButtons(client)
     -- v41: one vertical column, widest label first. The names say what the
     -- button does: "Create Domain (draw)" and "Appoint Engineers".
-    DrawButton = CreatePanelButton(client, "draw", 1, function()
+    DrawButton = CreatePanelButton(client, "draw", "tipDraw", 1, function()
         ToggleCreateMode()
     end)
     -- v32: manual engineer assignment on top of the automatic roster: select
     -- engineers, press Appoint Engineers, click inside a domain. A second click
     -- on an appointed engineer in that domain releases it again.
-    StaffButton = CreatePanelButton(client, "appoint", 2, function()
+    StaffButton = CreatePanelButton(client, "appoint", "tipAppoint", 2, function()
         ToggleStaffMode()
     end)
-    DeleteButton = CreatePanelButton(client, "remove", 3, function()
+    DeleteButton = CreatePanelButton(client, "remove", "tipRemove", 3, function()
         ToggleDeleteMode()
     end)
-    ViewButton = CreatePanelButton(client, "view", 4, function()
+    ViewButton = CreatePanelButton(client, "view", "tipView", 4, function()
         CycleViewMode()
     end)
     -- v33: cold <-> hot for the domain under the cursor. A cold domain only
     -- remembers what was destroyed; a hot one hires and rebuilds as before.
-    ActivityButton = CreatePanelButton(client, "activity", 5, function()
+    ActivityButton = CreatePanelButton(client, "activity", "tipActivity", 5, function()
         ToggleActivityMode()
     end)
     -- v41: English and Russian, side by side; the choice is remembered.
-    LanguageButton = CreatePanelButton(client, "language", 6, function()
+    LanguageButton = CreatePanelButton(client, "language", "tipLanguage", 6, function()
         ToggleLanguageMode()
     end)
 end
@@ -2809,6 +3262,8 @@ function CreateButtons(parent)
 end
 
 function SetOverlayHidden(hidden)
+    Tooltip.Hide()
+
     if hidden then
         if ActiveDragger then
             CancelActiveDragger()
@@ -2854,6 +3309,12 @@ function OnUIDestroyed()
     end
 
     CurrentMode = false
+    Tooltip.Hide()
+    -- The bubble and backdrop are children of the client group, so destroying
+    -- the window disposes of them; the references only have to be released.
+    Tooltip.Group = false
+    Tooltip.Backdrop = false
+    Tooltip.Lines = {}
     -- The backdrop bitmaps are children of the client group, so destroying the
     -- window disposes of them; the references only have to be released.
     ResetPanelState()
