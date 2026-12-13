@@ -217,9 +217,17 @@ class AutoRecruitTests(unittest.TestCase):
             assert(latestStaffCount(1) == 3)
             assert(moveCalls == 2)
             assert(table.getn(moveTargets) == 2)
+            -- v39: parking spots are ring slots around the centre, never the
+            -- exact centre point, so two engineers never share a coordinate.
+            local seenSlot = {}
             for _, target in pairs(moveTargets) do
-                assert(math.abs(target[1] - 20) < 0.0001)
-                assert(math.abs(target[2] - 20) < 0.0001)
+                local dx = target[1] - 20
+                local dz = target[2] - 20
+                local dist = math.sqrt(dx * dx + dz * dz)
+                assert(dist > 1 and dist < 13, "parked on the centre ring")
+                local key = string.format("%.2f:%.2f", target[1], target[2])
+                assert(seenSlot[key] == nil, "two engineers never share a parking slot")
+                seenSlot[key] = true
             end
             assert(table.getn(sacu.Queue) == 0, "SACU must never be auto-recruited")
             assert(table.getn(freeT3.Queue) == 1)
@@ -497,7 +505,9 @@ class AutoRecruitTests(unittest.TestCase):
             assert(table.getn(nearB4.Queue) == 1)
             local movedToOne = false
             for _, target in pairs(moveTargets) do
-                if math.abs(target[1] - 20) < 0.0001 and math.abs(target[2] - 20) < 0.0001 then
+                local dx = target[1] - 20
+                local dz = target[2] - 20
+                if math.sqrt(dx * dx + dz * dz) < 13 then
                     movedToOne = true
                 end
             end
@@ -606,8 +616,9 @@ class AutoRecruitTests(unittest.TestCase):
             assert(latestStaffCount(2) == 1, "the zone with the work next door hires")
             assert(latestStaffCount(1) == 0, "the near zone with far-away damage does not")
             assert(table.getn(moveTargets) == 1)
-            assert(math.abs(moveTargets[1][1] - 15) < 0.0001)
-            assert(math.abs(moveTargets[1][2] - 75) < 0.0001)
+            local dx = moveTargets[1][1] - 15
+            local dz = moveTargets[1][2] - 75
+            assert(math.sqrt(dx * dx + dz * dz) < 13, "walks to a parking slot of that zone")
         """)
 
     def test_a_fresh_zone_next_to_idle_engineers_still_gets_staffed(self):
@@ -657,8 +668,9 @@ class AutoRecruitTests(unittest.TestCase):
             -- plus 11 m to the loss. The empty one is close enough to win.
             assert(latestStaffCount(1) == 1, "a fresh nearby zone is not starved by distant work")
             assert(latestStaffCount(2) == 0)
-            assert(math.abs(moveTargets[1][1] - 30) < 0.0001)
-            assert(math.abs(moveTargets[1][2] - 40) < 0.0001)
+            local dx = moveTargets[1][1] - 30
+            local dz = moveTargets[1][2] - 40
+            assert(math.sqrt(dx * dx + dz * dz) < 13, "parks on that zone's centre ring")
         """)
 
 

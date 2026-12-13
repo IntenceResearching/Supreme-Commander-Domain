@@ -1,0 +1,6361 @@
+-- Shared Sim-side domain state: rectangular boundaries, an explicit E3 roster,
+-- a narrowly gated one-shot move for explicitly selected free engineers, and
+-- tier-prioritised auto-recruit for domains without explicit staff. Repair and
+-- build jobs are not implemented; blueprint-driven task capability gates for
+-- them are exposed at the bottom of this file.
+local SimUtils = import("/lua/SimUtils.lua")
+
+local Domains = {}
+local EngineerDomainByUnit = {}
+local DomainMoveByUnit = {}
+local NextDomainId = 1
+-- Current scan-pass plan (see RosterTickSlice); false between passes.
+local RosterCycle = false
+
+-- Domain caps. The scan pass is spread over the 50-tick window and every
+-- engine read is amortised per pass (see the performance block below), so the
+-- mod-side cost of a domain is a handful of table lookups inside its own 1/10th
+-- of the window rather than a share of one giant frame.
+-- No cap on the number of domains: the player decides how many areas to mark.
+-- Cost stays linear in domains (one scan slice each, memoised per pass), so a
+-- careless player pays with frames, not with a hidden refusal.
+local RectangleVertexCount = 4
+local MinimumRectangleSideLength = 1
+local MinimumRectangleArea = 16
+local MinimumVertexSpacingSquared = 0.0625
+-- A unit within this squared 2D distance of a move target counts as already
+-- standing at it and does not receive a redundant order.
+local MoveTargetArriveDistanceSquared = 1.0
+local BoundaryTolerance = 0.01
+-- FAF's shared command mapping uses commandType 2 for a normal Move order.
+local MoveCommandType = 2
+local MoveTargetTolerance = 0.05
+-- Auto-recruit fills a domain up to this many members while it has no
+-- explicit (manually assigned) staff, preferring the highest tech tier.
+local AutoRecruitTarget = 3
+
+-- E4 job engine (JOBS.md): structure rebuild / assist / repair. Every piece of
+-- job work runs on the RosterTick cadence (RosterTickIntervalTicks), never per
+-- tick, and each bound below exists so mod-side cost stays fixed no matter how
+-- much a player builds: one structure enumeration per owner per tick, O(4) AABB
+-- bounds checks, a per-domain state budget, capped jobs and a capped journal.
+local RepairHealthThreshold = 0.95        -- structures below this hp ratio get a repair job
+local JobWorkerCap = 6                    -- baseline job workers per domain (independent of AutoRecruitTarget)
+local MaxRebuildJobsPerDomain = 8         -- baseline active rebuild slots inside MaxJobsPerDomain
+-- A perimeter wall row is drawn on the domain border, so half its segments sit
+-- a few tenths of a metre outside the rectangle. Without a margin those cells
+-- are never tracked, never repaired and never rebuilt (game_28256372: one wall
+-- segment of a rebuilt line stayed destroyed). Two metres keeps the zone tight
+-- while covering the widest structure skirt we care about.
+local DomainEdgeMargin = 2
+local ScanNoticeLogLimit = 12               -- bounded "why not rebuilt" notices per game
+local ScanNoticesLogged = 0
+local BlueprintOrderLogLimit = 24           -- bounded blueprint provenance lines per game
+local MaxPendingRebuildsPerDomain = 512   -- backlog so large perimeter walls never lose destroyed segments
+local MaxWorkersPerRebuildJob = 4         -- escalation ceiling for rebuild / manual assist jobs
+local MaxWorkersPerRepairJob = 2          -- solo repair (1) with weak post-start assist (+1 max -> 2)
+local RepairStallWindowScans = 3          -- 3 scans (15s) of active stalled repair before +1 helper
+local RepairSlowAssistWindowScans = 6     -- 6 scans (30s) of continuous solo active repair before +1 helper
+local RebuildStallWindowScans = 1         -- 1 scan (5s) of stalled active build before +1 helper
+local RebuildAssistIntervalScans = 2      -- 2 scans (10s) of active build after all workers start before +1 helper
+local WorkerArriveRadiusSq = 100          -- fallback arrival radius (10 m) only for minimal mocks lacking GetFocusUnit
+local RebuildExactCellSnapSq = 0.25       -- 0.5 m exact-cell snap (strictly < 1.0 m adjacent 1x1 wall spacing)
+local RebuildDowngradeSnapSq = 1.0        -- 1.0 m snap only when upgrade-chain downgrade shifts skirt parity
+local RebuildDroughtThresholdScans = 12   -- 12 scans (60s = 1 min) without a completed rebuild starts +1/5s cap ramp
+local MaxDynamicJobWorkerCap = 128        -- safety ceiling for dynamic 1:1 destroyed-building offer scaling
+local AbandonedBuildWaitScans = 3         -- 3 scans (15s) of zero progress after initial builder died before takeover
+local JobTickBudget = 8                   -- baseline max job state transitions per domain per tick
+local MaxJobsPerDomain = 12               -- baseline cap on simultaneous active jobs per domain
+local ModJournalCap = 512                 -- rebuild-journal entries (FIFO, bounded memory)
+local JobCompletionPolicy = "centre"      -- after a job: "idle" or "centre" (walk home)
+local PendingQueueToken = {}              -- sentinel when Issue* returns nil and queue _c_object is delayed
+
+-- ---- Performance: scan spreading and engine-read memoisation ---------------
+-- A scan pass (one logical 5 s tick) is executed as RosterSliceCount engine
+-- slices of RosterSliceTicks ticks each, so 10 x 5 = the same 50-tick cadence
+-- per domain while the work of a pass never lands in a single Sim frame.
+-- Within a pass every repeated engine read is memoised (see Memo* below), and
+-- a domain scan only ever touches its own structures through a shared
+-- per-pass snapshot. Net effect: pass cost is O(structures + engineers) engine
+-- calls instead of O(domains x structures) and is spread over 50 ticks.
+local RosterScanIntervalTicks = 50        -- one full scan per domain every 50 ticks (5 s)
+local RosterSliceCount = 10               -- engine slices per scan pass
+-- Lazy pathing: unit:CanPathTo is a C++ navmesh query, so it is only asked for
+-- the candidates that are actually about to receive an order.
+local MaxPathProbesPerJob = 3             -- bounded navmesh probes per job per pass
+local MaxPathProbesPerRecruit = 3         -- bounded navmesh probes per domain recruit per pass
+
+-- The memo lives for exactly one scan pass: it is created when a pass starts
+-- and dropped when the pass ends, so no unit state can ever leak between scans.
+local Memo = false
+
+local function NewMemo()
+    return {
+        StructuresByOwner = {},   -- owner -> array of { Unit = unit, Pos = position }
+        Snapshot = {},            -- unit -> read-only structure snapshot for this pass
+        EngineersByOwner = {},    -- owner -> engineer list (brain enumeration)
+        FreeState = {},           -- unit -> { Ok, Reason } (valid for one pass)
+        Position = {},            -- unit -> position table | false (cleared every slice)
+        Blueprint = {},           -- unit -> blueprint table | false
+        CategoryFlags = {},       -- unit -> { [hashKey] = boolean }
+        Roles = {},               -- unit -> { Excluded, PureField, EngineerOrSub }
+        TechTier = {},            -- unit -> tier number
+        Faction = {},             -- unit -> faction category string
+        CanBuild = {},            -- unit -> { [blueprintId] = true | false }
+        Resolve = {},             -- unit -> { [blueprintId] = { Resolved, Hops } }
+        UpgradesFrom = {},        -- childBp -> { [parentBp] = boolean }
+        BuilderFocus = {},        -- owner -> builder focus tables (when under construction)
+        RecruitCenters = {},      -- owner -> recruiting domains with their centres (v36)
+        OpenWork = {},            -- domain id -> jobs that still need workers (v37)
+        WorkScore = {},           -- unit -> domain id -> walk to its work (v37)
+    }
+end
+
+-- Nesting depth of MemoOpen/MemoClose pairs; a scan pass owns the memo from
+-- its first slice to its last one.
+local MemoDepth = 0
+
+-- Returns true when this call is the one that created the memo, in which case
+-- the caller must call MemoClose(opened) when its pass is over.
+local function MemoOpen()
+    if Memo == false then
+        Memo = NewMemo()
+        MemoDepth = 1
+        return true
+    end
+
+    MemoDepth = MemoDepth + 1
+    return false
+end
+
+local function MemoClose(opened)
+    if MemoDepth > 0 then
+        MemoDepth = MemoDepth - 1
+    end
+
+    if opened then
+        Memo = false
+        MemoDepth = 0
+    end
+end
+
+-- Per-slice freshness: unit positions are cheap to re-read and drive the
+-- candidate ordering, so they are refreshed on every slice. Everything else in
+-- the memo is blueprint-derived or structure-derived and stays valid for the
+-- whole pass; engineer free state is re-validated live right before an order is
+-- issued and is dropped explicitly whenever the mod itself orders a unit.
+local function MemoResetVolatile()
+    if Memo ~= false then
+        Memo.Position = {}
+    end
+end
+
+local function MemoForgetFreeState(unit)
+    if Memo ~= false then
+        Memo.FreeState[unit] = nil
+    end
+end
+
+-- Engine-registered commands (Issue*, unit methods) report type "cfunction" in
+-- the FA Lua fork (see FAF lua/system/class.lua: "function" or "cfunction"),
+-- so every availability check must accept both, or all orders are rejected.
+local function IsEngineFunction(value)
+    local valueType = type(value)
+    return valueType == "function" or valueType == "cfunction"
+end
+
+-- FAF's Lua runtime does not expose math.huge; this generous limit also rejects infinities.
+local MaximumFiniteInput = 1000000000
+
+local function IsFiniteNumber(value)
+    return type(value) == "number"
+        and value == value
+        and value >= -MaximumFiniteInput
+        and value <= MaximumFiniteInput
+end
+
+local function GetRequestingArmy()
+    local army = SimUtils.GetCurrentCommandSourceArmy()
+    if not IsFiniteNumber(army) or army < 1 or army ~= math.floor(army) then
+        return false
+    end
+
+    if not OkayToMessWithArmy(army) then
+        return false
+    end
+
+    return army
+end
+
+local function ReadPosition(data)
+    if type(data) ~= "table" or type(data.Position) ~= "table" then
+        return false
+    end
+
+    local x = data.Position[1]
+    local z = data.Position[3]
+    if not IsFiniteNumber(x) or not IsFiniteNumber(z) then
+        return false
+    end
+
+    local mapSizeX, mapSizeZ = GetMapSize()
+    if not IsFiniteNumber(mapSizeX) or not IsFiniteNumber(mapSizeZ)
+        or x < 0 or x > mapSizeX or z < 0 or z > mapSizeZ
+    then
+        return false
+    end
+
+    local surface = GetSurfaceHeight(x, z)
+    if not IsFiniteNumber(surface) then
+        return false
+    end
+
+    return { x, surface + 0.25, z }
+end
+
+local function DistanceSquared2D(a, b)
+    local dx = a[1] - b[1]
+    local dz = a[3] - b[3]
+    return dx * dx + dz * dz
+end
+
+local function IsAxisAlignedRectangle(points)
+    if type(points) ~= "table" or table.getn(points) ~= RectangleVertexCount then
+        return false
+    end
+
+    local minX = false
+    local maxX = false
+    local minZ = false
+    local maxZ = false
+
+    for index = 1, RectangleVertexCount do
+        local point = points[index]
+        if type(point) ~= "table"
+            or not IsFiniteNumber(point[1])
+            or not IsFiniteNumber(point[3])
+        then
+            return false
+        end
+
+        local x = point[1]
+        local z = point[3]
+        if not minX or x < minX then
+            minX = x
+        end
+        if not maxX or x > maxX then
+            maxX = x
+        end
+        if not minZ or z < minZ then
+            minZ = z
+        end
+        if not maxZ or z > maxZ then
+            maxZ = z
+        end
+    end
+
+    if maxX - minX < MinimumRectangleSideLength
+        or maxZ - minZ < MinimumRectangleSideLength
+    then
+        return false
+    end
+
+    local seenCorners = {}
+    for index = 1, RectangleVertexCount do
+        local point = points[index]
+        local x = point[1]
+        local z = point[3]
+        local isMinX = x == minX
+        local isMaxX = x == maxX
+        local isMinZ = z == minZ
+        local isMaxZ = z == maxZ
+
+        if not (isMinX or isMaxX) or not (isMinZ or isMaxZ) then
+            return false
+        end
+
+        local corner = (isMaxX and 2 or 0) + (isMaxZ and 1 or 0)
+        if seenCorners[corner] then
+            return false
+        end
+        seenCorners[corner] = true
+    end
+
+    return seenCorners[0] and seenCorners[1] and seenCorners[2] and seenCorners[3]
+end
+
+local function Orientation(a, b, c)
+    return (b[1] - a[1]) * (c[3] - a[3])
+        - (b[3] - a[3]) * (c[1] - a[1])
+end
+
+local function IsPointOnSegment(point, a, b)
+    if math.abs(Orientation(a, b, point)) > BoundaryTolerance then
+        return false
+    end
+
+    return point[1] >= math.min(a[1], b[1]) - BoundaryTolerance
+        and point[1] <= math.max(a[1], b[1]) + BoundaryTolerance
+        and point[3] >= math.min(a[3], b[3]) - BoundaryTolerance
+        and point[3] <= math.max(a[3], b[3]) + BoundaryTolerance
+end
+
+local function SegmentsIntersect(a, b, c, d)
+    local abC = Orientation(a, b, c)
+    local abD = Orientation(a, b, d)
+    local cdA = Orientation(c, d, a)
+    local cdB = Orientation(c, d, b)
+
+    local abCrosses = (abC > BoundaryTolerance and abD < -BoundaryTolerance)
+        or (abC < -BoundaryTolerance and abD > BoundaryTolerance)
+    local cdCrosses = (cdA > BoundaryTolerance and cdB < -BoundaryTolerance)
+        or (cdA < -BoundaryTolerance and cdB > BoundaryTolerance)
+
+    if abCrosses and cdCrosses then
+        return true
+    end
+
+    return (math.abs(abC) <= BoundaryTolerance and IsPointOnSegment(c, a, b))
+        or (math.abs(abD) <= BoundaryTolerance and IsPointOnSegment(d, a, b))
+        or (math.abs(cdA) <= BoundaryTolerance and IsPointOnSegment(a, c, d))
+        or (math.abs(cdB) <= BoundaryTolerance and IsPointOnSegment(b, c, d))
+end
+
+local function GetSignedArea(polygon)
+    local twiceArea = 0
+    local count = table.getn(polygon)
+
+    for index = 1, count do
+        local nextIndex = index + 1
+        if nextIndex > count then
+            nextIndex = 1
+        end
+
+        local current = polygon[index]
+        local following = polygon[nextIndex]
+        twiceArea = twiceArea + current[1] * following[3] - following[1] * current[3]
+    end
+
+    return twiceArea * 0.5
+end
+
+local function IsSimplePolygon(polygon)
+    local count = table.getn(polygon)
+
+    for index = 1, count do
+        local previousIndex = index - 1
+        if previousIndex < 1 then
+            previousIndex = count
+        end
+        local nextIndex = index + 1
+        if nextIndex > count then
+            nextIndex = 1
+        end
+
+        local previous = polygon[previousIndex]
+        local current = polygon[index]
+        local following = polygon[nextIndex]
+        local previousX = previous[1] - current[1]
+        local previousZ = previous[3] - current[3]
+        local followingX = following[1] - current[1]
+        local followingZ = following[3] - current[3]
+        local directionsOverlap = previousX * followingX + previousZ * followingZ
+
+        if math.abs(Orientation(previous, current, following)) <= BoundaryTolerance
+            and directionsOverlap > BoundaryTolerance
+        then
+            return false
+        end
+    end
+
+    for firstIndex = 1, count do
+        local firstNext = firstIndex + 1
+        if firstNext > count then
+            firstNext = 1
+        end
+
+        for secondIndex = firstIndex + 1, count do
+            local secondNext = secondIndex + 1
+            if secondNext > count then
+                secondNext = 1
+            end
+
+            local areAdjacent = firstIndex == secondIndex
+                or firstNext == secondIndex
+                or secondNext == firstIndex
+
+            if not areAdjacent and SegmentsIntersect(
+                polygon[firstIndex],
+                polygon[firstNext],
+                polygon[secondIndex],
+                polygon[secondNext]
+            ) then
+                return false
+            end
+        end
+    end
+
+    return true
+end
+
+local function ReadRectangle(data)
+    if type(data) ~= "table" or type(data.Polygon) ~= "table" then
+        return false
+    end
+
+    local rawCount = table.getn(data.Polygon)
+    if rawCount ~= RectangleVertexCount or not IsAxisAlignedRectangle(data.Polygon) then
+        return false
+    end
+
+    local mapSizeX, mapSizeZ = GetMapSize()
+    if not IsFiniteNumber(mapSizeX) or not IsFiniteNumber(mapSizeZ) then
+        return false
+    end
+
+    local polygon = {}
+    for index = 1, rawCount do
+        local point = data.Polygon[index]
+        if type(point) ~= "table" then
+            return false
+        end
+
+        local x = point[1]
+        local z = point[3]
+        if not IsFiniteNumber(x) or not IsFiniteNumber(z)
+            or x < 0 or x > mapSizeX or z < 0 or z > mapSizeZ
+        then
+            return false
+        end
+
+        local surface = GetSurfaceHeight(x, z)
+        if not IsFiniteNumber(surface) then
+            return false
+        end
+
+        local normalizedPoint = { x, surface + 0.25, z }
+        local previous = polygon[table.getn(polygon)]
+        if not previous or DistanceSquared2D(previous, normalizedPoint) >= MinimumVertexSpacingSquared then
+            table.insert(polygon, normalizedPoint)
+        end
+    end
+
+    local count = table.getn(polygon)
+    if count >= 3 and DistanceSquared2D(polygon[1], polygon[count]) < MinimumVertexSpacingSquared then
+        -- Keep the sequence dense so table.getn is well-defined in FAF Lua.
+        local trimmedPolygon = {}
+        for index = 1, count - 1 do
+            table.insert(trimmedPolygon, polygon[index])
+        end
+        polygon = trimmedPolygon
+        count = count - 1
+    end
+
+    if count ~= RectangleVertexCount then
+        return false
+    end
+
+    local area = GetSignedArea(polygon)
+    if math.abs(area) < MinimumRectangleArea or not IsSimplePolygon(polygon) then
+        return false
+    end
+
+    return polygon, math.abs(area)
+end
+
+local function CountMembers(domain)
+    local count = 0
+    for _ in pairs(domain.Members or {}) do
+        count = count + 1
+    end
+    return count
+end
+
+local function HasExplicitStaff(domain)
+    return next(domain.ExplicitMembers or {}) ~= nil
+end
+
+--- v33 cold / hot domain. A fresh domain is cold: it draws slightly whiter
+--- borders, never hires engineers and never works on its own - it only records
+--- what was destroyed. It starts working when the player assigns an engineer by
+--- hand ("postponed until an engineer is assigned") or when it is switched to
+--- hot, where everything runs as before.
+local function CanWorkDomain(domain)
+    return domain.Active == true or HasExplicitStaff(domain)
+end
+
+local function IsAutoRecruitAllowed(domain)
+    -- PLAN: explicit (manually assigned) staff separates manual intent from
+    -- auto-recruit; auto-fill runs only while no explicit member remains. The
+    -- v32 Staff button restores the manual entry point without touching this
+    -- rule: a pinned roster is the player's, an empty one is hired for you.
+    -- v33: only a hot domain asks for engineers at all; a cold one never does.
+    if domain.Active ~= true then
+        return false
+    end
+
+    return next(domain.ExplicitMembers or {}) == nil
+end
+
+local function Publish(event)
+    if not Sync.FafBaseDomainsE2 then
+        Sync.FafBaseDomainsE2 = {}
+    end
+
+    table.insert(Sync.FafBaseDomainsE2, event)
+end
+
+local function PublishUpsert(domain)
+    local polygon = {}
+    for index = 1, table.getn(domain.Polygon) do
+        local point = domain.Polygon[index]
+        table.insert(polygon, { point[1], point[2], point[3] })
+    end
+
+    Publish({
+        Action = "upsert",
+        Domain = {
+            Id = domain.Id,
+            Owner = domain.Owner,
+            Polygon = polygon,
+            StaffCount = CountMembers(domain),
+            Active = domain.Active and true or false,
+        },
+    })
+end
+
+local function PublishStaff(domain)
+    Publish({
+        Action = "staff",
+        Id = domain.Id,
+        Count = CountMembers(domain),
+    })
+end
+
+local function IsMoveCommand(command)
+    return type(command) == "table"
+        and command.commandType == MoveCommandType
+        and IsFiniteNumber(command.x)
+        and IsFiniteNumber(command.z)
+end
+
+local function IsMoveTargetCommand(command, position)
+    return IsMoveCommand(command)
+        and math.abs(command.x - position[1]) <= MoveTargetTolerance
+        and math.abs(command.z - position[3]) <= MoveTargetTolerance
+end
+
+local function IsTrackedMoveCommand(command, record)
+    return record.Token ~= nil
+        and IsMoveTargetCommand(command, record.Position)
+        and command._c_object == record.Token
+end
+
+local function ReadUnitCommandQueue(unit)
+    local ok, queue = pcall(function()
+        return unit:GetCommandQueue()
+    end)
+    if not ok or type(queue) ~= "table" then
+        return false
+    end
+
+    return queue
+end
+
+local function HasTrackedMove(unit)
+    return DomainMoveByUnit[unit] ~= nil
+end
+
+local function CancelOwnedMove(domainId, unit)
+    local record = DomainMoveByUnit[unit]
+    if not record or record.DomainId ~= domainId then
+        return true
+    end
+
+    local queue = ReadUnitCommandQueue(unit)
+    if not queue then
+        DomainMoveByUnit[unit] = nil
+        WARN(string.format(
+            "Supreme Commander Domain E3: could not inspect unit %s command queue; leaving orders unchanged",
+            tostring(unit.EntityId or "unknown")
+        ))
+        return false
+    end
+
+    local queueCount = table.getn(queue)
+    local tokenPresent = false
+    for index = 1, queueCount do
+        local command = queue[index]
+        if command and command._c_object == record.Token then
+            tokenPresent = true
+            break
+        end
+    end
+
+    if not tokenPresent then
+        -- The order completed or another command replaced it. Do not clear the
+        -- unit's current queue just because our old tracking record remains.
+        DomainMoveByUnit[unit] = nil
+        return true
+    end
+
+    if queueCount == 1 and IsTrackedMoveCommand(queue[1], record) then
+        if IsEngineFunction(IssueClearCommands) then
+            local ok, errorMessage = pcall(IssueClearCommands, { unit })
+            DomainMoveByUnit[unit] = nil
+            if ok then
+                return true
+            end
+
+            WARN("Supreme Commander Domain E3: could not clear the sole tracked domain move: " .. tostring(errorMessage))
+            return false
+        end
+
+        DomainMoveByUnit[unit] = nil
+        WARN("Supreme Commander Domain E3: IssueClearCommands is unavailable; preserving the tracked move")
+        return false
+    end
+
+    -- IssueClearCommands would also erase unrelated player orders here.
+    DomainMoveByUnit[unit] = nil
+    WARN(string.format(
+        "Supreme Commander Domain E3: preserved unit %s queue because the domain move is not its sole unchanged command",
+        tostring(unit.EntityId or "unknown")
+    ))
+    return false
+end
+
+local function PruneTrackedMoves()
+    for unit, record in pairs(DomainMoveByUnit) do
+        local ok, valid = pcall(function()
+            return IsEntity(unit) and not unit.Dead and unit.Army == record.Owner
+        end)
+        if not ok or not valid then
+            DomainMoveByUnit[unit] = nil
+        else
+            local queue = ReadUnitCommandQueue(unit)
+            if queue then
+                local found = false
+                for index = 1, table.getn(queue) do
+                    if IsTrackedMoveCommand(queue[index], record) then
+                        found = true
+                        break
+                    end
+                end
+                if not found then
+                    DomainMoveByUnit[unit] = nil
+                end
+            end
+        end
+    end
+end
+
+local function HasTrackedMoves()
+    return next(DomainMoveByUnit) ~= nil
+end
+
+local RosterMonitorActive = false
+
+--- v34: everything the roster watchdog needs lives in one table. The main chunk
+--- of this file already sits on the Lua 5.0 limit of 200 locals, so new state
+--- cannot simply be another `local`.
+local RosterWatch = {
+    LastTick = 0,           -- v19 watchdog heartbeat
+    StaleTicks = RosterScanIntervalTicks * 6,
+    Misses = 0,             -- slices in a row without a readable tick
+    MissLimit = 6,          -- about three seconds of a dead simulation
+    Teardown = false,       -- the scan thread bowed out for good
+    TickFallbackOff = false,-- a plain read of GameTick already proved unavailable
+}
+
+local ReportScanError = false     -- defined with JobsMetrics; forward declared
+
+--- Reads a global without going through the strict-globals metatable.
+--- game_28259025 (v32) ended with 111 "access to nonexistent global variable
+--- GameTick" reports: after the match closed, every plain read of the vanished
+--- global raised, and the engine writes every raise to the log even when a
+--- pcall contains it. rawget never triggers that metatable, so a torn-down
+--- simulation stays quiet.
+RosterWatch.ReadRawGlobal = function(name)
+    local ok, value = pcall(function()
+        return rawget(getfenv(), name)
+    end)
+    if ok then
+        return value
+    end
+
+    return nil
+end
+
+RosterWatch.ReadTick = function()
+    -- Strict-globals safe read: the watchdog must never raise on its own.
+    local readTick = RosterWatch.ReadRawGlobal("GameTick")
+    if readTick == nil and not RosterWatch.TickFallbackOff then
+        -- The engine may expose it through the globals metatable instead of a
+        -- plain key. That read raises once the match is gone, so one failure is
+        -- enough to switch the fallback off for good.
+        local readOk, fallback = pcall(function()
+            return GameTick
+        end)
+        if readOk then
+            readTick = fallback
+        else
+            RosterWatch.TickFallbackOff = true
+        end
+    end
+
+    if not IsEngineFunction(readTick) then
+        return false
+    end
+
+    local ok, tick = pcall(readTick)
+    if ok and type(tick) == "number" and tick >= 0 then
+        return tick
+    end
+
+    return false
+end
+
+--- v34: the match is gone (game over, teardown or a restart in progress), so
+--- the scan thread stops instead of touching units of a corpse. LOG itself may
+--- already be unavailable at teardown, hence the pcall.
+RosterWatch.StopForTeardown = function()
+    RosterMonitorActive = false
+    RosterCycle = false
+    RosterWatch.Misses = 0
+    RosterWatch.Teardown = true
+    pcall(function()
+        LOG("Supreme Commander Domain E4: simulation ended; roster monitor stopped")
+    end)
+end
+
+local function HasStaff()
+    for _, domain in pairs(Domains) do
+        if next(domain.Members) then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function PruneStaleMembersFor(domain)
+    local changed = false
+
+    for unit in pairs(domain.Members) do
+        local ok, valid = pcall(function()
+            return IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
+        end)
+        if not ok or not valid then
+            domain.Members[unit] = nil
+            domain.ExplicitMembers[unit] = nil
+            domain.AutoExcluded[unit] = nil
+            if EngineerDomainByUnit[unit] == domain.Id then
+                EngineerDomainByUnit[unit] = nil
+            end
+            changed = true
+        end
+    end
+
+    return changed
+end
+
+local function PruneStaleMembers()
+    for _, domain in pairs(Domains) do
+        if PruneStaleMembersFor(domain) then
+            PublishStaff(domain)
+        end
+    end
+end
+
+-- One scan pass is spread over RosterSliceCount engine ticks: every domain is
+-- still revisited exactly once per RosterScanIntervalTicks (5 s), but the Sim
+-- never has to run the whole roster + job engine in a single frame.
+local RosterSliceTicks = math.floor(RosterScanIntervalTicks / RosterSliceCount)
+if RosterSliceTicks < 1 then
+    RosterSliceTicks = 1
+end
+
+local function MonitorRoster()
+    while RosterMonitorActive do
+        for sliceIndex = 0, RosterSliceCount - 1 do
+            if not RosterMonitorActive then
+                RosterCycle = false
+                return
+            end
+
+            local ok, err = pcall(RosterTickSlice, sliceIndex)
+            if not ok then
+                -- Contain the failure: drop the broken pass memo and start a
+                -- fresh pass, but keep the monitor thread alive.
+                RosterCycle = false
+                Memo = false
+                MemoDepth = 0
+                if ReportScanError then
+                    ReportScanError("roster slice " .. tostring(sliceIndex), err)
+                end
+            end
+
+            local tick = RosterWatch.ReadTick()
+            if tick then
+                RosterWatch.LastTick = tick
+                RosterWatch.Misses = 0
+            else
+                if RosterWatch.LastTick > 0 then
+                    RosterWatch.Misses = RosterWatch.Misses + 1
+                end
+                if RosterWatch.Misses >= RosterWatch.MissLimit then
+                    -- v34: no tick for six slices means there is nothing left to
+                    -- scan. Reading units now is what raised 137 GetHealth
+                    -- errors in game_28259025 right before the crash report.
+                    RosterWatch.StopForTeardown()
+                    return
+                end
+            end
+
+            WaitTicks(RosterSliceTicks)
+        end
+
+        -- The monitor stays alive while any domain exists so auto-recruit can
+        -- top up after later deaths or newly freed engineers; it stops once
+        -- every domain is gone and no tracked move remains.
+        if next(Domains) == nil and not HasTrackedMoves() then
+            RosterMonitorActive = false
+            RosterCycle = false
+        end
+    end
+end
+
+local function EnsureRosterMonitor()
+    local currentTick = RosterWatch.ReadTick()
+    if currentTick then
+        -- A readable tick re-arms the monitor: a stop that was not a teardown
+        -- heals itself on the next user action.
+        RosterWatch.Teardown = false
+    elseif RosterWatch.Teardown or RosterWatch.LastTick > 0 then
+        -- v34: the tick disappeared together with the simulation. Forking
+        -- another scan thread here is exactly what flooded the v32 log.
+        RosterWatch.StopForTeardown()
+        return
+    end
+
+    if RosterMonitorActive then
+        -- Watchdog: a thread that died without clearing the flag used to stop
+        -- every later scan (and therefore every rebuild) for the rest of the
+        -- match. If the heartbeat is stale, restart the monitor.
+        local tick = currentTick
+        if tick and RosterWatch.LastTick > 0
+            and (tick - RosterWatch.LastTick) > RosterWatch.StaleTicks
+        then
+            if ReportScanError then
+                ReportScanError(
+                    "roster monitor",
+                    "no scan for " .. tostring(tick - RosterWatch.LastTick) .. " ticks; restarting"
+                )
+            end
+            RosterMonitorActive = false
+            RosterCycle = false
+        else
+            return
+        end
+    end
+
+    RosterMonitorActive = true
+    RosterCycle = false
+    RosterWatch.Misses = 0
+    RosterWatch.LastTick = currentTick or 0
+    ForkThread(MonitorRoster)
+end
+
+function Create(data)
+    local owner = GetRequestingArmy()
+    if not owner then
+        return
+    end
+
+    local polygon, area = ReadRectangle(data)
+    if not polygon or not area then
+        LOG(string.format("Supreme Commander Domain E2: rejected invalid rectangle from army %d", owner))
+        return
+    end
+
+    -- Precomputed axis-aligned bounds: domains are validated rectangles, so
+    -- the AABB is exact and structure containment checks cost four compares.
+    local minX = MaximumFiniteInput
+    local maxX = -MaximumFiniteInput
+    local minZ = MaximumFiniteInput
+    local maxZ = -MaximumFiniteInput
+    for index = 1, table.getn(polygon) do
+        local point = polygon[index]
+        if point[1] < minX then minX = point[1] end
+        if point[1] > maxX then maxX = point[1] end
+        if point[3] < minZ then minZ = point[3] end
+        if point[3] > maxZ then maxZ = point[3] end
+    end
+
+    local domain = {
+        Id = NextDomainId,
+        Owner = owner,
+        Polygon = polygon,
+        Area = area,
+        Members = {},
+        ExplicitMembers = {},
+        -- v33: cold by default. A cold domain records destroyed structures and
+        -- waits; a hot domain hires and works automatically. `Active` in the
+        -- create payload is only used by tests and by save-game style callers.
+        Active = (type(data) == "table" and data.Active == true) or false,
+        AutoExcluded = {},
+        Jobs = {},                  -- key -> job record (E4)
+        PendingRebuilds = {},       -- FIFO backlog of vanished structures awaiting a rebuild slot
+        Structures = {},            -- unit -> snapshot record (E4)
+        CompletedPositions = {},    -- position key -> a finished building stood here
+        CompletedPositionsCount = 0,
+        UnfinishedVanishLogs = 0,   -- bounded diagnostics for skipped vanishes
+        IgnoredStructures = {},     -- external builds we deliberately skip
+        JobWorkersCount = 0,        -- sum of workers across this domain's jobs
+        RebuildDroughtStartTick = false, -- first scan tick of current rebuild drought
+        RebuildDroughtBonus = 0,    -- +1/5s extra worker offer cap accumulated after 1 min drought
+        LastLoggedWorkerCap = JobWorkerCap,
+        Bounds = { MinX = minX, MaxX = maxX, MinZ = minZ, MaxZ = maxZ },
+    }
+    NextDomainId = NextDomainId + 1
+    Domains[domain.Id] = domain
+
+    PublishUpsert(domain)
+    LOG(string.format(
+        "Supreme Commander Domain E2: created rectangular domain %d for army %d (%d vertices)",
+        domain.Id,
+        owner,
+        table.getn(polygon)
+    ))
+    AutoRecruitTick()
+    EnsureRosterMonitor()
+end
+
+local function IsPointInsidePolygon(point, polygon)
+    local inside = false
+    local count = table.getn(polygon)
+
+    for index = 1, count do
+        local nextIndex = index + 1
+        if nextIndex > count then
+            nextIndex = 1
+        end
+
+        local a = polygon[index]
+        local b = polygon[nextIndex]
+        if IsPointOnSegment(point, a, b) then
+            return true
+        end
+
+        local crossesRay = (a[3] > point[3]) ~= (b[3] > point[3])
+        if crossesRay then
+            local intersectionX = a[1] + (point[3] - a[3]) * (b[1] - a[1]) / (b[3] - a[3])
+            if point[1] < intersectionX then
+                inside = not inside
+            end
+        end
+    end
+
+    return inside
+end
+
+local function FindContainingDomain(owner, position)
+    local bestDomain = false
+
+    for _, domain in pairs(Domains) do
+        if domain.Owner == owner and IsPointInsidePolygon(position, domain.Polygon) then
+            -- If boundaries overlap, prefer the smallest containing domain.
+            if not bestDomain or domain.Area < bestDomain.Area
+                or (domain.Area == bestDomain.Area and domain.Id > bestDomain.Id)
+            then
+                bestDomain = domain
+            end
+        end
+    end
+
+    return bestDomain
+end
+
+local ResolveBuildableBlueprint
+local FetchStructureList
+local CollectOwnerStructures
+local ReadStructureSnapshot
+local NoteReject
+local FreeRejectClass
+
+local function GetUnitBlueprintTable(unit)
+    if type(unit) ~= "table" and type(unit) ~= "userdata" then
+        return false
+    end
+
+    -- Blueprints are immutable, so one read per unit per pass is enough even
+    -- when dozens of domains and jobs inspect the same engineer.
+    if Memo ~= false then
+        local cached = Memo.Blueprint[unit]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    if IsEngineFunction(unit.GetBlueprint) then
+        local ok, bp = pcall(function()
+            return unit:GetBlueprint()
+        end)
+        if ok and type(bp) == "table" then
+            return bp
+        end
+    end
+
+    local ok, bp = pcall(function()
+        return unit.Blueprint
+    end)
+    if ok and type(bp) == "table" then
+        return bp
+    end
+
+    return false
+end
+
+local function UnitHasCategoryFlag(unit, catValue, hashKey)
+    local flags = false
+    if Memo ~= false then
+        flags = Memo.CategoryFlags[unit]
+        if flags == nil then
+            flags = {}
+            Memo.CategoryFlags[unit] = flags
+        elseif flags[hashKey] ~= nil then
+            return flags[hashKey]
+        end
+    end
+
+    local matched = false
+    if catValue ~= nil then
+        local ok, value = pcall(EntityCategoryContains, catValue, unit)
+        if ok and value then
+            matched = true
+        end
+    end
+
+    if not matched then
+        local bp = GetUnitBlueprintTable(unit)
+        if bp and type(bp.CategoriesHash) == "table" and bp.CategoriesHash[hashKey] then
+            matched = true
+        end
+    end
+
+    if flags ~= false then
+        flags[hashKey] = matched
+    end
+
+    return matched
+end
+
+-- FAF blueprints give categories.ENGINEER to ACUs (URL0001: COMMAND), Cybran
+-- Hives (XRB0104: STRUCTURE + ENGINEERSTATION), and UEF shoulder/Kennel drones
+-- (UEA0001 / XEA3204: POD). None of those may ever be pulled into domain staff
+-- or job queues (game_28255170: Domain 1 auto-recruited the player's ACU).
+local function IsExcludedNonFieldUnit(unit)
+    local roles = false
+    if Memo ~= false then
+        roles = Memo.Roles[unit]
+        if roles == nil then
+            roles = {}
+            Memo.Roles[unit] = roles
+        elseif roles.Excluded ~= nil then
+            return roles.Excluded
+        end
+    end
+
+    local cats = categories or {}
+    local excluded = UnitHasCategoryFlag(unit, cats.COMMAND, "COMMAND")
+        or UnitHasCategoryFlag(unit, cats.STRUCTURE, "STRUCTURE")
+        or UnitHasCategoryFlag(unit, cats.ENGINEERSTATION, "ENGINEERSTATION")
+        or UnitHasCategoryFlag(unit, cats.POD, "POD")
+        or UnitHasCategoryFlag(unit, cats.DUMMYUNIT, "DUMMYUNIT")
+
+    if roles ~= false then
+        roles.Excluded = excluded
+    end
+
+    return excluded
+end
+
+local function GetEngineerCategory()
+    if not categories or not categories.ENGINEER then
+        return false
+    end
+
+    local engineerCategory = categories.ENGINEER
+    if categories.SUBCOMMANDER then
+        engineerCategory = engineerCategory + categories.SUBCOMMANDER
+    end
+
+    return engineerCategory
+end
+
+-- Manual Staff assignment and general task gates allow mobile engineers plus
+-- manually selected SACUs, while still blocking ACUs, Hives/Kennels and Pods.
+local function IsEngineerOrSubcommander(unit)
+    local roles = false
+    if Memo ~= false then
+        roles = Memo.Roles[unit]
+        if roles ~= nil and roles.EngineerOrSub ~= nil then
+            return roles.EngineerOrSub
+        end
+    end
+
+    local passed = true
+    if IsExcludedNonFieldUnit(unit) then
+        passed = false
+    else
+        local engineerCategory = GetEngineerCategory()
+        if not engineerCategory then
+            passed = false
+        else
+            passed = EntityCategoryContains(engineerCategory, unit) and true or false
+        end
+    end
+
+    if roles ~= false then
+        if roles == nil then
+            roles = {}
+            Memo.Roles[unit] = roles
+        end
+        roles.EngineerOrSub = passed
+    end
+
+    return passed
+end
+
+-- Auto-recruit and automatic unstaffed job hiring strictly target real mobile
+-- field engineers (never SACUs / SUBCOMMANDER, ACUs, structures or pods).
+local function IsPureFieldEngineer(unit)
+    local roles = false
+    if Memo ~= false then
+        roles = Memo.Roles[unit]
+        if roles ~= nil and roles.PureField ~= nil then
+            return roles.PureField
+        end
+    end
+
+    local passed = true
+    if IsExcludedNonFieldUnit(unit) then
+        passed = false
+    elseif categories and UnitHasCategoryFlag(unit, categories.SUBCOMMANDER, "SUBCOMMANDER") then
+        passed = false
+    elseif not categories or not categories.ENGINEER then
+        passed = false
+    else
+        passed = EntityCategoryContains(categories.ENGINEER, unit) and true or false
+    end
+
+    if roles ~= false then
+        if roles == nil then
+            roles = {}
+            Memo.Roles[unit] = roles
+        end
+        roles.PureField = passed
+    end
+
+    return passed
+end
+
+local function IsKnownAiManaged(unit, owner)
+    local brains = ArmyBrains
+    if type(brains) ~= "table" then
+        return true, "army brain registry unavailable"
+    end
+
+    local brain = brains[owner]
+    if type(brain) ~= "table" then
+        return true, "owning army brain unavailable"
+    end
+
+    local managers = brain.BaseManagers
+    if managers == nil then
+        return false
+    end
+    if type(managers) ~= "table" then
+        return true, "base-manager registry unreadable"
+    end
+
+    for _, manager in pairs(managers) do
+        if manager then
+            local registries = {
+                manager.ConstructionEngineers,
+                manager.PermanentAssisters,
+                manager.ExpansionEngineers,
+            }
+            for _, registry in pairs(registries) do
+                if registry and registry[unit] then
+                    return true, "unit is registered with an AI base manager"
+                end
+            end
+        end
+    end
+
+    return false
+end
+
+local function CheckFreeUnitState(unit, owner, forceLive)
+    -- The pass memo is keyed by unit: a nil unit would raise "table index is
+    -- nil" on the memo write below. Before v19 that error escaped the whole
+    -- roster slice and permanently stopped rebuilds (game_28256065, 00:14).
+    if unit == nil then
+        return false, "unit is unavailable"
+    end
+
+    -- Scanning memoises the free state for the duration of one pass so a job
+    -- never re-reads the queue of the whole army; the actual order is always
+    -- preceded by a forced live re-read (forceLive), so the memo can never
+    -- stamp an order onto an engineer that just became busy.
+    if Memo ~= false and not forceLive then
+        local cached = Memo.FreeState[unit]
+        if cached ~= nil then
+            if cached.Ok then
+                return true
+            end
+            return false, cached.Reason
+        end
+    end
+
+    local ok, allowed, result = pcall(function()
+        if not IsEntity(unit) or unit.Dead or unit.Army ~= owner then
+            return false, "unit is no longer an owned live entity"
+        end
+
+        if unit.PlatoonHandle then
+            return false, "unit is assigned to a platoon"
+        end
+
+        local aiManaged, aiReason = IsKnownAiManaged(unit, owner)
+        if aiManaged then
+            return false, aiReason
+        end
+
+        if not unit:IsIdleState() then
+            return false, "unit is not idle"
+        end
+
+        local queue = unit:GetCommandQueue()
+        if type(queue) ~= "table" then
+            return false, "command queue is unavailable"
+        end
+        if table.getn(queue) ~= 0 then
+            return false, "unit has existing queued orders"
+        end
+
+        if unit:GetGuardedUnit() then
+            return false, "unit is guarding another target"
+        end
+
+        local protectedStates = {
+            "Building",
+            "Repairing",
+            "Guarding",
+            "Upgrading",
+            "Capturing",
+            "Reclaiming",
+            "AssistingCommander",
+            "AssistMoving",
+        }
+        for _, state in pairs(protectedStates) do
+            if unit:IsUnitState(state) then
+                return false, "unit is in protected state " .. state
+            end
+        end
+
+        return true
+    end)
+
+    if not ok then
+        if Memo ~= false then
+            Memo.FreeState[unit] = { Ok = false, Reason = "unit safety check failed" }
+        end
+        return false, "unit safety check failed: " .. tostring(allowed)
+    end
+    if not allowed then
+        if Memo ~= false then
+            Memo.FreeState[unit] = { Ok = false, Reason = result }
+        end
+        return false, result
+    end
+
+    if Memo ~= false then
+        Memo.FreeState[unit] = { Ok = true }
+    end
+
+    return true
+end
+
+local function CheckDomainMoveCandidate(unit, owner, domain, target, pathVerified)
+    local freeOk, freeReason = CheckFreeUnitState(unit, owner, true)
+    if not freeOk then
+        return false, freeReason
+    end
+
+    local ok, allowed, result = pcall(function()
+        -- The auto-recruit loop already probed the navmesh for exactly this
+        -- target; never pay for the same query twice.
+        if not pathVerified and not unit:CanPathTo(target) then
+            return false, "unit cannot path to the selected point"
+        end
+
+        local currentPosition = unit:GetPosition()
+        if type(currentPosition) ~= "table"
+            or not IsFiniteNumber(currentPosition[1])
+            or not IsFiniteNumber(currentPosition[3])
+        then
+            return false, "unit position is unavailable"
+        end
+
+        -- Staff targets an explicit point inside the domain: standing
+        -- somewhere inside the polygon must not suppress the walk to that
+        -- point (game_28251332:37 of 38 assigned units received no move).
+        -- Only skip when the unit already stands at the selected point.
+        if DistanceSquared2D(currentPosition, target) < MoveTargetArriveDistanceSquared then
+            return false, "unit is already at the selected point"
+        end
+
+        return true, currentPosition
+    end)
+
+    if not ok then
+        return false, "unit safety check failed: " .. tostring(allowed)
+    end
+    if not allowed then
+        return false, result
+    end
+
+    return true, result
+end
+
+local function TryIssueDomainMove(domain, unit, target, pathVerified)
+    if HasTrackedMove(unit) then
+        return false, "a previous domain move is still tracked"
+    end
+
+    local eligible, reason = CheckDomainMoveCandidate(
+        unit,
+        domain.Owner,
+        domain,
+        target,
+        pathVerified
+    )
+    if not eligible then
+        return false, reason
+    end
+
+    if not IsEngineFunction(IssueMove) or not IsEngineFunction(IssueClearCommands) then
+        return false, "move/cancellation command API is unavailable"
+    end
+
+    local issued, errorMessage = pcall(IssueMove, { unit }, target)
+    if not issued then
+        return false, "IssueMove failed: " .. tostring(errorMessage)
+    end
+
+    local queue = ReadUnitCommandQueue(unit)
+    if not queue then
+        -- The unit had an empty queue immediately before this atomic Sim call.
+        -- Fail closed rather than leave an untracked domain order behind.
+        pcall(IssueClearCommands, { unit })
+        return false, "could not read the issued move back from the command queue"
+    end
+
+    local queueCount = table.getn(queue)
+    local issuedMove = false
+    local ambiguousMove = false
+    for index = 1, queueCount do
+        local command = queue[index]
+        if IsMoveCommand(command) and command._c_object ~= nil then
+            if issuedMove then
+                ambiguousMove = true
+            else
+                issuedMove = command
+            end
+        end
+    end
+
+    if issuedMove and not ambiguousMove then
+        -- The queue was empty before the IssueMove call, so this token identifies
+        -- the move just issued. Store the engine's actual target, which may be
+        -- normalized differently from the requested click point.
+        DomainMoveByUnit[unit] = {
+            Owner = domain.Owner,
+            DomainId = domain.Id,
+            Token = issuedMove._c_object,
+            Position = { issuedMove.x, target[2], issuedMove.z },
+        }
+        MemoForgetFreeState(unit)
+        return true
+    end
+
+    if queueCount == 0 or queueCount == 1 then
+        -- The queue was empty before this atomic call; a sole/unreported result
+        -- can only be the order just issued. Remove it rather than leave an
+        -- untracked command that the domain could not later identify safely.
+        pcall(IssueClearCommands, { unit })
+    else
+        WARN("Supreme Commander Domain E3: could not identify a unique move command; preserving the resulting queue")
+    end
+
+    return false, "issued move could not be uniquely tracked in the command queue"
+end
+
+local function GetDomainCenter(domain)
+    local polygon = domain.Polygon
+    local count = table.getn(polygon)
+    if count == 0 then
+        return false
+    end
+
+    local sumX, sumZ = 0, 0
+    for index = 1, count do
+        sumX = sumX + polygon[index][1]
+        sumZ = sumZ + polygon[index][3]
+    end
+
+    local centerX = sumX / count
+    local centerZ = sumZ / count
+    if not IsFiniteNumber(centerX) or not IsFiniteNumber(centerZ) then
+        return false
+    end
+
+    local ok, height = pcall(GetSurfaceHeight, centerX, centerZ)
+    if not ok or not IsFiniteNumber(height) then
+        return false
+    end
+
+    return { centerX, height + 0.25, centerZ }
+end
+
+-- Unit positions are read at most once per engine slice: a single job
+-- otherwise re-reads the position of every engineer in the army.
+local function ReadUnitPosition(unit)
+    if Memo ~= false then
+        local cached = Memo.Position[unit]
+        if cached ~= nil then
+            return cached or false
+        end
+    end
+
+    local ok, pos = pcall(function()
+        return unit:GetPosition()
+    end)
+    if ok and type(pos) == "table"
+        and IsFiniteNumber(pos[1]) and IsFiniteNumber(pos[3])
+    then
+        local record = { pos[1], pos[2], pos[3] }
+        if Memo ~= false then
+            Memo.Position[unit] = record
+        end
+        return record
+    end
+
+    if Memo ~= false then
+        Memo.Position[unit] = false
+    end
+
+    return false
+end
+
+-- Navmesh queries are the single most expensive call the mod can make, so they
+-- are asked lazily (only for candidates that may actually receive the order)
+-- and never for a whole army at once.
+local function CanUnitPathTo(unit, position)
+    -- The branch below dereferences the unit, so a missing candidate has to be
+    -- rejected before it can raise inside the scan (v19).
+    if not unit then
+        return false
+    end
+
+    if not IsEngineFunction(unit.CanPathTo) then
+        return true
+    end
+
+    local ok, canPath = pcall(function()
+        return unit:CanPathTo(position)
+    end)
+    if not ok then
+        return false
+    end
+
+    return canPath ~= false
+end
+
+local function CollectAutoRecruitUnits(owner)
+    -- One brain enumeration per owner per pass: a pass may ask for the same
+    -- army's engineers from dozens of domains and from every job candidate.
+    if Memo ~= false then
+        local cached = Memo.EngineersByOwner[owner]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local brains = ArmyBrains
+    if type(brains) ~= "table" then
+        return false
+    end
+
+    local brain = brains[owner]
+    if type(brain) ~= "table" or not IsEngineFunction(brain.GetListOfUnits) then
+        return false
+    end
+
+    local engineerCategory = GetEngineerCategory()
+    if not engineerCategory then
+        return false
+    end
+
+    local ok, units = pcall(function()
+        return brain:GetListOfUnits(engineerCategory, false)
+    end)
+    if not ok or type(units) ~= "table" then
+        return false
+    end
+
+    if Memo ~= false then
+        Memo.EngineersByOwner[owner] = units
+    end
+
+    return units
+end
+
+local DefaultFactionByIndex = {
+    [1] = "UEF",
+    [2] = "AEON",
+    [3] = "CYBRAN",
+    [4] = "SERAPHIM",
+    [5] = "NOMADS",
+}
+
+local KnownFactionKeys = {
+    "UEF",
+    "AEON",
+    "CYBRAN",
+    "SERAPHIM",
+    "NOMADS",
+}
+
+local function GetArmyFactionCategory(owner)
+    local brains = ArmyBrains
+    if type(brains) ~= "table" then
+        return false
+    end
+
+    local brain = brains[owner]
+    if type(brain) ~= "table" then
+        return false
+    end
+
+    if type(brain.FactionCategory) == "string" and string.len(brain.FactionCategory) > 0 then
+        return string.upper(brain.FactionCategory)
+    end
+    if type(brain.FactionName) == "string" and string.len(brain.FactionName) > 0 then
+        return string.upper(brain.FactionName)
+    end
+
+    if IsEngineFunction(brain.GetFactionIndex) then
+        local ok, idx = pcall(function()
+            return brain:GetFactionIndex()
+        end)
+        if ok and IsFiniteNumber(idx) then
+            local modOk, factionsModule = pcall(import, "/lua/factions.lua")
+            if modOk and type(factionsModule) == "table"
+                and type(factionsModule.Factions) == "table"
+                and type(factionsModule.Factions[idx]) == "table"
+                and type(factionsModule.Factions[idx].Category) == "string"
+                and string.len(factionsModule.Factions[idx].Category) > 0
+            then
+                return string.upper(factionsModule.Factions[idx].Category)
+            end
+
+            if DefaultFactionByIndex[idx] then
+                return DefaultFactionByIndex[idx]
+            end
+        end
+    end
+
+    return false
+end
+
+local function GetUnitFactionCategory(unit)
+    if Memo ~= false then
+        local cached = Memo.Faction[unit]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local bp = GetUnitBlueprintTable(unit)
+    if bp then
+        if type(bp.FactionCategory) == "string" and string.len(bp.FactionCategory) > 0 then
+            if Memo ~= false then
+                Memo.Faction[unit] = string.upper(bp.FactionCategory)
+            end
+            return string.upper(bp.FactionCategory)
+        end
+        if type(bp.General) == "table"
+            and type(bp.General.FactionName) == "string"
+            and string.len(bp.General.FactionName) > 0
+        then
+            if Memo ~= false then
+                Memo.Faction[unit] = string.upper(bp.General.FactionName)
+            end
+            return string.upper(bp.General.FactionName)
+        end
+        if type(bp.CategoriesHash) == "table" then
+            for index = 1, table.getn(KnownFactionKeys) do
+                local key = KnownFactionKeys[index]
+                if bp.CategoriesHash[key] then
+                    if Memo ~= false then
+                        Memo.Faction[unit] = key
+                    end
+                    return key
+                end
+            end
+        end
+    end
+
+    local ok, directFaction = pcall(function()
+        return unit.FactionCategory
+    end)
+    if ok and type(directFaction) == "string" and string.len(directFaction) > 0 then
+        if Memo ~= false then
+            Memo.Faction[unit] = string.upper(directFaction)
+        end
+        return string.upper(directFaction)
+    end
+
+    if Memo ~= false then
+        Memo.Faction[unit] = false
+    end
+
+    return false
+end
+
+local function ParseTechTier(unit)
+    -- FAF Blueprints.lua sets bp.TechCategory to a string ('TECH1'..'TECH3',
+    -- 'EXPERIMENTAL'), while lightweight unit tests may pass numbers (1..3).
+    if Memo ~= false then
+        local cached = Memo.TechTier[unit]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local ok, tier = pcall(function()
+        local cats = categories or {}
+        if UnitHasCategoryFlag(unit, cats.EXPERIMENTAL, "EXPERIMENTAL") then
+            return 4
+        end
+        if UnitHasCategoryFlag(unit, cats.TECH3, "TECH3") then
+            return 3
+        end
+        if UnitHasCategoryFlag(unit, cats.TECH2, "TECH2") then
+            return 2
+        end
+        if UnitHasCategoryFlag(unit, cats.TECH1, "TECH1") then
+            return 1
+        end
+
+        local bp = GetUnitBlueprintTable(unit)
+        if bp then
+            if IsFiniteNumber(bp.TechCategory) then
+                return bp.TechCategory
+            end
+            if type(bp.TechCategory) == "string" then
+                local tech = string.upper(bp.TechCategory)
+                if tech == "EXPERIMENTAL" then return 4 end
+                if tech == "TECH3" then return 3 end
+                if tech == "TECH2" then return 2 end
+                if tech == "TECH1" then return 1 end
+            end
+        end
+
+        return 0
+    end)
+
+    if ok and type(tier) == "number" then
+        if Memo ~= false then
+            Memo.TechTier[unit] = tier
+        end
+        return tier
+    end
+
+    if Memo ~= false then
+        Memo.TechTier[unit] = 0
+    end
+
+    return 0
+end
+
+local function PointInsideDomainBounds(domain, pos)
+    local bounds = domain.Bounds
+    if type(bounds) ~= "table" then
+        return false
+    end
+
+    return pos[1] >= bounds.MinX and pos[1] <= bounds.MaxX
+        and pos[3] >= bounds.MinZ and pos[3] <= bounds.MaxZ
+end
+
+local function CollectDomainStructureBlueprints(domain)
+    local bpSet = {}
+    local uniqueList = {}
+
+    local function addBp(bpId)
+        if type(bpId) == "string" and string.len(bpId) > 0 and not bpSet[bpId] then
+            bpSet[bpId] = true
+            table.insert(uniqueList, bpId)
+        end
+    end
+
+    for _, rec in pairs(domain.Structures or {}) do
+        if type(rec) == "table" then
+            addBp(rec.Bp)
+        end
+    end
+    for _, job in pairs(domain.Jobs or {}) do
+        if type(job) == "table" then
+            addBp(job.BlueprintId)
+        end
+    end
+    for _, pending in pairs(domain.PendingRebuilds or {}) do
+        if type(pending) == "table" then
+            addBp(pending.BlueprintId)
+        end
+    end
+
+    -- Create() triggers AutoRecruitTick() before the first JobsTick() fills
+    -- domain.Structures; inspect live owned structures inside Bounds so newly
+    -- drawn domains immediately select engineers able to rebuild their base.
+    if table.getn(uniqueList) == 0 and type(CollectOwnerStructures) == "function" then
+        local liveStructures = CollectOwnerStructures(domain.Owner)
+        if liveStructures then
+            local total = table.getn(liveStructures)
+            for index = 1, total do
+                local entry = liveStructures[index]
+                if PointInsideDomainBounds(domain, entry.Pos) then
+                    local bp = GetUnitBlueprintTable(entry.Unit)
+                    if bp and type(bp.BlueprintId) == "string" then
+                        addBp(bp.BlueprintId)
+                    end
+                end
+            end
+        end
+    end
+
+    return uniqueList
+end
+
+local function ScoreRecruitCandidate(unit, armyFaction, domainBlueprints)
+    local unitFaction = GetUnitFactionCategory(unit)
+    local ownFaction = 1
+    if armyFaction and unitFaction and unitFaction ~= "UNKNOWN" then
+        ownFaction = (unitFaction == armyFaction) and 1 or 0
+    end
+
+    local rebuildCount = 0
+    local bpTotal = table.getn(domainBlueprints)
+    if bpTotal > 0 and type(ResolveBuildableBlueprint) == "function" then
+        for index = 1, bpTotal do
+            local resolved = ResolveBuildableBlueprint(unit, domainBlueprints[index])
+            if resolved then
+                rebuildCount = rebuildCount + 1
+            end
+        end
+    end
+    local canRebuildAny = (rebuildCount > 0) and 1 or 0
+    local techTier = ParseTechTier(unit)
+
+    return {
+        CanRebuildAny = canRebuildAny,
+        OwnFaction = ownFaction,
+        FitClass = canRebuildAny * 2 + ownFaction, -- 3=own+rebuild, 2=rebuild, 1=own, 0=other
+        RebuildCount = rebuildCount,
+        TechTier = techTier,
+    }
+end
+
+--- v36/v37: who hires which engineer. The arbitration needs the recruiting
+--- domains of an army, their centres, their open work and the walk each of them
+--- asks for - all of it lives on one table so the chunk stays inside FA's 200
+--- local variables (FA compiles mods with Lua 5.0, where locals are few).
+---
+--- v36 answer to "the oldest domain takes every free engineer": an engineer goes
+--- to the nearest domain that still has a room. v37 answer to "the domain is
+--- near, but its broken building is far": the walk is measured to the work, not
+--- to the centre - a zone whose damage sits next door wins even if its centre is
+--- farther away.
+local RecruitWork = {}
+
+local function RecruitWorkPoint(position, x, z)
+    local dx = position[1] - x
+    local dz = position[3] - z
+    return dx * dx + dz * dz
+end
+
+--- Hot domains of one army with their centres, cached for the pass.
+function RecruitWork.Centers(owner)
+    local cache = Memo ~= false and Memo.RecruitCenters or false
+    if cache then
+        local cached = cache[owner]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local list = {}
+    for _, domain in pairs(Domains) do
+        if domain.Owner == owner and IsAutoRecruitAllowed(domain) then
+            local center = GetDomainCenter(domain)
+            if center then
+                table.insert(list, { Domain = domain, X = center[1], Z = center[3] })
+            end
+        end
+    end
+
+    if cache then
+        cache[owner] = list
+    end
+
+    return list
+end
+
+--- How many workers a job may still take (mirrors GetMaxWorkersForJob, which
+--- lives further down the file next to the job engine).
+local function RecruitWorkRoom(job)
+    if job.Kind == "repair" then
+        return MaxWorkersPerRepairJob
+    end
+    if job.Kind == "rebuild" and job.Target == false then
+        return 1
+    end
+
+    return MaxWorkersPerRebuildJob
+end
+
+--- v37: the tasks of one domain ordered by their walk from its centre, cached
+--- for the pass. Only the first RecruitWorkJobCap entries can ever be the nearest
+--- open one, so the per-engineer comparison never walks the whole job list.
+function RecruitWork.Open(domain)
+    local JobCap = 12
+    local cache = Memo ~= false and Memo.OpenWork or false
+    if cache then
+        local cached = cache[domain.Id]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local list = {}
+    local jobs = domain.Jobs
+    local center = GetDomainCenter(domain)
+    if type(jobs) == "table" and center then
+        for _, job in pairs(jobs) do
+            if type(job) == "table" and type(job.Pos) == "table" then
+                table.insert(list, {
+                    Job = job,
+                    LegSq = RecruitWorkPoint(job.Pos, center[1], center[3]),
+                })
+            end
+        end
+        if table.getn(list) > 1 then
+            table.sort(list, function(a, b) return a.LegSq < b.LegSq end)
+        end
+        while table.getn(list) > JobCap do
+            table.remove(list)
+        end
+    end
+
+    if cache then
+        cache[domain.Id] = list
+    end
+
+    return list
+end
+
+--- A rebuild job counts only for an engineer that can build that blueprint;
+--- repairs and assists are open to any engineer (the engine validates the
+--- target when the order is issued).
+local function RecruitWorkOpenFor(job, unit)
+    if (job.WorkerCount or 0) >= RecruitWorkRoom(job) then
+        return false
+    end
+
+    if job.Kind == "rebuild" and job.BlueprintId then
+        if type(ResolveBuildableBlueprint) ~= "function" then
+            return true
+        end
+        return ResolveBuildableBlueprint(unit, job.BlueprintId) ~= nil
+    end
+
+    return true
+end
+
+--- The walk this domain really asks of an engineer: its centre (where the hire
+--- order sends it) plus the leg from the centre to the nearest task the engineer
+--- can take. Real work waiting is worth about 30 m of extra walking, so a zone
+--- with a broken building wins a modest detour but never a long one: a fresh
+--- zone drawn next to idle engineers still gets staffed (v36 behaviour).
+local function RecruitWorkWalk(domain, unit, position, centerX, centerZ)
+    local WorkPatience = 30
+    -- One pair (domain, engineer) is compared by every domain that wants that
+    -- engineer, so the walk is worked out once per pass.
+    local cache = Memo ~= false and Memo.WorkScore or false
+    local perUnit = cache and cache[unit] or false
+    if perUnit then
+        local cached = perUnit[domain.Id]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local centerDist = RecruitWorkPoint(position, centerX, centerZ)
+    local legs = RecruitWork.Open(domain)
+    local bestLeg = false
+    for index = 1, table.getn(legs) do
+        local entry = legs[index]
+        if RecruitWorkOpenFor(entry.Job, unit) then
+            bestLeg = entry.LegSq   -- the list is sorted: this is the nearest one
+            break
+        end
+    end
+
+    -- Legs are summed, not their squares: sqrt(a) + sqrt(b) keeps the ordering
+    -- of two walks honest.
+    local score = math.sqrt(centerDist)
+    if bestLeg then
+        score = score + math.sqrt(bestLeg) - WorkPatience
+    end
+
+    if cache then
+        if not perUnit then
+            perUnit = {}
+            cache[unit] = perUnit
+        end
+        perUnit[domain.Id] = score
+    end
+
+    return score
+end
+
+--- True when another domain of the same army is a better place for this engineer:
+--- it gets it to real work sooner, or - with no work anywhere - its centre is
+--- closer. A free slot is required; an exact tie goes to the older domain.
+function RecruitWork.Better(domain, unit, position, center)
+    local myScore = RecruitWorkWalk(domain, unit, position, center[1], center[3])
+    local list = RecruitWork.Centers(domain.Owner)
+    for index = 1, table.getn(list) do
+        local entry = list[index]
+        local other = entry.Domain
+        if other.Id ~= domain.Id and CountMembers(other) < AutoRecruitTarget then
+            local otherScore = RecruitWorkWalk(other, unit, position, entry.X, entry.Z)
+            local better = otherScore < myScore - 0.25
+                or (otherScore <= myScore + 0.25 and other.Id < domain.Id)
+            if better then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+local function CheckAutoRecruitCandidate(unit, owner, domain, target)
+    local freeOk, freeReason = CheckFreeUnitState(unit, owner)
+    if not freeOk then
+        return false, freeReason
+    end
+
+    -- Returns true, insideFlag, distanceSqToCenter on success. The navmesh
+    -- query is deliberately NOT made here: it is deferred to the moment this
+    -- engineer is actually recruited (see AutoRecruitForDomain), so a domain
+    -- only pays for the engineers it really hires.
+    local currentPosition = ReadUnitPosition(unit)
+    if not currentPosition then
+        return false, "unit position is unavailable"
+    end
+
+    local distSq = DistanceSquared2D(currentPosition, target)
+    if IsPointInsidePolygon(currentPosition, domain.Polygon) then
+        return true, true, distSq, currentPosition
+    end
+
+    return true, false, distSq, currentPosition
+end
+
+local function AutoRecruitForDomain(domain)
+    if not IsAutoRecruitAllowed(domain) then
+        return 0
+    end
+
+    local count = CountMembers(domain)
+    if count == 0 then
+        -- A fresh or fully emptied domain may drop stale manual exclusions.
+        domain.AutoExcluded = {}
+    end
+    if count >= AutoRecruitTarget then
+        return 0
+    end
+
+    local target = GetDomainCenter(domain)
+    if not target then
+        return 0
+    end
+
+    local units = CollectAutoRecruitUnits(domain.Owner)
+    if not units then
+        return 0
+    end
+
+    local armyFaction = GetArmyFactionCategory(domain.Owner)
+    local domainBlueprints = CollectDomainStructureBlueprints(domain)
+
+    local eligible = {}
+    for _, unit in pairs(units) do
+        if IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
+            and IsPureFieldEngineer(unit)
+            and EngineerDomainByUnit[unit] == nil
+            and domain.Members[unit] == nil
+            and domain.AutoExcluded[unit] == nil
+        then
+            local ok, inside, distSq, position = CheckAutoRecruitCandidate(unit, domain.Owner, domain, target)
+            if ok then
+                local score = ScoreRecruitCandidate(unit, armyFaction, domainBlueprints)
+                table.insert(eligible, {
+                    Unit = unit,
+                    Position = position,
+                    Inside = inside == true,
+                    DistSq = distSq or 0,
+                    FitClass = score.FitClass,
+                    RebuildCount = score.RebuildCount,
+                    TechTier = score.TechTier,
+                })
+            end
+        end
+    end
+
+    if table.getn(eligible) == 0 then
+        return 0
+    end
+
+    table.sort(eligible, function(a, b)
+        if a.FitClass ~= b.FitClass then
+            return a.FitClass > b.FitClass
+        end
+        if a.RebuildCount ~= b.RebuildCount then
+            return a.RebuildCount > b.RebuildCount
+        end
+        if a.TechTier ~= b.TechTier then
+            return a.TechTier > b.TechTier
+        end
+        if a.Inside ~= b.Inside then
+            return a.Inside == true
+        end
+        if a.DistSq ~= b.DistSq then
+            return a.DistSq < b.DistSq
+        end
+
+        local idA = a.Unit.EntityId or 0
+        local idB = b.Unit.EntityId or 0
+        if idA ~= idB then
+            return idA < idB
+        end
+
+        return tostring(a.Unit) < tostring(b.Unit)
+    end)
+
+    local recruited = 0
+    local moved = 0
+    local alreadyInside = 0
+    local pathProbes = 0
+    for index = 1, table.getn(eligible) do
+        if CountMembers(domain) >= AutoRecruitTarget then
+            break
+        end
+
+        local entry = eligible[index]
+        local unit = entry.Unit
+        if EngineerDomainByUnit[unit] == nil and domain.Members[unit] == nil then
+            -- v36/v37: do not pull an engineer across the map when another zone
+            -- gets it to real work sooner - unless it already stands inside this one.
+            local deferToNeighbour = entry.Inside ~= true
+                and entry.Position ~= nil
+                and RecruitWork.Better(domain, unit, entry.Position, target)
+
+            -- Engineers already standing inside the domain need no navmesh
+            -- query at all; moving one in needs a single bounded probe.
+            local pathOk = deferToNeighbour ~= true
+            if pathOk and not entry.Inside then
+                if pathProbes >= MaxPathProbesPerRecruit then
+                    pathOk = false
+                else
+                    pathProbes = pathProbes + 1
+                    pathOk = CanUnitPathTo(unit, target)
+                end
+            end
+
+            if pathOk then
+                domain.Members[unit] = true
+                EngineerDomainByUnit[unit] = domain.Id
+                recruited = recruited + 1
+
+                if entry.Inside then
+                    alreadyInside = alreadyInside + 1
+                elseif TryIssueDomainMove(domain, unit, target, not entry.Inside) then
+                    moved = moved + 1
+                end
+            end
+        end
+    end
+
+    if recruited > 0 then
+        PublishStaff(domain)
+        EnsureRosterMonitor()
+        LOG(string.format(
+            "Supreme Commander Domain E3: auto-recruit filled domain %d (%d recruited, %d moved, %d already inside; target %d)",
+            domain.Id,
+            recruited,
+            moved,
+            alreadyInside,
+            AutoRecruitTarget
+        ))
+    end
+
+    return recruited
+end
+
+function AutoRecruitTick()
+    -- Own memo when called standalone (Create / manual staffing); nested calls
+    -- share the pass memo that the caller already opened.
+    local opened = MemoOpen()
+    local recruited = 0
+    for _, domain in pairs(Domains) do
+        recruited = recruited + AutoRecruitForDomain(domain)
+    end
+    MemoClose(opened)
+
+    return recruited
+end
+
+function RosterTick()
+    -- Full synchronous pass (tests and one-shot callers). The in-game cadence
+    -- calls RosterTickSlice instead so the same work is spread over 50 ticks.
+    local opened = MemoOpen()
+    PruneStaleMembers()
+    PruneTrackedMoves()
+    AutoRecruitTick()
+    -- Job work piggybacks on the roster cadence: no per-tick engine traffic.
+    local jobsOk, jobsTick = pcall(function()
+        return JobsTick
+    end)
+    if jobsOk and type(jobsTick) == "function" then
+        jobsTick()
+    end
+    MemoClose(opened)
+end
+
+--- Manual staff entry point for the Sim callback: the engine attaches the
+--- current selection, so a panel button can pin engineers to the domain under
+--- the cursor without a second click mode.
+---@param data table { Position = Vector2 }
+---@param selection Unit[]
+---@param secureUnits function
+function AssignSelectionToDomain(data, selection, secureUnits)
+    AssignSelected(data, selection, secureUnits)
+end
+
+function AssignSelected(data, selection, secureUnits)
+    local owner = GetRequestingArmy()
+    if not owner then
+        return
+    end
+
+    local position = ReadPosition(data)
+    if not position then
+        LOG(string.format("Supreme Commander Domain E2: rejected invalid staffing click from army %d", owner))
+        return
+    end
+
+    local domain = FindContainingDomain(owner, position)
+    if not domain then
+        -- v34: the click point is what makes a missed Staff click diagnosable
+        -- (11 of them in game_28259025 were just empty ground).
+        LOG(string.format(
+            "Supreme Commander Domain E2: no owned domain at staffing click for army %d at (%.1f, %.1f)",
+            owner,
+            position[1],
+            position[3]
+        ))
+        return
+    end
+
+    -- The SimCallbacks hook passes the game's SecureUnits validator, which
+    -- lives in that chunk's module environment. Fall back to a guarded
+    -- global read for harnesses that expose it directly; never read the
+    -- global bare (FAF strict globals raise on missing names).
+    if type(secureUnits) ~= "function" then
+        local readOk, validator = pcall(function()
+            return SecureUnits
+        end)
+        secureUnits = (readOk and validator) or false
+    end
+    if type(secureUnits) ~= "function" then
+        WARN("Supreme Commander Domain E2: SecureUnits validator unavailable; staffing request ignored")
+        return
+    end
+
+    local ok, units = pcall(secureUnits, selection)
+    if not ok or type(units) ~= "table" then
+        WARN("Supreme Commander Domain E2: could not validate selected units for staffing")
+        return
+    end
+
+    local changedDomains = {}
+    local seen = {}
+    local assigned = 0
+    local released = 0
+    local ignored = 0
+    local moved = 0
+    local alreadyInside = 0
+    local moveSkipped = 0
+    local delegated = 0
+
+    -- Staff click on an unfinished structure delegates the build to the job
+    -- engine (JOBS.md: a manual anchor overrides the architect filter);
+    -- plain ground clicks keep the original move behaviour.
+    local anchorStructure = false
+    local anchorOk, findAnchor = pcall(function()
+        return FindJobAnchorAt
+    end)
+    if anchorOk and type(findAnchor) == "function" then
+        anchorStructure = findAnchor(domain, position) or false
+    end
+
+    for _, unit in pairs(units) do
+        if not seen[unit] then
+            seen[unit] = true
+
+            if IsEntity(unit) and not unit.Dead and unit.Army == owner
+                and IsEngineerOrSubcommander(unit)
+            then
+                local previousId = EngineerDomainByUnit[unit]
+                if previousId == domain.Id then
+                    if anchorStructure then
+                        -- Clicking a construction delegates instead of
+                        -- releasing: existing staff joins the anchor job and
+                        -- keeps its roster spot (manual anchor overrides the
+                        -- toggle; release still works on plain ground clicks).
+                        local joinOk, tryJoin = pcall(function()
+                            return TryJoinJobAnchor
+                        end)
+                        if joinOk and type(tryJoin) == "function"
+                            and tryJoin(domain, anchorStructure, unit)
+                        then
+                            delegated = delegated + 1
+                        end
+                    else
+                        local wasExplicit = domain.ExplicitMembers[unit] == true
+                        domain.Members[unit] = nil
+                        domain.ExplicitMembers[unit] = nil
+                        if not wasExplicit then
+                            -- A manual release of an auto-recruited member must
+                            -- stick: remember it so the next auto tick does not
+                            -- hire the same unit straight back.
+                            domain.AutoExcluded[unit] = true
+                        end
+                        EngineerDomainByUnit[unit] = nil
+                        CancelOwnedMove(domain.Id, unit)
+                        released = released + 1
+                        changedDomains[domain.Id] = domain
+                    end
+                else
+                    local previousDomain = previousId and Domains[previousId]
+                    if previousDomain then
+                        local wasExplicit = previousDomain.ExplicitMembers[unit] == true
+                        previousDomain.Members[unit] = nil
+                        previousDomain.ExplicitMembers[unit] = nil
+                        if not wasExplicit then
+                            previousDomain.AutoExcluded[unit] = true
+                        end
+                        changedDomains[previousDomain.Id] = previousDomain
+                    end
+                    if previousId then
+                        CancelOwnedMove(previousId, unit)
+                    end
+
+                    domain.Members[unit] = true
+                    domain.ExplicitMembers[unit] = true
+                    domain.AutoExcluded[unit] = nil
+                    EngineerDomainByUnit[unit] = domain.Id
+                    assigned = assigned + 1
+                    changedDomains[domain.Id] = domain
+
+                    local joined = false
+                    if anchorStructure then
+                        local joinOk, tryJoin = pcall(function()
+                            return TryJoinJobAnchor
+                        end)
+                        if joinOk and type(tryJoin) == "function" then
+                            joined = tryJoin(domain, anchorStructure, unit) == true
+                        end
+                    end
+
+                    if joined then
+                        delegated = delegated + 1
+                    else
+                        local issued, moveReason = TryIssueDomainMove(domain, unit, position)
+                        if issued then
+                            moved = moved + 1
+                        elseif moveReason == "unit is already at the selected point" then
+                            alreadyInside = alreadyInside + 1
+                        else
+                            moveSkipped = moveSkipped + 1
+                            LOG(string.format(
+                                "Supreme Commander Domain E3: registered unit %s without a move (%s)",
+                                tostring(unit.EntityId or "unknown"),
+                                tostring(moveReason)
+                            ))
+                        end
+                    end
+                end
+            else
+                ignored = ignored + 1
+            end
+        end
+    end
+
+    for _, changedDomain in pairs(changedDomains) do
+        PublishStaff(changedDomain)
+    end
+
+    if assigned > 0 then
+        EnsureRosterMonitor()
+    end
+
+    if assigned == 0 and released == 0 then
+        LOG(string.format(
+            "Supreme Commander Domain E2: no eligible selected engineers for domain %d (ignored %d)",
+            domain.Id,
+            ignored
+        ))
+        return
+    end
+
+    LOG(string.format(
+        "Supreme Commander Domain E3: staffing updated for domain %d (assigned %d, released %d, moved %d, already inside %d, move skipped %d, delegated to job %d, ignored %d, total %d)",
+        domain.Id,
+        assigned,
+        released,
+        moved,
+        alreadyInside,
+        moveSkipped,
+        delegated,
+        ignored,
+        CountMembers(domain)
+    ))
+end
+
+function RemoveAtPosition(data)
+    local owner = GetRequestingArmy()
+    if not owner then
+        return
+    end
+
+    local position = ReadPosition(data)
+    if not position then
+        return
+    end
+
+    local domain = FindContainingDomain(owner, position)
+    if not domain then
+        return
+    end
+
+    for unit in pairs(domain.Members) do
+        if EngineerDomainByUnit[unit] == domain.Id then
+            EngineerDomainByUnit[unit] = nil
+        end
+        CancelOwnedMove(domain.Id, unit)
+    end
+
+    -- Release job workers before the domain disappears: clear only our own
+    -- job commands and skip the home walk (there is no home any more).
+    local releaseOk, releaseJobs = pcall(function()
+        return ReleaseDomainJobs
+    end)
+    if releaseOk and type(releaseJobs) == "function" then
+        releaseJobs(domain)
+    end
+
+    Domains[domain.Id] = nil
+
+    -- Publish the emptied jobs snapshot immediately: the roster monitor may
+    -- stop before the next JobsTick, which would leave the UI stale. The
+    -- flush runs before the remove event so "remove" stays the stream's
+    -- terminal action for this deletion.
+    local flushOk, flushJobs = pcall(function()
+        return FlushJobsPublish
+    end)
+    if flushOk and type(flushJobs) == "function" then
+        flushJobs()
+    end
+
+    Publish({ Action = "remove", Id = domain.Id })
+    LOG(string.format(
+        "Supreme Commander Domain E2: removed rectangular domain %d for army %d",
+        domain.Id,
+        owner
+    ))
+end
+
+-- Task capability gates for the upcoming jobs stage. Build capability is
+-- blueprint-driven through Unit:CanBuild, so tech limits (a T1 engineer
+-- cannot build a T2 turret), field-engineer restrictions, and modded
+-- engineers with modded build lists all come from engine blueprint data
+-- instead of hardcoded tier rules.
+
+function CanEngineerBuildBlueprint(unit, blueprintId)
+    if type(blueprintId) ~= "string" and type(blueprintId) ~= "table" then
+        return false, "blueprint id must be a string or an entity category"
+    end
+
+    -- unit:CanBuild is a C++ blueprint-table lookup; scores and capability
+    -- gates ask the same question for every domain, so answer it once.
+    local bucket = false
+    if Memo ~= false then
+        bucket = Memo.CanBuild[unit]
+        if bucket == nil then
+            bucket = {}
+            Memo.CanBuild[unit] = bucket
+        elseif bucket[blueprintId] ~= nil then
+            if bucket[blueprintId] then
+                return true
+            end
+            return false, "engineer cannot build the requested blueprint"
+        end
+    end
+
+    local ok, passed, reason = pcall(function()
+        if not IsEntity(unit) or unit.Dead then
+            return false, "unit is not a live entity"
+        end
+        if not IsEngineerOrSubcommander(unit) then
+            return false, "unit is not an engineer or subcommander"
+        end
+        if not IsEngineFunction(unit.CanBuild) then
+            return false, "CanBuild API is unavailable on this unit"
+        end
+        if not unit:CanBuild(blueprintId) then
+            return false, "engineer cannot build the requested blueprint"
+        end
+
+        return true
+    end)
+
+    if not ok then
+        return false, "capability check failed: " .. tostring(passed)
+    end
+    if not passed then
+        if bucket ~= false then
+            bucket[blueprintId] = false
+        end
+        return false, reason
+    end
+
+    if bucket ~= false then
+        bucket[blueprintId] = true
+    end
+
+    return true
+end
+
+local function LookupBlueprintTable(blueprintId)
+    if type(blueprintId) ~= "string" or string.len(blueprintId) == 0 then
+        return false
+    end
+
+    local ok, bp = pcall(function()
+        if type(__blueprints) ~= "table" then
+            return false
+        end
+        return __blueprints[blueprintId] or __blueprints[string.lower(blueprintId)] or false
+    end)
+    if ok and type(bp) == "table" then
+        return bp
+    end
+
+    return false
+end
+
+-- Resolves blueprintId (or its General.UpgradesFrom / UpgradesFromBase chain
+-- when an upgraded structure such as urb4207 lacks BUILTBYTIER*ENGINEER) to
+-- the highest-tier blueprint this engineer can directly build.
+-- Returns: resolvedBpId, downgradeHops (0 = exact match) on success;
+--          false, reason on failure.
+ResolveBuildableBlueprint = function(unit, blueprintId)
+    if type(blueprintId) ~= "string" or string.len(blueprintId) == 0 then
+        return false, "blueprint id must be a non-empty string"
+    end
+
+    -- Result (blueprint id + upgrade hops) is a pure function of the immutable
+    -- blueprint tables, so it is memoised for the whole pass: recruiting scores
+    -- otherwise re-walk the upgrade chain for every domain and candidate.
+    local bucket = false
+    if Memo ~= false then
+        bucket = Memo.Resolve[unit]
+        if bucket == nil then
+            bucket = {}
+            Memo.Resolve[unit] = bucket
+        end
+        local cached = bucket[blueprintId]
+        if cached ~= nil then
+            if cached.Resolved then
+                return cached.Resolved, cached.Hops
+            end
+            return false, cached.Reason
+        end
+    end
+
+    -- A blueprint that carries General.UpgradesFrom is obtained *in place* from
+    -- its base: T2/T3 factories, mexes, radars, shields and command centres.
+    -- Some mods still expose those in the engineer's build menu (CanBuild says
+    -- yes), and building one from scratch next to its base is exactly what the
+    -- stress test produced: a "T2 HQ" under construction where only an upgrade
+    -- is possible, and a second foundation inside the standing building. So the
+    -- base of the chain is what gets built, never the upgrade blueprint.
+    local requestedBp = LookupBlueprintTable(blueprintId)
+    local requestedGeneral = requestedBp and requestedBp.General
+    local requestedUpFrom = requestedGeneral
+        and (requestedGeneral.UpgradesFrom or requestedGeneral.UpgradesFromBase)
+    local upgradeOnly = type(requestedUpFrom) == "string"
+        and string.len(requestedUpFrom) > 0
+        and requestedUpFrom ~= "none"
+
+    local directOk, reason = false, "blueprint only exists as an in-place upgrade; rebuilding its base instead"
+    if not upgradeOnly then
+        directOk, reason = CanEngineerBuildBlueprint(unit, blueprintId)
+    end
+    if directOk then
+        if bucket ~= false then
+            bucket[blueprintId] = { Resolved = blueprintId, Hops = 0 }
+        end
+        return blueprintId, 0
+    end
+
+    local visited = {}
+    visited[blueprintId] = true
+    local currentId = blueprintId
+    for hops = 1, 8 do
+        local bp = LookupBlueprintTable(currentId)
+        local general = bp and bp.General
+        local parentId = general and (general.UpgradesFrom or general.UpgradesFromBase)
+        if type(parentId) ~= "string" or string.len(parentId) == 0
+            or parentId == "none" or visited[parentId]
+        then
+            break
+        end
+        visited[parentId] = true
+        if CanEngineerBuildBlueprint(unit, parentId) then
+            if bucket ~= false then
+                bucket[blueprintId] = { Resolved = parentId, Hops = hops }
+            end
+            return parentId, hops
+        end
+        currentId = parentId
+    end
+
+    if bucket ~= false then
+        bucket[blueprintId] = { Resolved = false, Reason = reason }
+    end
+
+    return false, reason
+end
+
+local function BlueprintUpgradesFrom(childBpId, parentBpId)
+    if type(childBpId) ~= "string" or type(parentBpId) ~= "string" then
+        return false
+    end
+    if childBpId == parentBpId then
+        return false
+    end
+
+    -- Blueprint chains are immutable: cache the answer per pass so a wall row
+    -- with one rebuild job never re-walks the same upgrade chain per segment.
+    local bucket = false
+    if Memo ~= false then
+        bucket = Memo.UpgradesFrom[childBpId]
+        if bucket == nil then
+            bucket = {}
+            Memo.UpgradesFrom[childBpId] = bucket
+        elseif bucket[parentBpId] ~= nil then
+            return bucket[parentBpId]
+        end
+    end
+
+    local visited = {}
+    visited[childBpId] = true
+    local currentId = childBpId
+    for _ = 1, 8 do
+        local bp = LookupBlueprintTable(currentId)
+        local general = bp and bp.General
+        local upFrom = general and (general.UpgradesFrom or general.UpgradesFromBase)
+        if type(upFrom) ~= "string" or string.len(upFrom) == 0
+            or upFrom == "none" or visited[upFrom]
+        then
+            return false
+        end
+        if upFrom == parentBpId or string.lower(upFrom) == string.lower(parentBpId) then
+            if bucket ~= false then
+                bucket[parentBpId] = true
+            end
+            return true
+        end
+        visited[upFrom] = true
+        currentId = upFrom
+    end
+
+    if bucket ~= false then
+        bucket[parentBpId] = false
+    end
+
+    return false
+end
+
+function CanEngineerHandleTask(unit, task)
+    if type(task) ~= "table" or type(task.Type) ~= "string" then
+        return false, "task must be a table with a string Type"
+    end
+
+    if task.Type == "build" then
+        return CanEngineerBuildBlueprint(unit, task.BlueprintId)
+    end
+
+    local ok, passed, reason = pcall(function()
+        if not IsEntity(unit) or unit.Dead then
+            return false, "unit is not a live entity"
+        end
+        if not IsEngineerOrSubcommander(unit) then
+            return false, "unit is not an engineer or subcommander"
+        end
+
+        if task.Type == "repair" then
+            -- Any live engineer can repair an existing structure; the engine
+            -- validates the actual repair target when the order is issued.
+            return true
+        end
+
+        if task.Type == "move" then
+            if type(task.Target) ~= "table" then
+                return false, "move task requires a target position"
+            end
+            if not IsEngineFunction(unit.CanPathTo) or not unit:CanPathTo(task.Target) then
+                return false, "engineer cannot path to the task target"
+            end
+
+            return true
+        end
+
+        return false, "unknown task type " .. tostring(task.Type)
+    end)
+
+    if not ok then
+        return false, "capability check failed: " .. tostring(passed)
+    end
+    if not passed then
+        return false, reason
+    end
+
+    return true
+end
+
+-- ============================================================================
+-- E4 job engine (JOBS.md): structure repair / rebuild / assist with worker
+-- escalation, the architect-of-change journal and strictly bounded engine
+-- traffic. Everything here runs from JobsTick on the RosterTick cadence.
+-- ============================================================================
+
+local JobsTickCounter = 0
+local JobsDirty = false      -- a lifecycle change wants a Sync publish
+local ModBuildJournal = {}   -- position key -> { BlueprintId, State, DomainId, Worker, Tick }
+local JournalOrder = {}      -- FIFO order of journal keys (bounded by ModJournalCap)
+local JobByUnit = {}         -- unit -> job record (single job per unit)
+local PendingHomeMoves = {}  -- released workers waiting for their centre walk
+
+local JobsMetrics = {
+    Scans = 0,
+    StructuresSeen = 0,
+    RepairCreated = 0,
+    RebuildCreated = 0,
+    AssistCreated = 0,
+    AnchorCreated = 0,
+    ArchitectSkipped = 0,
+    Completed = 0,
+    Closed = 0,
+    Assigned = 0,
+    Released = 0,
+    WorkersLost = 0,
+    Escalations = 0,
+    Resumes = 0,
+    BudgetHits = 0,
+    OrdersIssued = 0,
+    JournalEvicted = 0,
+    ExternalTakeovers = 0,
+    HomeMoves = 0,
+    RejectNotIdle = 0,
+    RejectQueue = 0,
+    RejectAi = 0,
+    RejectProtected = 0,
+    RejectCapability = 0,
+    RejectNoPath = 0,
+    RejectOther = 0,
+    ExternalRepair = 0,
+    AbandonedAdopted = 0,
+    DroughtCapRaises = 0,
+    OwnerDemolitions = 0,      -- E5: rebuilds suppressed by owner intent
+    OwnerDemolitionsSelfDestruct = 0,   -- E5 breakdown: Ctrl+K / self-destruct
+    OwnerDemolitionsReclaim = 0,        -- E5 breakdown: own army reclaimed it
+    FactoryQueuesCaptured = 0, -- E6: factory queues snapshotted
+    FactoryQueuesRestored = 0, -- E6: queues reissued after a rebuild
+    FactoryOrdersRestored = 0, -- E6: production orders reissued in total
+    Errors = 0,          -- v19: contained scan failures (see ReportScanError)
+    ErrorLogs = 0,
+    UnfinishedVanished = 0,
+}
+
+-- v19: one bad domain must never take the whole scan down again. In
+-- game_28256065 a single "table index is nil" inside AssignJobWorker escaped
+-- RosterTickSlice, killed MonitorRoster at 00:14 and no structure in domains 2
+-- and 4-12 was ever rebuilt again. Every unit of scan work now runs under pcall
+-- and failures are counted and logged at a bounded rate.
+local ErrorLogLimit = 5
+ReportScanError = function(context, err)
+    JobsMetrics.Errors = JobsMetrics.Errors + 1
+    if JobsMetrics.ErrorLogs < ErrorLogLimit then
+        JobsMetrics.ErrorLogs = JobsMetrics.ErrorLogs + 1
+        WARN(string.format(
+            "Supreme Commander Domain E4: %s failed (contained): %s",
+            tostring(context),
+            tostring(err)
+        ))
+    end
+end
+
+local function GetStructureCategory()
+    if not categories then
+        return false
+    end
+
+    return categories.STRUCTURE or false
+end
+
+-- `margin` grows the rectangle outwards. Structure tracking passes
+-- DomainEdgeMargin (a perimeter wall row sits on the border); player-facing
+-- geometry (draw/delete clicks) keeps the exact test.
+local function IsInsideBounds(domain, position, margin)
+    local bounds = domain.Bounds
+    if type(bounds) ~= "table" then
+        return false
+    end
+
+    margin = margin or 0
+    return position[1] >= bounds.MinX - margin and position[1] <= bounds.MaxX + margin
+        and position[3] >= bounds.MinZ - margin and position[3] <= bounds.MaxZ + margin
+end
+
+-- Forged Alliance snaps structure centres to half-integers (0.5 m grid: odd
+-- skirts such as 1x1 walls land on x.5, even skirts such as 2x2 turrets land
+-- on x.0). Preserving 0.5 m resolution keeps integer coordinates formatted as
+-- "%d" while preventing 1x1 walls at 749.5 from colliding with 750.0.
+local function HalfGridCoordString(value)
+    local twice = math.floor(value * 2 + 0.5)
+    local half = math.floor(twice / 2)
+    if half * 2 == twice then
+        return string.format("%d", half)
+    end
+    return string.format("%d.5", half)
+end
+
+local function PositionKey(position)
+    return HalfGridCoordString(position[1]) .. ":" .. HalfGridCoordString(position[3])
+end
+
+-- A building that once stood finished at a cell must be rebuilt there even if
+-- the last snapshot caught it mid-construction when it was destroyed
+-- (game_28256372: a wall rebuilt by the domain died inside one 5-second scan,
+-- so its record still said BeingBuilt and the rebuild was never re-issued).
+-- The domain drops its whole table when it is removed, and the cap keeps a
+-- perimeter wall line bounded.
+local CompletedPositionCap = 512
+
+-- One table instead of three locals: ScanStructuresForDomain is close to
+-- Lua 5.0's 32-upvalue ceiling (see VAULT.md, v24), so cheap helpers are
+-- grouped rather than closed over one by one.
+local ScanMemory = {}
+
+function ScanMemory.MarkCompleted(domain, pKey)
+    if type(domain.CompletedPositions) ~= "table" then
+        domain.CompletedPositions = {}
+        domain.CompletedPositionsCount = 0
+    end
+    if domain.CompletedPositions[pKey] ~= nil then
+        return
+    end
+    if (domain.CompletedPositionsCount or 0) >= CompletedPositionCap then
+        return
+    end
+    domain.CompletedPositions[pKey] = true
+    domain.CompletedPositionsCount = (domain.CompletedPositionsCount or 0) + 1
+end
+
+function ScanMemory.WasCompleted(domain, pKey)
+    return type(domain.CompletedPositions) == "table"
+        and domain.CompletedPositions[pKey] == true
+end
+
+-- Engine truth for Ctrl+K, independent of our hook: FAF's lua/selfdestruct.lua
+-- sets `unit.SelfDestructThread` the moment the countdown starts and leaves it
+-- set when the unit dies, so a vanished structure still carries the evidence.
+function ScanMemory.IsSelfDestructing(unit)
+    if unit == nil then
+        return false
+    end
+
+    local ok, thread = pcall(function()
+        return unit.SelfDestructThread
+    end)
+    return ok and thread ~= nil and thread ~= false
+end
+
+function ScanMemory.ExplainUnfinished(domain, rec, pKey)
+    if (domain.UnfinishedVanishLogs or 0) >= 5 then
+        return
+    end
+    domain.UnfinishedVanishLogs = (domain.UnfinishedVanishLogs or 0) + 1
+    LOG(string.format(
+        "Supreme Commander Domain E4: not rebuilding %s at (%.1f, %.1f) in domain %d - it was last seen under construction, never finished, and never built by this domain",
+        tostring(rec.Bp or "structure"),
+        rec.Pos[1],
+        rec.Pos[3],
+        domain.Id
+    ))
+end
+
+local function DomainJobs(domain)
+    if type(domain.Jobs) ~= "table" then
+        domain.Jobs = {}
+    end
+
+    return domain.Jobs
+end
+
+local function RecordModBuild(domain, position, blueprintId)
+    local key = PositionKey(position)
+    ModBuildJournal[key] = {
+        BlueprintId = blueprintId,
+        State = "ordered",
+        DomainId = domain.Id,
+        Worker = false,
+        Tick = JobsTickCounter,
+    }
+    table.insert(JournalOrder, key)
+
+    -- Bounded memory: FIFO eviction no matter how many orders we issue.
+    while table.getn(JournalOrder) > ModJournalCap do
+        local evicted = table.remove(JournalOrder, 1)
+        if ModBuildJournal[evicted] ~= nil then
+            ModBuildJournal[evicted] = nil
+            JobsMetrics.JournalEvicted = JobsMetrics.JournalEvicted + 1
+        end
+    end
+end
+
+local function ForgetModBuild(position)
+    local key = PositionKey(position)
+    if ModBuildJournal[key] ~= nil then
+        ModBuildJournal[key] = nil
+    end
+end
+
+-- Factory detection is blueprint driven (no faction or unit id in this mod):
+-- every blueprint carries CategoriesHash/Categories, so a structure record
+-- already answers "is this a factory?" without another engine query.
+local function BlueprintIsFactory(blueprint)
+    if type(blueprint) ~= "table" then
+        return false
+    end
+
+    local hash = blueprint.CategoriesHash
+    if type(hash) == "table" and hash["FACTORY"] then
+        return true
+    end
+
+    local list = blueprint.Categories
+    if type(list) == "table" then
+        for index = 1, table.getn(list) do
+            if list[index] == "FACTORY" then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+-- E5 + E6 state lives in two tables on purpose: the Sim chunk is already close
+-- to Lua 5.0's 200-local limit and every namespace below would otherwise cost
+-- a dozen local slots.
+--
+-- E5: owner-approved demolition (Ctrl+K self-destruct, or reclaim of a live
+-- structure by its own army) must never be rebuilt. The intent is recorded the
+-- moment FAF starts the self-destruct countdown (hook/lua/SimCallbacks.lua calls
+-- MarkOwnerSelfDestruct before FAF's ToggleSelfDestruct) or the moment a reclaim
+-- completes on a tracked structure (Unit:AddUnitCallback "OnReclaimed"), and it
+-- is consumed when the structure disappears from the snapshot.
+--
+-- E6: factory queue snapshot and restore. The Sim side of FAF exposes the
+-- production queue as the factory's command queue (lua/sim/commands/
+-- copy-queue.lua reads it exactly this way) and reissuing is IssueBuildFactory.
+-- Repeat cannot be captured: only UserUnit (UI) has IsRepeatQueue, so a restored
+-- factory never pretends to know the old repeat state.
+local Approval = {
+    Cap = 256,              -- veto entries (owner-approved demolition), by EntityId
+    Ticks = 600,            -- an entity veto older than 60 s is dropped
+    -- A reclaim can be stopped again (the player cancels the order). Its record
+    -- is refreshed by every scan pass while the reclaim runs, so it only has to
+    -- outlive a pass or two - keeping it for a minute could suppress the rebuild
+    -- of a building the owner stopped reclaiming and an enemy then destroyed.
+    ReclaimTicks = 4,
+    LogLimit = 5,
+    Logs = 0,
+    Entries = {},
+    -- The rebuild list is keyed by CELL, so a demolition must be keyed by cell
+    -- too: an entity id alone cannot cancel a pending rebuild entry, and a
+    -- structure that is gone takes its entity id with it.
+    PositionCap = 512,
+    PositionTicks = 240,    -- ~20 minutes at the 5 s scan cadence
+    Positions = {},
+    -- A second Ctrl+K cancels the countdown. FAF clears `SelfDestructThread` in
+    -- that case, but the engine truth must never override an explicit cancel, so
+    -- the cancel is remembered per EntityId until the unit dies or the record
+    -- expires.
+    Cancelled = {},
+    CancelledTicks = 12,    -- one scan pass is enough; kept shorter than Ticks
+
+    QueueCap = 32,          -- production orders remembered per factory
+    QueueEntries = {},
+    QueueCount = 0,
+}
+
+function Approval.Key(unit)
+    if unit == nil then
+        return false
+    end
+
+    local readOk, id = pcall(function()
+        return unit.EntityId
+    end)
+    if not readOk or type(id) ~= "number" then
+        return false
+    end
+
+    return id
+end
+
+function Approval.Record(unit, reason)
+    local key = Approval.Key(unit)
+    if not key then
+        return false
+    end
+
+    -- Bounded memory: drop the oldest record when the table is full. Scans are
+    -- the only consumer, so this is a safety valve rather than normal traffic.
+    local count = 0
+    for _ in pairs(Approval.Entries) do
+        count = count + 1
+    end
+    if count >= Approval.Cap then
+        local oldestKey, oldestTick = false, false
+        for id, entry in pairs(Approval.Entries) do
+            if not oldestTick or entry.Tick < oldestTick then
+                oldestKey, oldestTick = id, entry.Tick
+            end
+        end
+        if oldestKey then
+            Approval.Entries[oldestKey] = nil
+        end
+    end
+
+    Approval.Entries[key] = {
+        Tick = JobsTickCounter,
+        Reason = reason,
+        Ticks = (reason == "owner reclaim") and Approval.ReclaimTicks or Approval.Ticks,
+    }
+    -- The same intent is recorded per cell: that is the record a pending
+    -- rebuild entry is matched against, and it survives the unit object.
+    Approval.RecordPosition(Approval.PositionOf(unit), reason, key)
+    return true
+end
+
+function Approval.Clear(unit)
+    local key = Approval.Key(unit)
+    if not key then
+        return false
+    end
+
+    local entry = Approval.Entries[key]
+    if entry == nil then
+        return false
+    end
+
+    Approval.Entries[key] = nil
+    Approval.DropPosition(Approval.PositionOf(unit))
+    if entry.Reason == "self-destruct" then
+        -- FAF cleared the countdown: the next loss of this unit is an accident.
+        Approval.RecordCancel(unit)
+    end
+
+    return true
+end
+
+-- Returns the recorded reason ("self-destruct" / "owner reclaim") or false.
+function Approval.Consume(entityId)
+    if type(entityId) ~= "number" then
+        return false
+    end
+
+    local entry = Approval.Entries[entityId]
+    if entry == nil then
+        return false
+    end
+
+    Approval.Entries[entityId] = nil
+    return entry.Reason or "owner demolition"
+end
+
+function Approval.RecordCancel(unit)
+    local key = Approval.Key(unit)
+    if not key then
+        return false
+    end
+
+    Approval.Cancelled[key] = JobsTickCounter
+    return true
+end
+
+--- True when the owner cancelled a running self-destruct; the record is consumed
+--- by the vanished-structure check so it cannot suppress a later, real loss.
+function Approval.WasCancelled(entityId)
+    if type(entityId) ~= "number" then
+        return false
+    end
+
+    if Approval.Cancelled[entityId] == nil then
+        return false
+    end
+
+    Approval.Cancelled[entityId] = nil
+    return true
+end
+
+-- Unit:GetPosition() may throw for a unit that is already dying, so every read
+-- goes through pcall and a missing position simply means "nothing to key on".
+function Approval.PositionOf(unit)
+    if unit == nil then
+        return false
+    end
+
+    local ok, position = pcall(function()
+        return unit:GetPosition()
+    end)
+    if not ok or type(position) ~= "table" then
+        return false
+    end
+
+    local x, z = position[1], position[3]
+    if type(x) ~= "number" or type(z) ~= "number" then
+        return false
+    end
+
+    return { x, 0, z }
+end
+
+function Approval.RecordPosition(position, reason, entityId)
+    if type(position) ~= "table" then
+        return false
+    end
+
+    local key = PositionKey(position)
+    if Approval.Positions[key] == nil then
+        local count = 0
+        for _ in pairs(Approval.Positions) do
+            count = count + 1
+        end
+        if count >= Approval.PositionCap then
+            local oldestKey, oldestTick = false, false
+            for id, entry in pairs(Approval.Positions) do
+                if not oldestTick or entry.Tick < oldestTick then
+                    oldestKey, oldestTick = id, entry.Tick
+                end
+            end
+            if oldestKey then
+                Approval.Positions[oldestKey] = nil
+            end
+        end
+    end
+
+    Approval.Positions[key] = {
+        Tick = JobsTickCounter,
+        Reason = reason,
+        EntityId = entityId,
+        Ticks = (reason == "owner reclaim") and Approval.ReclaimTicks or Approval.PositionTicks,
+    }
+    return true
+end
+
+--- Demolition reason recorded for this cell, or false. An expired record is
+--- dropped on read, so a cell cannot stay blacklisted by accident.
+function Approval.CheckPosition(position)
+    if type(position) ~= "table" then
+        return false
+    end
+
+    local key = PositionKey(position)
+    local entry = Approval.Positions[key]
+    if entry == nil then
+        return false
+    end
+    if JobsTickCounter - entry.Tick > (entry.Ticks or Approval.PositionTicks) then
+        Approval.Positions[key] = nil
+        return false
+    end
+
+    return entry.Reason or "owner demolition"
+end
+
+--- Drops the record for this cell unconditionally (explicit cancel).
+function Approval.DropPosition(position)
+    if type(position) ~= "table" then
+        return false
+    end
+
+    local key = PositionKey(position)
+    if Approval.Positions[key] == nil then
+        return false
+    end
+
+    Approval.Positions[key] = nil
+    return true
+end
+
+--- Drops the record when ANOTHER structure occupies the cell: the owner rebuilt
+--- there, so a later loss of that building is an ordinary loss again.
+function Approval.ClearPosition(position, entityId)
+    if type(position) ~= "table" then
+        return false
+    end
+
+    local key = PositionKey(position)
+    local entry = Approval.Positions[key]
+    if entry == nil then
+        return false
+    end
+    if entityId ~= nil and entry.EntityId == entityId then
+        return false
+    end
+
+    Approval.Positions[key] = nil
+    return true
+end
+
+function Approval.PruneCancelled()
+    for key, tick in pairs(Approval.Cancelled) do
+        if JobsTickCounter - tick > Approval.CancelledTicks then
+            Approval.Cancelled[key] = nil
+        end
+    end
+end
+
+function Approval.PrunePositions()
+    for key, entry in pairs(Approval.Positions) do
+        if JobsTickCounter - entry.Tick > (entry.Ticks or Approval.PositionTicks) then
+            Approval.Positions[key] = nil
+        end
+    end
+end
+
+-- FAF keeps NO flag on a structure that is being reclaimed; the reclaimer holds
+-- it in `EntityBeingReclaimed` (lua/sim/Unit.lua, OnStartReclaim). One pass over
+-- the owner's engineers per scan therefore catches an owner reclaim even if the
+-- per-unit callback never fires.
+function Approval.ScanOwnerReclaims(owner)
+    if Memo ~= false then
+        if Memo.ReclaimScanOwner == owner then
+            return
+        end
+        Memo.ReclaimScanOwner = owner
+    end
+
+    local brains = ArmyBrains
+    if type(brains) ~= "table" or type(brains[owner]) ~= "table" then
+        return
+    end
+
+    local brain = brains[owner]
+    if not IsEngineFunction(brain.GetListOfUnits) or categories == nil or categories.ENGINEER == nil then
+        return
+    end
+
+    local ok, engineers = pcall(function()
+        return brain:GetListOfUnits(categories.ENGINEER, false)
+    end)
+    if not ok or type(engineers) ~= "table" then
+        return
+    end
+
+    for _, engineer in pairs(engineers) do
+        local target = false
+        local readOk = pcall(function()
+            if IsEntity(engineer) and not engineer.Dead and engineer.Army == owner
+                and IsEngineFunction(engineer.IsUnitState)
+                and engineer:IsUnitState("Reclaiming")
+            then
+                target = engineer.EntityBeingReclaimed
+            end
+        end)
+        if readOk and type(target) == "table" then
+            local ownTarget = false
+            pcall(function()
+                ownTarget = target.Army == owner and IsEntity(target) and not target.Dead
+            end)
+            if ownTarget then
+                Approval.Record(target, "owner reclaim")
+            end
+        end
+    end
+end
+
+-- A self-destruct mark is only valid while FAF's five second countdown runs: the
+-- unit dies inside that window, so a marked structure that is still alive on a
+-- later pass (cancelled, or filtered out of the selection by FAF) must lose the
+-- mark instead of vetoing an unrelated rebuild later. A reclaim mark has no
+-- thread on the structure, so it stays until the structure disappears.
+function Approval.Validate(unit)
+    local key = Approval.Key(unit)
+    if not key then
+        return
+    end
+
+    local entry = Approval.Entries[key]
+    if entry == nil then
+        return
+    end
+    if entry.Reason ~= "self-destruct" then
+        return
+    end
+
+    local pendingOk, pending = pcall(function()
+        return unit.SelfDestructThread
+    end)
+    if pendingOk and not pending then
+        Approval.Entries[key] = nil
+    end
+end
+
+function Approval.Prune()
+    for id, entry in pairs(Approval.Entries) do
+        if JobsTickCounter - entry.Tick > (entry.Ticks or Approval.Ticks) then
+            Approval.Entries[id] = nil
+        end
+    end
+end
+
+--- Records (or cancels) the owner-approved self-destruct of the given units.
+--- Called by the SimCallbacks hook *before* FAF's ToggleSelfDestruct runs: FAF
+--- keeps a live SelfDestructThread during its five second countdown, so a second
+--- Ctrl+K on the same unit cancels the demolition instead of repeating it
+--- (lua/selfdestruct.lua).
+---@param units Unit[]
+---@return number marked, number cleared
+function MarkOwnerSelfDestruct(units)
+    if type(units) ~= "table" then
+        return 0, 0
+    end
+
+    local marked, cleared = 0, 0
+    for index = 1, table.getn(units) do
+        local unit = units[index]
+        local aliveOk, alive = pcall(function()
+            return IsEntity(unit) and not unit.Dead
+        end)
+        if aliveOk and alive then
+            local pendingOk, pending = pcall(function()
+                return unit.SelfDestructThread
+            end)
+            if pendingOk and pending then
+                -- This click toggles an already running countdown off.
+                if Approval.Clear(unit) then
+                    cleared = cleared + 1
+                end
+            elseif Approval.Record(unit, "self-destruct") then
+                marked = marked + 1
+            end
+        end
+    end
+
+    return marked, cleared
+end
+
+-- Installs the reclaim veto once per tracked structure. FAF calls
+-- Unit:OnReclaimed(reclaimer) when a reclaim finishes (lua/sim/Unit.lua), which
+-- is exactly the "the owner took this building away on purpose" signal.
+function Approval.EnsureReclaimVeto(unit)
+    if unit == nil or unit.__supremeDomainReclaimVeto then
+        return
+    end
+
+    if not IsEngineFunction(unit.AddUnitCallback) then
+        return
+    end
+
+    unit.__supremeDomainReclaimVeto = true
+    pcall(function()
+        unit:AddUnitCallback(function(claimedUnit, reclaimer)
+            local sameArmy = false
+            local armyOk = pcall(function()
+                sameArmy = reclaimer ~= nil
+                    and claimedUnit ~= nil
+                    and reclaimer.Army == claimedUnit.Army
+            end)
+            if armyOk and sameArmy then
+                Approval.Record(claimedUnit, "owner reclaim")
+            end
+        end, "OnReclaimed")
+    end)
+end
+
+function Approval.ReadOrders(unit)
+    local ok, queue = pcall(function()
+        return unit:GetCommandQueue()
+    end)
+    if not ok or type(queue) ~= "table" then
+        return false
+    end
+
+    local orders = {}
+    local total = table.getn(queue)
+    for index = 1, total do
+        local order = queue[index]
+        if type(order) == "table" and type(order.blueprintId) == "string" then
+            local last = orders[table.getn(orders)]
+            if last ~= nil and last.BlueprintId == order.blueprintId then
+                last.Count = last.Count + 1
+            else
+                table.insert(orders, { BlueprintId = order.blueprintId, Count = 1 })
+                if table.getn(orders) >= Approval.QueueCap then
+                    break
+                end
+            end
+        end
+    end
+
+    return orders
+end
+
+function Approval.ReadInProgress(unit)
+    local ok, built = pcall(function()
+        return unit.UnitBeingBuilt
+    end)
+    if not ok or built == nil then
+        return false
+    end
+
+    local bpOk, blueprint = pcall(function()
+        return built:GetBlueprint()
+    end)
+    if not bpOk or type(blueprint) ~= "table" or not blueprint.BlueprintId then
+        return false
+    end
+
+    local progress = 0
+    local progressOk, fraction = pcall(function()
+        return built:GetFractionComplete()
+    end)
+    if progressOk and type(fraction) == "number" then
+        progress = fraction
+    end
+
+    return { BlueprintId = blueprint.BlueprintId, Progress = progress }
+end
+
+function Approval.EvictOldestQueue()
+    local oldestKey, oldestTick = false, false
+    for key, entry in pairs(Approval.QueueEntries) do
+        if not oldestTick or entry.Tick < oldestTick then
+            oldestKey, oldestTick = key, entry.Tick
+        end
+    end
+    if oldestKey then
+        Approval.QueueEntries[oldestKey] = nil
+        Approval.QueueCount = Approval.QueueCount - 1
+    end
+end
+
+function Approval.CaptureQueue(domain, unit, rec)
+    if rec.IsFactory ~= true then
+        return
+    end
+
+    -- Never snapshot a factory that is still being rebuilt (or is the target of
+    -- an active rebuild job): its empty queue would overwrite the remembered one
+    -- before Approval.RestoreQueue gets to reissue it.
+    if rec.BeingBuilt then
+        return
+    end
+    if DomainJobs(domain)["rebuild:" .. PositionKey(rec.Pos)] ~= nil then
+        return
+    end
+
+    local orders = Approval.ReadOrders(unit)
+    if orders == false then
+        return
+    end
+
+    local key = PositionKey(rec.Pos)
+    local had = Approval.QueueEntries[key] ~= nil
+
+    if table.getn(orders) == 0 then
+        -- The player emptied the queue: nothing to restore later.
+        if had then
+            Approval.QueueEntries[key] = nil
+            Approval.QueueCount = Approval.QueueCount - 1
+        end
+        return
+    end
+
+    local inProgress = Approval.ReadInProgress(unit)
+    if had then
+        Approval.QueueEntries[key].Orders = orders
+        Approval.QueueEntries[key].BeingBuilt = inProgress
+        Approval.QueueEntries[key].Tick = JobsTickCounter
+        return
+    end
+
+    if Approval.QueueCount >= 64 then
+        Approval.EvictOldestQueue()
+    end
+
+    Approval.QueueEntries[key] = {
+        Orders = orders,
+        BeingBuilt = inProgress,
+        BlueprintId = rec.Bp,
+        DomainId = domain.Id,
+        Tick = JobsTickCounter,
+    }
+    Approval.QueueCount = Approval.QueueCount + 1
+    JobsMetrics.FactoryQueuesCaptured = JobsMetrics.FactoryQueuesCaptured + 1
+end
+
+function Approval.ForgetQueue(position)
+    local key = PositionKey(position)
+    if Approval.QueueEntries[key] ~= nil then
+        Approval.QueueEntries[key] = nil
+        Approval.QueueCount = Approval.QueueCount - 1
+    end
+end
+
+function Approval.RestoreQueue(domain, job, target)
+    if not target or job == nil then
+        return false
+    end
+
+    local key = PositionKey(job.Pos)
+    local entry = Approval.QueueEntries[key]
+    if entry == nil then
+        return false
+    end
+
+    -- Consume the entry either way: a restore may happen at most once.
+    Approval.QueueEntries[key] = nil
+    Approval.QueueCount = Approval.QueueCount - 1
+
+    local readOk, blueprint = pcall(function()
+        return target:GetBlueprint()
+    end)
+    if not readOk or not BlueprintIsFactory(blueprint) then
+        return false
+    end
+
+    local issueOk, issue = pcall(function()
+        return IssueBuildFactory
+    end)
+    if not issueOk or not IsEngineFunction(issue) then
+        return false
+    end
+
+    local restored = 0
+    local built = entry.BeingBuilt
+    if built and built.BlueprintId then
+        if pcall(issue, { target }, built.BlueprintId, 1) then
+            restored = restored + 1
+        end
+    end
+
+    local orders = entry.Orders or {}
+    for index = 1, table.getn(orders) do
+        local order = orders[index]
+        if type(order.BlueprintId) == "string" then
+            local count = order.Count or 1
+            if pcall(issue, { target }, order.BlueprintId, count) then
+                restored = restored + count
+            end
+        end
+    end
+
+    JobsMetrics.FactoryQueuesRestored = JobsMetrics.FactoryQueuesRestored + 1
+    JobsMetrics.FactoryOrdersRestored = JobsMetrics.FactoryOrdersRestored + restored
+    if Approval.Logs < Approval.LogLimit then
+        Approval.Logs = Approval.Logs + 1
+        LOG(string.format(
+            "Supreme Commander Domain E6: restored %d production orders in rebuilt factory of domain %d at (%.1f, %.1f)%s",
+            restored,
+            domain.Id,
+            job.Pos[1],
+            job.Pos[3],
+            built and built.BlueprintId and " (in-progress unit restarted from 0%)" or ""
+        ))
+    end
+
+    return restored > 0
+end
+
+local function DomainPendingRebuilds(domain)
+    if type(domain.PendingRebuilds) ~= "table" then
+        domain.PendingRebuilds = {}
+    end
+
+    return domain.PendingRebuilds
+end
+
+-- A demolition must also clear the backlog: a pending rebuild entry for that cell
+-- would otherwise promote into a rebuild job a few seconds after the owner
+-- destroyed the structure on purpose. Lives on ScanMemory so the scanner keeps
+-- its Lua 5.0 upvalue budget (see VAULT.md, v24).
+function ScanMemory.DropPendingRebuild(domain, position)
+    local pending = DomainPendingRebuilds(domain)
+    if table.getn(pending) == 0 then
+        return 0
+    end
+
+    local key = PositionKey(position)
+    local kept = {}
+    local dropped = 0
+    for index = 1, table.getn(pending) do
+        local item = pending[index]
+        if PositionKey(item.Pos) == key then
+            dropped = dropped + 1
+        else
+            table.insert(kept, item)
+        end
+    end
+
+    if dropped > 0 then
+        domain.PendingRebuilds = kept
+        JobsDirty = true
+    end
+    return dropped
+end
+
+local function IsRebuildJobCompletingNow(domain, job)
+    if not job.Target then
+        return false
+    end
+    local rec = domain.Structures and domain.Structures[job.Target]
+    if not rec then
+        return false
+    end
+    local aliveRead, alive = pcall(function()
+        return IsEntity(job.Target) and not job.Target.Dead
+    end)
+    return aliveRead and alive and (not rec.BeingBuilt)
+end
+
+local function CountUnrebuiltStructures(domain)
+    local unrebuilt = table.getn(DomainPendingRebuilds(domain))
+    for _, job in pairs(DomainJobs(domain)) do
+        if job.Kind == "rebuild" and not job.AdoptedUnfinished
+            and not IsRebuildJobCompletingNow(domain, job)
+        then
+            unrebuilt = unrebuilt + 1
+        end
+    end
+    return unrebuilt
+end
+
+local function GetDomainWorkerOfferCap(domain)
+    local bonus = domain.RebuildDroughtBonus or 0
+    if bonus <= 0 then
+        return JobWorkerCap
+    end
+
+    local unrebuilt = CountUnrebuiltStructures(domain)
+    local oneToOneCeiling = math.min(
+        MaxDynamicJobWorkerCap,
+        math.max(JobWorkerCap, unrebuilt)
+    )
+    local cap = JobWorkerCap + bonus
+    if cap > oneToOneCeiling then
+        cap = oneToOneCeiling
+    end
+    return cap
+end
+
+local function GetEffectiveMaxRebuildJobs(domain)
+    local offerCap = GetDomainWorkerOfferCap(domain)
+    if offerCap > MaxRebuildJobsPerDomain then
+        return offerCap
+    end
+    return MaxRebuildJobsPerDomain
+end
+
+local function GetEffectiveMaxJobs(domain)
+    local rebuildCap = GetEffectiveMaxRebuildJobs(domain)
+    local needed = rebuildCap + 4
+    if needed > MaxJobsPerDomain then
+        return needed
+    end
+    return MaxJobsPerDomain
+end
+
+local function GetEffectiveJobTickBudget(domain)
+    local offerCap = GetDomainWorkerOfferCap(domain)
+    if offerCap > JobTickBudget then
+        return offerCap
+    end
+    return JobTickBudget
+end
+
+local function GetMaxWorkersForJob(job)
+    if job.Kind == "repair" then
+        return MaxWorkersPerRepairJob
+    end
+    if job.Kind == "rebuild" and job.Target == false then
+        -- Only one builder may walk to place an unplaced foundation.
+        return 1
+    end
+
+    return MaxWorkersPerRebuildJob
+end
+
+local ReleaseJobWorker
+
+local function EvictRepairJobForRebuild(domain)
+    local jobs = DomainJobs(domain)
+    local bestKey = false
+    local bestWorkers = 999999
+
+    for key, existing in pairs(jobs) do
+        if existing.Kind == "repair" then
+            if existing.WorkerCount < bestWorkers
+                or (existing.WorkerCount == bestWorkers and (not bestKey or key > bestKey))
+            then
+                bestKey = key
+                bestWorkers = existing.WorkerCount
+            end
+        end
+    end
+
+    if not bestKey then
+        return false
+    end
+
+    local victim = jobs[bestKey]
+    local workers = {}
+    for unit in pairs(victim.Workers) do
+        table.insert(workers, unit)
+    end
+    for _, unit in pairs(workers) do
+        ReleaseJobWorker(domain, victim, unit, false)
+    end
+    jobs[bestKey] = nil
+    JobsDirty = true
+    return true
+end
+
+local function CreateJob(domain, key, kind, position, blueprintId, target, anchor)
+    local jobs = DomainJobs(domain)
+    if jobs[key] then
+        return jobs[key]
+    end
+
+    if kind == "rebuild" then
+        local rebuilds = 0
+        for _, existing in pairs(jobs) do
+            if existing.Kind == "rebuild" then
+                rebuilds = rebuilds + 1
+            end
+        end
+        if rebuilds >= GetEffectiveMaxRebuildJobs(domain) then
+            return false
+        end
+    end
+
+    local count = 0
+    for _ in pairs(jobs) do
+        count = count + 1
+    end
+    if count >= GetEffectiveMaxJobs(domain) then
+        if kind == "rebuild" and EvictRepairJobForRebuild(domain) then
+            count = count - 1
+        else
+            return false
+        end
+    end
+
+    local job = {
+        Key = key,
+        Kind = kind,
+        DomainId = domain.Id,
+        Pos = { position[1], position[2], position[3] },
+        BlueprintId = blueprintId or false,
+        OrderedBlueprintId = false,
+        Target = target or false,
+        Workers = {},
+        WorkerCount = 0,
+        CreatedTick = JobsTickCounter,
+        LastProgress = -1,
+        LastProgressTick = JobsTickCounter,
+        FoundedProgress = false,
+        WorkStartedTick = false,
+        EverWorked = false,
+        AdoptedUnfinished = false,
+        NoCapableBuilder = false,
+        Anchor = anchor and true or false,
+    }
+    jobs[key] = job
+    JobsDirty = true
+
+    if kind == "repair" then
+        JobsMetrics.RepairCreated = JobsMetrics.RepairCreated + 1
+    elseif kind == "rebuild" then
+        JobsMetrics.RebuildCreated = JobsMetrics.RebuildCreated + 1
+    else
+        JobsMetrics.AssistCreated = JobsMetrics.AssistCreated + 1
+    end
+
+    LOG(string.format(
+        "Supreme Commander Domain E4: %s job %s created for domain %d at (%.1f, %.1f)%s",
+        kind,
+        key,
+        domain.Id,
+        job.Pos[1],
+        job.Pos[3],
+        job.Anchor and " [manual anchor]" or ""
+    ))
+
+    return job
+end
+
+local function EnqueuePendingRebuild(domain, key, position, blueprintId)
+    local jobs = DomainJobs(domain)
+    if jobs[key] ~= nil then
+        return false
+    end
+
+    local pending = DomainPendingRebuilds(domain)
+    for index = 1, table.getn(pending) do
+        if pending[index].Key == key then
+            return false
+        end
+    end
+    if table.getn(pending) >= MaxPendingRebuildsPerDomain then
+        return false
+    end
+
+    table.insert(pending, {
+        Key = key,
+        Pos = { position[1], position[2], position[3] },
+        BlueprintId = blueprintId,
+    })
+    return true
+end
+
+local function JobCapabilityOk(job, unit)
+    -- The primary builder of a not-yet-placed rebuild must pass blueprint
+    -- resolution (exact match or General.UpgradesFrom predecessor); assisters
+    -- of an existing foundation only need universal repair/assist capability.
+    if job.Kind == "rebuild" and job.BlueprintId and job.Target == false then
+        local resolvedBpId, hopsOrReason = ResolveBuildableBlueprint(unit, job.BlueprintId)
+        if not resolvedBpId then
+            return false, hopsOrReason, 0
+        end
+        return true, resolvedBpId, hopsOrReason or 0
+    end
+
+    local passed, reason = CanEngineerHandleTask(unit, { Type = "repair" })
+    return passed == true, reason, 0
+end
+
+local function ExtractIssuedOrderToken(unit, returnedToken)
+    if returnedToken ~= nil and returnedToken ~= false then
+        return returnedToken
+    end
+
+    local queue = ReadUnitCommandQueue(unit)
+    if queue and table.getn(queue) == 1
+        and type(queue[1]) == "table"
+        and queue[1]._c_object ~= nil
+    then
+        return queue[1]._c_object
+    end
+
+    -- FAF's _G.IssueBuildMobile / Moho IssueRepair & IssueGuard return nil, and
+    -- IssueBuildMobile takes ~3 sim ticks to populate GetCommandQueue()
+    -- (SimUtils.lua remark). Track via PendingQueueToken until next scan binds
+    -- queue[1]._c_object so we never mistake nil for failure and swarm all
+    -- free engineers onto a single job (game_28255170).
+    return PendingQueueToken
+end
+
+local function IssueJobOrder(domain, job, unit, resolvedBpId)
+    if unit == nil then
+        return false
+    end
+    if JobByUnit[unit] ~= nil then
+        return false
+    end
+    if not IsEngineFunction(IssueRepair) or not IsEngineFunction(IssueGuard)
+        or not IsEngineFunction(IssueBuildMobile)
+    then
+        return false
+    end
+
+    -- Forced live re-read immediately before the order: the candidate scan ran
+    -- from a pass memo, this is the atomic freshness check that protects
+    -- player/AI orders issued while the scan was walking the army.
+    local freeOk, freeReason = CheckFreeUnitState(unit, domain.Owner, true)
+    if not freeOk then
+        NoteReject(FreeRejectClass(freeReason), unit, freeReason)
+        return false
+    end
+
+    local buildBpId = resolvedBpId or job.BlueprintId
+    if job.Kind == "rebuild" and job.Target == false then
+        if not buildBpId then
+            return false
+        end
+        if not resolvedBpId then
+            local resolved = ResolveBuildableBlueprint(unit, buildBpId)
+            if not resolved then
+                return false
+            end
+            buildBpId = resolved
+        end
+    end
+
+    local orderDispatched = false
+    local ok, returnedToken = pcall(function()
+        if job.Kind == "repair" and job.Target then
+            orderDispatched = true
+            return IssueRepair({ unit }, job.Target)
+        elseif job.Kind == "rebuild" and job.Target then
+            -- IssueRepair finishes incomplete structures in FA even when the
+            -- original builder died (whereas IssueGuard on an orphaned
+            -- foundation only stands guard next to it without building).
+            orderDispatched = true
+            return IssueRepair({ unit }, job.Target)
+        elseif job.Target then
+            -- Manual Staff assist anchor uses IssueGuard.
+            orderDispatched = true
+            return IssueGuard({ unit }, job.Target)
+        elseif buildBpId then
+            orderDispatched = true
+            return IssueBuildMobile({ unit }, job.Pos, buildBpId, {})
+        end
+
+        return false
+    end)
+
+    if not ok or not orderDispatched or returnedToken == false then
+        return false
+    end
+
+    local trackedToken = ExtractIssuedOrderToken(unit, returnedToken)
+
+    if buildBpId and job.Target == false then
+        if job.OrderedBlueprintId ~= buildBpId and (JobsMetrics.BlueprintOrders or 0) < BlueprintOrderLogLimit then
+            -- Provenance for the next log: "rebuilt T2 where a T1 stands" can
+            -- only be answered if the ordered blueprint is written down.
+            JobsMetrics.BlueprintOrders = (JobsMetrics.BlueprintOrders or 0) + 1
+            LOG(string.format(
+                "Supreme Commander Domain E4: job %s orders blueprint %s at (%.1f, %.1f) (recorded %s)",
+                tostring(job.Key),
+                tostring(buildBpId),
+                job.Pos[1],
+                job.Pos[3],
+                tostring(job.BlueprintId or "unknown")
+            ))
+        end
+        job.OrderedBlueprintId = buildBpId
+        local key = PositionKey(job.Pos)
+        local entry = ModBuildJournal[key]
+        if entry == nil then
+            RecordModBuild(domain, job.Pos, buildBpId)
+            entry = ModBuildJournal[key]
+        end
+        if entry then
+            entry.BlueprintId = buildBpId
+            entry.State = "ordered"
+            entry.Worker = unit
+        end
+    end
+
+    job.Workers[unit] = {
+        Token = trackedToken,
+        IssuedTick = JobsTickCounter,
+    }
+    job.WorkerCount = job.WorkerCount + 1
+    domain.JobWorkersCount = domain.JobWorkersCount + 1
+    JobByUnit[unit] = job
+    job.WorkStartedTick = false
+    job.EverWorked = true
+    MemoForgetFreeState(unit)
+    JobsMetrics.Assigned = JobsMetrics.Assigned + 1
+    JobsMetrics.OrdersIssued = JobsMetrics.OrdersIssued + 1
+    JobsDirty = true
+    if job.WorkerCount == 1 then
+        LOG(string.format(
+            "Supreme Commander Domain E4: job %s first worker unit %s",
+            job.Key, tostring(unit.EntityId or "?")))
+    end
+    return true
+end
+
+local RejectLogged = {}
+
+-- First command of a busy unit's queue: distinguishes a real foreign order
+-- (move/repair/guard — command type in the log) from a false "not idle"
+-- flag on a freshly spawned unit with an empty queue (game_28252206
+-- mystery:67 spawned engineers reported busy with no orders in replay).
+local function QueuePeek(unit)
+    local ok, queue = pcall(function()
+        if unit.GetCommandQueue == nil then return nil end
+        return unit:GetCommandQueue()
+    end)
+    if not ok or type(queue) ~= "table" then
+        return "queue=?"
+    end
+    local first = queue[1]
+    local firstType = "-"
+    if type(first) == "table" then
+        firstType = tostring(first.commandType or first.CommandType or first.type or "?")
+    end
+    local secondType = "-"
+    local second = queue[2]
+    if type(second) == "table" then
+        secondType = tostring(second.commandType or second.CommandType or second.type or "?")
+    end
+    return "queue_n=" .. table.getn(queue)
+        .. " q1=" .. firstType .. " q2=" .. secondType
+end
+
+NoteReject = function(class, unit, reason)
+    if class == "not_idle" or class == "queue" then
+        reason = tostring(reason or "") .. " [" .. QueuePeek(unit) .. "]"
+    end
+    if class == "not_idle" then
+        JobsMetrics.RejectNotIdle = JobsMetrics.RejectNotIdle + 1
+    elseif class == "queue" then
+        JobsMetrics.RejectQueue = JobsMetrics.RejectQueue + 1
+    elseif class == "ai" then
+        JobsMetrics.RejectAi = JobsMetrics.RejectAi + 1
+    elseif class == "protected" then
+        JobsMetrics.RejectProtected = JobsMetrics.RejectProtected + 1
+    elseif class == "capability" then
+        JobsMetrics.RejectCapability = JobsMetrics.RejectCapability + 1
+    elseif class == "no_path" then
+        JobsMetrics.RejectNoPath = JobsMetrics.RejectNoPath + 1
+    else
+        JobsMetrics.RejectOther = JobsMetrics.RejectOther + 1
+    end
+
+    if not RejectLogged[class] then
+        RejectLogged[class] = true
+        LOG(string.format(
+            "Supreme Commander Domain E4: job candidate rejected (%s) unit %s: %s",
+            class,
+            tostring(unit.EntityId or "?"),
+            tostring(reason or "")
+        ))
+    end
+end
+
+FreeRejectClass = function(reason)
+    local text = type(reason) == "string" and reason or ""
+    if string.find(text, "not idle", 1, true) then
+        return "not_idle"
+    end
+    if string.find(text, "queued orders", 1, true)
+        or string.find(text, "queue is unavailable", 1, true)
+    then
+        return "queue"
+    end
+    if string.find(text, "platoon", 1, true)
+        or string.find(text, "AI", 1, true)
+        or string.find(text, "manager", 1, true)
+        or string.find(text, "brain", 1, true)
+    then
+        return "ai"
+    end
+    if string.find(text, "guarding", 1, true)
+        or string.find(text, "protected", 1, true)
+    then
+        return "protected"
+    end
+    return "other"
+end
+
+local function IsUnitAllowedForAutomaticJob(domain, unit)
+    -- Manually assigned domain staff (including an explicitly staffed SACU)
+    -- may work jobs in their own domain; unstaffed / auto candidates must be
+    -- pure mobile field engineers (never ACU, SACU, Hive/Kennel or Pods).
+    if domain.ExplicitMembers and domain.ExplicitMembers[unit] == true then
+        return IsEngineerOrSubcommander(unit)
+    end
+
+    return IsPureFieldEngineer(unit)
+end
+
+local function GetCandidateMemberTier(domain, unit)
+    local assignedDomainId = EngineerDomainByUnit[unit]
+    if assignedDomainId == domain.Id then
+        return 2
+    end
+    if assignedDomainId == nil then
+        return 1
+    end
+
+    return 0
+end
+
+local function CollectJobCandidates(domain, job)
+    local units = CollectAutoRecruitUnits(domain.Owner)
+    if not units then
+        return {}
+    end
+
+    local eligible = {}
+    for _, unit in pairs(units) do
+        if IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
+            and JobByUnit[unit] == nil
+            and domain.AutoExcluded[unit] == nil
+            and IsUnitAllowedForAutomaticJob(domain, unit)
+        then
+            local freeOk, freeReason = CheckFreeUnitState(unit, domain.Owner)
+            if not freeOk then
+                NoteReject(FreeRejectClass(freeReason), unit, freeReason)
+            else
+                local capabilityOk, resolvedOrReason, upgradeHops = JobCapabilityOk(job, unit)
+                if not capabilityOk then
+                    NoteReject("capability", unit, resolvedOrReason)
+                else
+                    -- No navmesh query here: candidates are ordered by cheap
+                    -- squared distance and only the ones about to be given
+                    -- the order get path-checked in AssignJobWorker.
+                    local pos = ReadUnitPosition(unit)
+                    local dist = MaximumFiniteInput
+                    if pos then
+                        dist = DistanceSquared2D(pos, job.Pos)
+                    end
+                    local resolvedBp = (type(resolvedOrReason) == "string") and resolvedOrReason or false
+                    table.insert(eligible, {
+                        Unit = unit,
+                        Dist = dist,
+                        MemberTier = GetCandidateMemberTier(domain, unit),
+                        UpgradeHops = upgradeHops or 0,
+                        ResolvedBp = resolvedBp,
+                    })
+                end
+            end
+        end
+    end
+
+    table.sort(eligible, function(a, b)
+        if a.UpgradeHops ~= b.UpgradeHops then
+            return a.UpgradeHops < b.UpgradeHops
+        end
+        if a.MemberTier ~= b.MemberTier then
+            return a.MemberTier > b.MemberTier
+        end
+        if a.Dist ~= b.Dist then
+            return a.Dist < b.Dist
+        end
+
+        local idA = a.Unit.EntityId or 0
+        local idB = b.Unit.EntityId or 0
+        if idA ~= idB then
+            return idA < idB
+        end
+
+        return tostring(a.Unit) < tostring(b.Unit)
+    end)
+
+    return eligible
+end
+
+local WorkerHasStartedJob
+
+local function WorkerTokenMatchesSoleOrder(unit, workerRec)
+    if type(workerRec) ~= "table" then
+        return false
+    end
+
+    local token = workerRec.Token
+    if token == nil or token == false then
+        return false
+    end
+
+    local queue = ReadUnitCommandQueue(unit)
+    if not queue or table.getn(queue) ~= 1 or type(queue[1]) ~= "table" then
+        return false
+    end
+
+    if token == PendingQueueToken then
+        return queue[1].commandType ~= MoveCommandType
+    end
+
+    return queue[1]._c_object == token
+end
+
+-- When a rebuild job has 0 workers and no free capable engineer is available
+-- (e.g. every capable engineer is busy repairing chipped walls), preempt one
+-- safely-tracked repair worker so structure restoration takes priority.
+local function TryPreemptRepairWorkerForRebuild(domain, rebuildJob)
+    if rebuildJob.Kind ~= "rebuild" or rebuildJob.WorkerCount > 0 then
+        return false
+    end
+    if not IsEngineFunction(IssueClearCommands) then
+        return false
+    end
+
+    local choices = {}
+    for _, existing in pairs(DomainJobs(domain)) do
+        if existing.Kind == "repair" and existing.WorkerCount > 0 then
+            for unit, workerRec in pairs(existing.Workers) do
+                if IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
+                    and not unit.PlatoonHandle
+                    and not IsKnownAiManaged(unit, domain.Owner)
+                    and WorkerTokenMatchesSoleOrder(unit, workerRec)
+                then
+                    local capOk, resolvedOrReason, upgradeHops = JobCapabilityOk(rebuildJob, unit)
+                    if capOk then
+                        local pathRead, canPath = pcall(function()
+                            return unit:CanPathTo(rebuildJob.Pos)
+                        end)
+                        if pathRead and canPath ~= false then
+                            local dist = 0
+                            local posRead, pos = pcall(function()
+                                return unit:GetPosition()
+                            end)
+                            if posRead and type(pos) == "table" then
+                                dist = DistanceSquared2D(pos, rebuildJob.Pos)
+                            end
+                            local started = WorkerHasStartedJob(existing, unit) and 1 or 0
+                            local isSolo = (existing.WorkerCount <= 1) and 1 or 0
+                            table.insert(choices, {
+                                Unit = unit,
+                                RepairJob = existing,
+                                Started = started,
+                                IsSolo = isSolo,
+                                UpgradeHops = upgradeHops or 0,
+                                Dist = dist,
+                                ResolvedBp = (type(resolvedOrReason) == "string") and resolvedOrReason or false,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if table.getn(choices) == 0 then
+        return false
+    end
+
+    table.sort(choices, function(a, b)
+        if a.UpgradeHops ~= b.UpgradeHops then
+            return a.UpgradeHops < b.UpgradeHops
+        end
+        if a.Started ~= b.Started then
+            return a.Started < b.Started -- preempt travelling workers before active repairers
+        end
+        if a.IsSolo ~= b.IsSolo then
+            return a.IsSolo < b.IsSolo -- preempt extra helpers before solo repairers
+        end
+        if a.Dist ~= b.Dist then
+            return a.Dist < b.Dist
+        end
+        return (a.Unit.EntityId or 0) < (b.Unit.EntityId or 0)
+    end)
+
+    local pick = choices[1]
+    ReleaseJobWorker(domain, pick.RepairJob, pick.Unit, false)
+    if IssueJobOrder(domain, rebuildJob, pick.Unit, pick.ResolvedBp) then
+        return true
+    end
+
+    return false
+end
+
+local function ArmyHasAnyCapableBuilderFor(domain, blueprintId)
+    if not blueprintId then
+        return true
+    end
+
+    local units = CollectAutoRecruitUnits(domain.Owner)
+    if not units then
+        return false
+    end
+
+    for _, unit in pairs(units) do
+        if IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
+            and domain.AutoExcluded[unit] == nil
+            and IsUnitAllowedForAutomaticJob(domain, unit)
+        then
+            local resolved = ResolveBuildableBlueprint(unit, blueprintId)
+            if resolved then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+local function AssignJobWorker(domain, job)
+    local maxWorkers = GetMaxWorkersForJob(job)
+    if job.WorkerCount >= maxWorkers then
+        return false, "job worker cap reached"
+    end
+
+    local offerCap = GetDomainWorkerOfferCap(domain)
+    if domain.JobWorkersCount < offerCap then
+        local candidates = CollectJobCandidates(domain, job)
+        local total = table.getn(candidates)
+        if total > 0 then
+            -- Probe the cheapest candidates first. The probe window restarts
+            -- where the previous pass stopped, so a job whose nearby engineers
+            -- are all cut off by terrain still walks the whole list over a few
+            -- passes instead of paying for it in a single frame.
+            local offset = job.PathProbeOffset or 0
+            if offset >= total then
+                offset = 0
+            end
+            local probes = 0
+            local step = 0
+            -- The window starts at PathProbeOffset, so the walk must stop at the
+            -- end of the list instead of counting to `total` from `offset`
+            -- (v18 read candidates[total + 1] here).
+            while probes < MaxPathProbesPerJob and offset + step < total do
+                local index = offset + step + 1
+                step = step + 1
+                local entry = candidates[index]
+                if entry and entry.Unit then
+                    probes = probes + 1
+                    if CanUnitPathTo(entry.Unit, job.Pos) then
+                        if IssueJobOrder(domain, job, entry.Unit, entry.ResolvedBp) then
+                            job.NoCapableBuilder = false
+                            job.PathProbeOffset = 0
+                            return true
+                        end
+                    else
+                        NoteReject("no_path", entry.Unit, "cannot path to job target")
+                    end
+                else
+                    -- A hole ends the window: nothing after it can be valid.
+                    step = total
+                end
+            end
+            job.PathProbeOffset = offset + probes
+            if job.PathProbeOffset >= total then
+                job.PathProbeOffset = 0
+            end
+        end
+    end
+
+    if job.Kind == "rebuild" and job.WorkerCount == 0 then
+        if TryPreemptRepairWorkerForRebuild(domain, job) then
+            job.NoCapableBuilder = false
+            return true
+        end
+        if job.Target == false and job.BlueprintId then
+            job.NoCapableBuilder = not ArmyHasAnyCapableBuilderFor(domain, job.BlueprintId)
+        else
+            job.NoCapableBuilder = false
+        end
+    end
+
+    if domain.JobWorkersCount >= offerCap then
+        return false, "domain job worker cap reached"
+    end
+
+    return false, "no free engineer candidates"
+end
+
+local function ClearOwnedToken(unit, workerRec)
+    local token = type(workerRec) == "table" and workerRec.Token or workerRec
+    if token == nil or token == false then
+        return
+    end
+
+    local queue = ReadUnitCommandQueue(unit)
+    if not queue then
+        return
+    end
+
+    local queueCount = table.getn(queue)
+    if queueCount == 0 then
+        return
+    end
+
+    if token == PendingQueueToken then
+        if queueCount == 1
+            and type(queue[1]) == "table"
+            and queue[1].commandType ~= MoveCommandType
+        then
+            pcall(IssueClearCommands, { unit })
+        end
+        return
+    end
+
+    local found = false
+    for index = 1, queueCount do
+        if type(queue[index]) == "table" and queue[index]._c_object == token then
+            found = true
+            break
+        end
+    end
+
+    if not found then
+        return
+    end
+
+    if queueCount == 1 then
+        pcall(IssueClearCommands, { unit })
+    else
+        -- Never wipe foreign orders (same safety rule as CancelOwnedMove).
+        WARN(string.format(
+            "Supreme Commander Domain E4: preserved unit %s queue because the job command is not its sole command",
+            tostring(unit.EntityId or "unknown")
+        ))
+    end
+end
+
+ReleaseJobWorker = function(domain, job, unit, moveHome)
+    local workerRec = job.Workers[unit]
+    job.Workers[unit] = nil
+    if job.WorkerCount > 0 then
+        job.WorkerCount = job.WorkerCount - 1
+    end
+    if domain.JobWorkersCount > 0 then
+        domain.JobWorkersCount = domain.JobWorkersCount - 1
+    end
+    if JobByUnit[unit] == job then
+        JobByUnit[unit] = nil
+    end
+    JobsMetrics.Released = JobsMetrics.Released + 1
+
+    ClearOwnedToken(unit, workerRec)
+
+    if moveHome and JobCompletionPolicy == "centre" then
+        local homeDomainId = EngineerDomainByUnit[unit] or domain.Id
+        if not Domains[homeDomainId] then
+            homeDomainId = domain.Id
+        end
+        table.insert(PendingHomeMoves, {
+            Unit = unit,
+            DomainId = homeDomainId,
+            Attempts = 0,
+        })
+    end
+end
+
+local function FinishJob(domain, job, reason, closed)
+    local workers = {}
+    for unit in pairs(job.Workers) do
+        table.insert(workers, unit)
+    end
+    for _, unit in pairs(workers) do
+        ReleaseJobWorker(domain, job, unit, not closed)
+    end
+
+    local jobs = DomainJobs(domain)
+    jobs[job.Key] = nil
+    if job.Kind == "rebuild" then
+        ForgetModBuild(job.Pos)
+        if not closed and not job.AdoptedUnfinished then
+            -- A destroyed building was successfully reconstructed: reset the
+            -- 1-minute rebuild-drought timer.
+            domain.RebuildDroughtStartTick = JobsTickCounter
+        end
+    end
+
+    if closed then
+        JobsMetrics.Closed = JobsMetrics.Closed + 1
+    else
+        JobsMetrics.Completed = JobsMetrics.Completed + 1
+    end
+    JobsDirty = true
+
+    LOG(string.format(
+        "Supreme Commander Domain E4: job %s %s (%s)",
+        job.Key,
+        closed and "closed" or "completed",
+        reason
+    ))
+end
+
+-- True only when `unit` has actually begun repairing/building `job` (never
+-- merely assigned or still driving to the building).
+WorkerHasStartedJob = function(job, unit)
+    local ok, started = pcall(function()
+        if not IsEntity(unit) or unit.Dead then
+            return false
+        end
+
+        if IsEngineFunction(unit.IsUnitState) and unit:IsUnitState("Moving") then
+            return false
+        end
+
+        local target = job.Target
+        -- 1) FAF Unit.lua OnStartRepair sets target.Repairers[eng.EntityId] = eng
+        --    when the repair beam actually engages (and clears on OnStopRepair).
+        if target and type(target) == "table" and type(target.Repairers) == "table" then
+            if unit.EntityId ~= nil and target.Repairers[unit.EntityId] == unit then
+                return true
+            end
+        end
+
+        local isRepairing = IsEngineFunction(unit.IsUnitState) and unit:IsUnitState("Repairing")
+        local isBuilding = IsEngineFunction(unit.IsUnitState) and unit:IsUnitState("Building")
+
+        -- 2) Engine focus unit + active Repairing/Building state.
+        if IsEngineFunction(unit.GetFocusUnit) then
+            local focus = unit:GetFocusUnit()
+            if target then
+                return focus == target and (isRepairing or isBuilding)
+            end
+            return false
+        end
+
+        if isRepairing or isBuilding then
+            return job.Kind ~= "rebuild" or target ~= false
+        end
+
+        -- 3) Minimal unit-test harness fallback (only when neither GetFocusUnit
+        --    nor target.Repairers exists in the environment).
+        if target and type(target) == "table" and type(target.Repairers) == "table" then
+            return false
+        end
+        if job.Kind == "rebuild" and target == false then
+            return false
+        end
+
+        local pos = unit:GetPosition()
+        if type(pos) ~= "table"
+            or not IsFiniteNumber(pos[1]) or not IsFiniteNumber(pos[3])
+        then
+            return false
+        end
+        return DistanceSquared2D(pos, job.Pos) <= WorkerArriveRadiusSq
+    end)
+
+    return ok and started == true
+end
+
+local function AllWorkersStartedJob(job)
+    if job.WorkerCount <= 0 then
+        return false
+    end
+
+    local anyChecked = false
+    for unit in pairs(job.Workers) do
+        anyChecked = true
+        if not WorkerHasStartedJob(job, unit) then
+            return false
+        end
+    end
+
+    return anyChecked
+end
+
+local function DomainHasRebuildNeedingWorkers(domain)
+    for _, existing in pairs(DomainJobs(domain)) do
+        if existing.Kind == "rebuild" and existing.WorkerCount == 0
+            and not existing.NoCapableBuilder
+        then
+            return true
+        end
+    end
+    return false
+end
+
+local function RotateBlockedRebuildToBacklog(domain, blockedJob)
+    if blockedJob.Kind ~= "rebuild" or blockedJob.Target ~= false
+        or blockedJob.WorkerCount > 0 or not blockedJob.NoCapableBuilder
+    then
+        return false
+    end
+
+    local pending = DomainPendingRebuilds(domain)
+    local pCount = table.getn(pending)
+    if pCount == 0 then
+        return false
+    end
+
+    local promoteIndex = false
+    for index = 1, pCount do
+        local item = pending[index]
+        if ArmyHasAnyCapableBuilderFor(domain, item.BlueprintId) then
+            promoteIndex = index
+            break
+        end
+    end
+    if not promoteIndex then
+        return false
+    end
+
+    local promotedItem = table.remove(pending, promoteIndex)
+    local jobs = DomainJobs(domain)
+    jobs[blockedJob.Key] = nil
+    ForgetModBuild(blockedJob.Pos)
+
+    table.insert(pending, {
+        Key = blockedJob.Key,
+        Pos = { blockedJob.Pos[1], blockedJob.Pos[2], blockedJob.Pos[3] },
+        BlueprintId = blockedJob.BlueprintId,
+        AlreadyCounted = true,
+    })
+
+    local replacement = CreateJob(
+        domain,
+        promotedItem.Key,
+        "rebuild",
+        promotedItem.Pos,
+        promotedItem.BlueprintId,
+        false,
+        false
+    )
+    if replacement then
+        if promotedItem.AlreadyCounted and JobsMetrics.RebuildCreated > 0 then
+            JobsMetrics.RebuildCreated = JobsMetrics.RebuildCreated - 1
+        end
+        RecordModBuild(domain, promotedItem.Pos, promotedItem.BlueprintId)
+        AssignJobWorker(domain, replacement)
+        return true
+    end
+
+    return false
+end
+
+local function PruneJobWorkers(domain, job)
+    local dropDead = {}
+    local dropDetached = {}
+
+    for unit, workerRec in pairs(job.Workers) do
+        local aliveRead, alive = pcall(function()
+            return IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
+        end)
+        if not aliveRead or not alive then
+            table.insert(dropDead, unit)
+        elseif type(workerRec) == "table" and JobsTickCounter > workerRec.IssuedTick then
+            local queue = ReadUnitCommandQueue(unit)
+            if queue then
+                local qCount = table.getn(queue)
+                -- Bind deferred IssueBuildMobile token once the 3-tick engine
+                -- delay has populated queue[1]._c_object.
+                if workerRec.Token == PendingQueueToken
+                    and qCount == 1
+                    and type(queue[1]) == "table"
+                    and queue[1]._c_object ~= nil
+                    and queue[1].commandType ~= MoveCommandType
+                then
+                    workerRec.Token = queue[1]._c_object
+                end
+
+                local isBusyWork = IsEngineFunction(unit.IsUnitState)
+                    and (unit:IsUnitState("Building")
+                        or unit:IsUnitState("Repairing")
+                        or unit:IsUnitState("Guarding"))
+
+                if qCount == 0
+                    and (not IsEngineFunction(unit.IsIdleState) or unit:IsIdleState())
+                    and not isBusyWork
+                then
+                    -- Order aborted/blocked (e.g. blocked build footprint or
+                    -- player pressed Stop): free the slot so the job can retry.
+                    table.insert(dropDetached, unit)
+                elseif workerRec.Token ~= PendingQueueToken
+                    and workerRec.Token ~= nil
+                    and qCount > 0
+                then
+                    local stillPresent = false
+                    for index = 1, qCount do
+                        if type(queue[index]) == "table"
+                            and queue[index]._c_object == workerRec.Token
+                        then
+                            stillPresent = true
+                            break
+                        end
+                    end
+                    if not stillPresent then
+                        -- Player replaced the unit's queue manually: detach
+                        -- without clearing or touching the player's new order.
+                        table.insert(dropDetached, unit)
+                    end
+                end
+            end
+        end
+    end
+
+    for index = 1, table.getn(dropDead) do
+        local unit = dropDead[index]
+        job.Workers[unit] = nil
+        if job.WorkerCount > 0 then
+            job.WorkerCount = job.WorkerCount - 1
+        end
+        if domain.JobWorkersCount > 0 then
+            domain.JobWorkersCount = domain.JobWorkersCount - 1
+        end
+        if JobByUnit[unit] == job then
+            JobByUnit[unit] = nil
+        end
+        JobsMetrics.WorkersLost = JobsMetrics.WorkersLost + 1
+    end
+
+    for index = 1, table.getn(dropDetached) do
+        local unit = dropDetached[index]
+        job.Workers[unit] = nil
+        if job.WorkerCount > 0 then
+            job.WorkerCount = job.WorkerCount - 1
+        end
+        if domain.JobWorkersCount > 0 then
+            domain.JobWorkersCount = domain.JobWorkersCount - 1
+        end
+        if JobByUnit[unit] == job then
+            JobByUnit[unit] = nil
+        end
+        JobsMetrics.WorkersLost = JobsMetrics.WorkersLost + 1
+    end
+end
+
+local function ProcessJob(domain, job)
+    -- 1) prune dead, aborted/idle, or manually-overridden workers
+    PruneJobWorkers(domain, job)
+
+    -- 2) target lifecycle
+    local rec = false
+    if job.Target then
+        local aliveRead, alive = pcall(function()
+            return IsEntity(job.Target) and not job.Target.Dead
+        end)
+        if not aliveRead or not alive then
+            if job.Kind == "rebuild" then
+                job.Target = false
+                job.FoundedProgress = false
+                job.WorkStartedTick = false
+            else
+                FinishJob(domain, job, "target lost", true)
+                return
+            end
+        else
+            rec = domain.Structures[job.Target]
+            if rec == nil then
+                if job.Kind == "rebuild" then
+                    job.Target = false
+                    job.FoundedProgress = false
+                    job.WorkStartedTick = false
+                else
+                    FinishJob(domain, job, "target missing from snapshot", true)
+                    return
+                end
+            end
+        end
+    end
+
+    -- 3) completion checks
+    if job.Target and rec then
+        if job.Kind == "repair" then
+            if rec.Hp >= RepairHealthThreshold then
+                FinishJob(domain, job, "repaired", false)
+                return
+            end
+        else
+            if not rec.BeingBuilt then
+                Approval.RestoreQueue(domain, job, job.Target)
+                FinishJob(domain, job, "construction finished", false)
+                return
+            end
+
+            if job.WorkerCount == 0 and job.FoundedProgress ~= false
+                and rec.Progress > job.FoundedProgress + 0.001
+            then
+                JobsMetrics.ExternalTakeovers = JobsMetrics.ExternalTakeovers + 1
+                FinishJob(domain, job, "externally taken over", true)
+                return
+            end
+        end
+    end
+
+    -- 4) progress tracking and post-start escalation
+    local progressMetric = false
+    if job.Target and rec then
+        if job.Kind == "repair" then
+            progressMetric = rec.Hp
+        elseif rec.BeingBuilt then
+            progressMetric = rec.Progress
+        end
+    end
+
+    -- WorkStartedTick runs ONLY once every currently assigned worker has
+    -- actually begun repairing/building (never while driving to the target).
+    local allStarted = AllWorkersStartedJob(job)
+    if allStarted then
+        if job.WorkStartedTick == false then
+            job.WorkStartedTick = JobsTickCounter
+            job.LastProgressTick = JobsTickCounter
+            if progressMetric ~= false then
+                job.LastProgress = progressMetric
+            end
+        end
+    else
+        job.WorkStartedTick = false
+    end
+
+    if progressMetric ~= false then
+        local progressed = progressMetric > job.LastProgress + 0.0001
+        if progressed then
+            if job.Kind == "repair" and job.WorkerCount == 0
+                and job.LastProgress > 0
+            then
+                JobsMetrics.ExternalRepair = JobsMetrics.ExternalRepair + 1
+                if not job.ExternalLogged then
+                    job.ExternalLogged = true
+                    LOG(string.format(
+                        "Supreme Commander Domain E4: job %s progressed with no assigned worker (external repair)",
+                        job.Key
+                    ))
+                end
+            end
+            job.LastProgress = progressMetric
+            job.LastProgressTick = JobsTickCounter
+        end
+
+        local maxWorkers = GetMaxWorkersForJob(job)
+        local offerCap = GetDomainWorkerOfferCap(domain)
+        if allStarted
+            and job.WorkStartedTick ~= false
+            and job.WorkerCount > 0
+            and job.WorkerCount < maxWorkers
+            and domain.JobWorkersCount < offerCap
+        then
+            local shouldEscalate = false
+            local activeTicks = JobsTickCounter - job.WorkStartedTick
+            local stallTicks = JobsTickCounter - job.LastProgressTick
+
+            if job.Kind == "repair" then
+                -- Solo repair by default (1 engineer); allow at most +1 weak
+                -- assist (MaxWorkersPerRepairJob = 2) ONLY after actual repair
+                -- has stalled under fire/economy or dragged on for 30s with no
+                -- unstaffed rebuild waiting.
+                if not progressed and stallTicks >= RepairStallWindowScans then
+                    shouldEscalate = true
+                elseif activeTicks >= RepairSlowAssistWindowScans
+                    and not DomainHasRebuildNeedingWorkers(domain)
+                then
+                    shouldEscalate = true
+                end
+            elseif job.Anchor or not DomainHasRebuildNeedingWorkers(domain) then
+                -- Staff unworked rebuilds 1:1 first; once every buildable
+                -- rebuild has a worker (or for manual anchors), ramp +1 helper.
+                if not progressed and stallTicks >= RebuildStallWindowScans then
+                    shouldEscalate = true
+                elseif activeTicks >= RebuildAssistIntervalScans then
+                    shouldEscalate = true
+                end
+            end
+
+            if shouldEscalate then
+                job.LastProgressTick = JobsTickCounter
+                local ok = AssignJobWorker(domain, job)
+                if ok then
+                    JobsMetrics.Escalations = JobsMetrics.Escalations + 1
+                    LOG(string.format(
+                        "Supreme Commander Domain E4: job %s escalated to %d workers",
+                        job.Key,
+                        job.WorkerCount
+                    ))
+                end
+            end
+        end
+    end
+
+    -- 5) fill vacant primary slot / resume after a lost worker
+    if job.WorkerCount == 0 then
+        local resumed = job.EverWorked
+        local ok = AssignJobWorker(domain, job)
+        if ok and resumed then
+            JobsMetrics.Resumes = JobsMetrics.Resumes + 1
+            LOG(string.format(
+                "Supreme Commander Domain E4: job %s resumed with a new worker",
+                job.Key
+            ))
+        elseif not ok then
+            RotateBlockedRebuildToBacklog(domain, job)
+        end
+    end
+end
+
+FetchStructureList = function(owner)
+    local brains = ArmyBrains
+    if type(brains) ~= "table" then
+        return false
+    end
+
+    local brain = brains[owner]
+    if type(brain) ~= "table" or not IsEngineFunction(brain.GetListOfUnits) then
+        return false
+    end
+
+    local category = GetStructureCategory()
+    if not category then
+        return false
+    end
+
+    local ok, units = pcall(function()
+        return brain:GetListOfUnits(category, false)
+    end)
+    if not ok or type(units) ~= "table" then
+        return false
+    end
+
+    return units
+end
+
+local function CollectOwnerBuilderFocus(owner)
+    if Memo ~= false then
+        local cached = Memo.BuilderFocus[owner]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local info = {
+        FocusBuilder = {},
+        ActiveFocus = {},
+    }
+
+    local units = false
+    local brains = ArmyBrains
+    if type(brains) == "table" and type(brains[owner]) == "table"
+        and IsEngineFunction(brains[owner].GetListOfUnits)
+        and categories and categories.ENGINEER
+    then
+        local ok, list = pcall(function()
+            return brains[owner]:GetListOfUnits(categories.ENGINEER, false)
+        end)
+        if ok and type(list) == "table" then
+            units = list
+        end
+    end
+    if not units then
+        units = CollectAutoRecruitUnits(owner)
+    end
+    if type(units) ~= "table" then
+        return info
+    end
+
+    for _, eng in pairs(units) do
+        local aliveOk, alive = pcall(function()
+            return IsEntity(eng) and not eng.Dead and eng.Army == owner
+        end)
+        if aliveOk and alive and IsEngineFunction(eng.GetFocusUnit) then
+            local focusOk, focus = pcall(function()
+                return eng:GetFocusUnit()
+            end)
+            if focusOk and focus ~= nil and focus ~= false then
+                if info.FocusBuilder[focus] == nil then
+                    info.FocusBuilder[focus] = eng
+                end
+                local paused = false
+                if IsEngineFunction(eng.IsPaused) then
+                    local pauseOk, isPaused = pcall(function()
+                        return eng:IsPaused()
+                    end)
+                    paused = pauseOk and isPaused == true
+                end
+                if not paused and JobByUnit[eng] == nil then
+                    info.ActiveFocus[focus] = true
+                end
+            end
+        end
+    end
+
+    if Memo ~= false then
+        Memo.BuilderFocus[owner] = info
+    end
+
+    return info
+end
+
+local function HasActiveExternalRepairer(unit)
+    if type(unit) ~= "table" and type(unit) ~= "userdata" then
+        return false
+    end
+    local ok, hasLive = pcall(function()
+        if type(unit.Repairers) ~= "table" then
+            return false
+        end
+        for _, eng in pairs(unit.Repairers) do
+            if IsEntity(eng) and not eng.Dead and JobByUnit[eng] == nil then
+                local paused = IsEngineFunction(eng.IsPaused) and eng:IsPaused()
+                if not paused then
+                    return true
+                end
+            end
+        end
+        return false
+    end)
+    return ok and hasLive == true
+end
+
+local function IsUnitConfirmedDead(unit)
+    if unit == nil or unit == false then
+        return false
+    end
+
+    local ok, dead = pcall(function()
+        if not IsEntity(unit) or unit.Dead then
+            return true
+        end
+        if IsEngineFunction(unit.BeenDestroyed) and unit:BeenDestroyed() then
+            return true
+        end
+        return false
+    end)
+    if not ok then
+        return false
+    end
+    return dead == true
+end
+
+-- `jobTargets` is an optional unit -> true set built once per domain scan; the
+-- per-structure question "is this structure somebody's job target?" otherwise
+-- costs one loop over every job of the domain.
+local function IsTargetOfAnyJob(domain, unit, jobTargets)
+    if jobTargets ~= nil then
+        return jobTargets[unit] == true
+    end
+
+    for _, job in pairs(DomainJobs(domain)) do
+        if job.Target == unit then
+            return true
+        end
+    end
+    return false
+end
+
+local function BlueprintIdsMatchForRebuild(unitBp, expectedBp)
+    if not unitBp or not expectedBp then
+        return true
+    end
+    if unitBp == expectedBp or string.lower(unitBp) == string.lower(expectedBp) then
+        return true
+    end
+    return BlueprintUpgradesFrom(unitBp, expectedBp)
+        or BlueprintUpgradesFrom(expectedBp, unitBp)
+end
+
+local function BlueprintMatchesRebuildJob(unitBp, job)
+    if not unitBp then
+        return true
+    end
+    if job.OrderedBlueprintId and BlueprintIdsMatchForRebuild(unitBp, job.OrderedBlueprintId) then
+        return true
+    end
+    if job.BlueprintId and BlueprintIdsMatchForRebuild(unitBp, job.BlueprintId) then
+        return true
+    end
+    return (not job.OrderedBlueprintId) and (not job.BlueprintId)
+end
+
+local function FindUnattachedRebuildForStructure(domain, unit, rec, jobTargets)
+    if IsTargetOfAnyJob(domain, unit, jobTargets) then
+        return false
+    end
+
+    local prevRec = domain.Structures[unit]
+    if not rec.BeingBuilt then
+        -- Pre-existing completed structures (such as intact 1x1 neighbour
+        -- walls 1.0 m away) were already standing on the previous scan and
+        -- must NEVER auto-complete an adjacent wall's rebuild job.
+        if prevRec ~= nil and not prevRec.BeingBuilt then
+            return false
+        end
+    elseif domain.IgnoredStructures[unit] ~= nil then
+        return false
+    end
+
+    local jobs = DomainJobs(domain)
+    local exact = jobs["rebuild:" .. PositionKey(rec.Pos)]
+    if exact and exact.Kind == "rebuild" and exact.Target == false
+        and BlueprintMatchesRebuildJob(rec.Bp, exact)
+        and DistanceSquared2D(exact.Pos, rec.Pos) <= RebuildExactCellSnapSq
+    then
+        return exact
+    end
+
+    local best = false
+    local bestDist = RebuildDowngradeSnapSq + 0.01
+    for _, job in pairs(jobs) do
+        if job.Kind == "rebuild" and job.Target == false
+            and BlueprintMatchesRebuildJob(rec.Bp, job)
+        then
+            local maxSnapSq = RebuildExactCellSnapSq
+            if job.OrderedBlueprintId and job.BlueprintId
+                and job.OrderedBlueprintId ~= job.BlueprintId
+            then
+                maxSnapSq = RebuildDowngradeSnapSq
+            end
+            local dist = DistanceSquared2D(job.Pos, rec.Pos)
+            if dist <= maxSnapSq and dist < bestDist then
+                best = job
+                bestDist = dist
+            end
+        end
+    end
+
+    return best
+end
+
+-- E4: rebuild jobs are per domain, but one cell can sit inside two overlapping
+-- domains of the same army (the stress test drew overlapping rectangles). Both
+-- domains then ordered their own foundation on the same cell and the two
+-- buildings finished inside each other. A rebuilt cell therefore belongs to
+-- exactly one domain of the owner: every rebuild job and every queued entry
+-- claims its cell for the whole pass, and the claim is rebuilt per pass.
+function ScanMemory.RebuildClaims(owner)
+    if Memo ~= false then
+        local cached = Memo.RebuildClaims
+        if cached ~= nil and cached.Owner == owner then
+            return cached.Cells
+        end
+    end
+
+    local cells = {}
+    for _, other in pairs(Domains) do
+        if other.Owner == owner then
+            for _, job in pairs(DomainJobs(other)) do
+                if job.Kind == "rebuild" then
+                    cells[PositionKey(job.Pos)] = other.Id
+                end
+            end
+            local pending = DomainPendingRebuilds(other)
+            for index = 1, table.getn(pending) do
+                cells[PositionKey(pending[index].Pos)] = other.Id
+            end
+        end
+    end
+
+    if Memo ~= false then
+        Memo.RebuildClaims = { Owner = owner, Cells = cells }
+    end
+    return cells
+end
+
+local function DrainPendingRebuilds(domain, seenCompletedByKey)
+    local pending = DomainPendingRebuilds(domain)
+    if table.getn(pending) == 0 then
+        return
+    end
+
+    -- v33: a cold domain keeps its queue as it is; the entries are promoted when
+    -- the domain goes hot or an engineer is assigned to it.
+    if not CanWorkDomain(domain) then
+        return
+    end
+
+    local claims = ScanMemory.RebuildClaims(domain.Owner)
+    local remaining = {}
+    for index = 1, table.getn(pending) do
+        local item = pending[index]
+        local posKey = PositionKey(item.Pos)
+        local jobs = DomainJobs(domain)
+        local claimedBy = claims[posKey]
+        if (seenCompletedByKey and seenCompletedByKey[posKey] ~= nil)
+            or jobs[item.Key] ~= nil
+            or Approval.CheckPosition(item.Pos)
+            or (claimedBy ~= nil and claimedBy ~= domain.Id)
+        then
+            -- Already rebuilt, already promoted, or demolished on purpose by the
+            -- owner (the entry is dropped, not kept for later).
+        else
+            local created = CreateJob(
+                domain,
+                item.Key,
+                "rebuild",
+                item.Pos,
+                item.BlueprintId,
+                false,
+                false
+            )
+            if created then
+                if item.AlreadyCounted and JobsMetrics.RebuildCreated > 0 then
+                    JobsMetrics.RebuildCreated = JobsMetrics.RebuildCreated - 1
+                end
+                if created.CreatedTick == JobsTickCounter then
+                    RecordModBuild(domain, item.Pos, item.BlueprintId)
+                end
+            else
+                table.insert(remaining, item)
+            end
+        end
+    end
+
+    domain.PendingRebuilds = remaining
+end
+
+--- Auto-recruited engineers are the domain's own request, so a cold domain lets
+--- them go: only engineers the player pinned stay. They are hired again the
+--- moment the domain is switched hot.
+local function ReleaseAutoMembers(domain)
+    local members = {}
+    for unit in pairs(domain.Members) do
+        if domain.ExplicitMembers[unit] ~= true then
+            table.insert(members, unit)
+        end
+    end
+
+    for index = 1, table.getn(members) do
+        local unit = members[index]
+        domain.Members[unit] = nil
+        domain.AutoExcluded[unit] = nil
+        if EngineerDomainByUnit[unit] == domain.Id then
+            EngineerDomainByUnit[unit] = nil
+        end
+        CancelOwnedMove(domain.Id, unit)
+    end
+
+    return table.getn(members)
+end
+
+--- "All rebuild requests are interrupted, not deleted": every rebuild job is
+--- turned back into a queued entry on its own cell, everything else is closed,
+--- and the workers are released.
+local function SuspendDomainJobs(domain)
+    local jobs = DomainJobs(domain)
+    local keys = {}
+    for key in pairs(jobs) do
+        table.insert(keys, key)
+    end
+
+    local queued = 0
+    for index = 1, table.getn(keys) do
+        local job = jobs[keys[index]]
+        if job then
+            local key, pos, bpId, kind = job.Key, job.Pos, job.BlueprintId, job.Kind
+            FinishJob(domain, job, "domain cold", true)
+            if kind == "rebuild" and bpId then
+                if EnqueuePendingRebuild(domain, key, pos, bpId) then
+                    queued = queued + 1
+                end
+            end
+        end
+    end
+
+    return queued
+end
+
+--- Switches a domain between cold and hot. Returns true when anything changed.
+function SetDomainActivity(domain, active)
+    if type(domain) ~= "table" then
+        return false
+    end
+
+    local hot = active and true or false
+    if (domain.Active == true) == hot then
+        return false
+    end
+
+    domain.Active = hot
+    local queued, released = 0, 0
+    if not hot then
+        queued = SuspendDomainJobs(domain)
+        released = ReleaseAutoMembers(domain)
+    end
+
+    JobsDirty = true
+    PublishUpsert(domain)
+    if queued > 0 or released > 0 then
+        PublishStaff(domain)
+    end
+
+    LOG(string.format(
+        "Supreme Commander Domain E4: domain %d is now %s (%d rebuild requests postponed, %d auto engineers released)",
+        domain.Id,
+        hot and "hot" or "cold",
+        queued,
+        released
+    ))
+
+    return true
+end
+
+--- "Change Activity" click: the domain under the cursor flips its activity.
+function ToggleDomainActivityAt(data)
+    local owner = GetRequestingArmy()
+    if not owner then
+        return false
+    end
+
+    local position = ReadPosition(data)
+    if not position then
+        LOG(string.format("Supreme Commander Domain E4: rejected invalid activity click from army %d", owner))
+        return false
+    end
+
+    local domain = FindContainingDomain(owner, position)
+    if not domain then
+        LOG(string.format("Supreme Commander Domain E4: no owned domain at activity click for army %d", owner))
+        return false
+    end
+
+    return SetDomainActivity(domain, domain.Active ~= true)
+end
+
+local function UpdateDomainRebuildDrought(domain, seenCompletedByKey)
+    -- If any non-adopted rebuild job has just finished construction on this
+    -- scan, reset the 1-minute drought clock before evaluating escalation.
+    for _, job in pairs(DomainJobs(domain)) do
+        if job.Kind == "rebuild" and not job.AdoptedUnfinished
+            and IsRebuildJobCompletingNow(domain, job)
+        then
+            domain.RebuildDroughtStartTick = JobsTickCounter
+        end
+    end
+
+    local prevCap = GetDomainWorkerOfferCap(domain)
+    local unrebuilt = CountUnrebuiltStructures(domain)
+
+    if unrebuilt <= 0 then
+        domain.RebuildDroughtStartTick = false
+        domain.RebuildDroughtBonus = 0
+    else
+        if not domain.RebuildDroughtStartTick then
+            domain.RebuildDroughtStartTick = JobsTickCounter
+        elseif JobsTickCounter - domain.RebuildDroughtStartTick >= RebuildDroughtThresholdScans then
+            domain.RebuildDroughtBonus = (domain.RebuildDroughtBonus or 0) + 1
+        end
+
+        local maxExtra = math.max(
+            0,
+            math.min(unrebuilt, MaxDynamicJobWorkerCap) - JobWorkerCap
+        )
+        if (domain.RebuildDroughtBonus or 0) > maxExtra then
+            domain.RebuildDroughtBonus = maxExtra
+        end
+    end
+
+    local newCap = GetDomainWorkerOfferCap(domain)
+    if newCap ~= prevCap then
+        JobsDirty = true
+        if newCap > prevCap then
+            JobsMetrics.DroughtCapRaises = JobsMetrics.DroughtCapRaises + 1
+            DrainPendingRebuilds(domain, seenCompletedByKey)
+        end
+    end
+
+    if newCap ~= (domain.LastLoggedWorkerCap or JobWorkerCap) then
+        domain.LastLoggedWorkerCap = newCap
+        LOG(string.format(
+            "Supreme Commander Domain E4: domain %d worker offer cap set to %d (unrebuilt %d)",
+            domain.Id,
+            newCap,
+            unrebuilt
+        ))
+    end
+end
+
+-- Structures never move, so a position read is cached for the lifetime of the
+-- unit (weak keys) instead of being re-read on every scan of every domain.
+local StructurePositionCache = setmetatable({}, { __mode = "k" })
+
+local function ReadStructurePosition(unit)
+    local cached = StructurePositionCache[unit]
+    if cached ~= nil then
+        return cached
+    end
+
+    local posRead, pos = pcall(function()
+        return unit:GetPosition()
+    end)
+    if posRead and type(pos) == "table"
+        and IsFiniteNumber(pos[1]) and IsFiniteNumber(pos[3])
+    then
+        local record = { pos[1], pos[2], pos[3] }
+        StructurePositionCache[unit] = record
+        return record
+    end
+
+    StructurePositionCache[unit] = false
+    return false
+end
+
+-- Reads the engine state of one structure exactly once per scan pass. Every
+-- domain that contains this structure reuses this record, so a structure that
+-- sits in overlapping domains is never read twice in the same pass.
+ReadStructureSnapshot = function(unit, knownPosition)
+    local passSnapshot = Memo ~= false and Memo.Snapshot or false
+    if passSnapshot ~= false then
+        local cached = passSnapshot[unit]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local position = knownPosition or ReadStructurePosition(unit)
+    if not position then
+        return false
+    end
+
+    local snapshot = {
+        Pos = position,
+        Bp = false,
+        Hp = 1,
+        BeingBuilt = false,
+        Progress = 0,
+        OriginalBuilder = false,
+        IsFactory = false,
+        EntityId = false,
+    }
+
+    local idRead, entityId = pcall(function()
+        return unit.EntityId
+    end)
+    if idRead and type(entityId) == "number" then
+        snapshot.EntityId = entityId
+    end
+
+    local bpRead, blueprint = pcall(function()
+        return unit:GetBlueprint()
+    end)
+    if bpRead and type(blueprint) == "table" then
+        snapshot.Bp = blueprint.BlueprintId or false
+        snapshot.IsFactory = BlueprintIsFactory(blueprint)
+    end
+
+    local healthRead, health, maxHealth = pcall(function()
+        return unit:GetHealth(), unit:GetMaxHealth()
+    end)
+    if healthRead and type(health) == "number"
+        and type(maxHealth) == "number" and maxHealth > 0
+    then
+        snapshot.Hp = health / maxHealth
+    end
+
+    local builtRead, beingBuilt = pcall(function()
+        return unit:IsBeingBuilt()
+    end)
+    if builtRead then
+        snapshot.BeingBuilt = beingBuilt and true or false
+    end
+
+    if snapshot.BeingBuilt then
+        local progressRead, progress = pcall(function()
+            return unit:GetWorkProgress()
+        end)
+        if progressRead and type(progress) == "number" then
+            snapshot.Progress = progress
+        end
+    end
+
+    local builderRead, nativeBuilder = pcall(function()
+        return unit.originalBuilder or unit.InitialBuilder or false
+    end)
+    if builderRead and nativeBuilder then
+        snapshot.OriginalBuilder = nativeBuilder
+    end
+
+    if passSnapshot ~= false then
+        passSnapshot[unit] = snapshot
+    end
+
+    return snapshot
+end
+
+-- One enumeration per owner per pass, reused by every domain of that owner and
+-- by the builder-focus scan. Returns false when the engine enumeration is
+-- unavailable so callers keep their previous snapshot instead of rebuilding
+-- the whole base.
+CollectOwnerStructures = function(owner)
+    if Memo ~= false then
+        local cached = Memo.StructuresByOwner[owner]
+        if cached ~= nil then
+            return cached
+        end
+    end
+
+    local list = FetchStructureList(owner)
+    if list == false or list == nil then
+        return false
+    end
+
+    local structures = {}
+    for _, unit in pairs(list) do
+        if IsEntity(unit) and not unit.Dead then
+            local position = ReadStructurePosition(unit)
+            if position then
+                table.insert(structures, { Unit = unit, Pos = position })
+            end
+        end
+    end
+
+    if Memo ~= false then
+        Memo.StructuresByOwner[owner] = structures
+    end
+
+    return structures
+end
+
+-- Cheap pre-filter per domain: structures outside the axis-aligned bounds can
+-- never be inside the polygon, so the expensive per-structure record (health,
+-- construction state, progress) is only built for structures that actually
+-- belong to this domain. Cost per domain is therefore a handful of float
+-- compares per structure plus one engine read per structure per pass.
+local function CollectDomainStructureCandidates(domain, structures)
+    local candidates = {}
+    if structures == false then
+        return false
+    end
+
+    local bounds = domain.Bounds
+    local total = table.getn(structures)
+    for index = 1, total do
+        local entry = structures[index]
+        local pos = entry.Pos
+        if IsInsideBounds(domain, pos, DomainEdgeMargin) then
+            local snapshot = ReadStructureSnapshot(entry.Unit, pos)
+            if snapshot then
+                table.insert(candidates, { Unit = entry.Unit, Snap = snapshot })
+            end
+        end
+    end
+
+    return candidates
+end
+
+local function ScanStructuresForDomain(domain, candidates, builderFocus)
+    -- Enumeration unavailable this tick: keep the previous snapshot. Diffing
+    -- against an empty world would spawn mass rebuild jobs.
+    if candidates == false or candidates == nil then
+        return false
+    end
+
+    local seen = {}
+    local seenCompletedByKey = {}
+    local seenBuildingByKey = {}
+    local count = 0
+
+    -- Lazily rebuilt unit -> true map of every job target in this domain; it is
+    -- invalidated whenever a job is created, attached or finished below.
+    local jobTargets = false
+    local function CurrentJobTargets()
+        if jobTargets == false then
+            jobTargets = {}
+            local jobs = DomainJobs(domain)
+            for _, job in pairs(jobs) do
+                if job.Target then
+                    jobTargets[job.Target] = true
+                end
+            end
+        end
+        return jobTargets
+    end
+
+    for index = 1, table.getn(candidates) do
+        local entry = candidates[index]
+        local unit = entry.Unit
+        local snapshot = entry.Snap
+        if snapshot and IsEntity(unit) and not unit.Dead then
+            local pos = snapshot.Pos
+            if IsFiniteNumber(pos[1]) and IsFiniteNumber(pos[3])
+                and IsInsideBounds(domain, pos, DomainEdgeMargin)
+            then
+                local rec = {
+                    -- Kept so the vanished-structure pass can still ask the unit
+                    -- itself for engine truth (SelfDestructThread).
+                    Unit = unit,
+                    Pos = { pos[1], pos[2], pos[3] },
+                    Bp = snapshot.Bp,
+                    Hp = snapshot.Hp,
+                    BeingBuilt = snapshot.BeingBuilt,
+                    Progress = snapshot.Progress,
+                    IsFactory = snapshot.IsFactory and true or false,
+                    EntityId = snapshot.EntityId,
+                    InitialBuilder = false,
+                    AbandonedSinceTick = false,
+                    AbandonedProgress = 0,
+                }
+
+                Approval.EnsureReclaimVeto(unit)
+                Approval.Validate(unit)
+                -- Another structure standing here means the owner rebuilt the
+                -- cell: the demolition record has done its job.
+                Approval.ClearPosition(rec.Pos, rec.EntityId)
+                Approval.CaptureQueue(domain, unit, rec)
+
+                seen[unit] = rec
+                local pKey = PositionKey(rec.Pos)
+                if not rec.BeingBuilt then
+                    ScanMemory.MarkCompleted(domain, pKey)
+                end
+                if rec.BeingBuilt then
+                    seenBuildingByKey[pKey] = { Unit = unit, Rec = rec }
+                else
+                    seenCompletedByKey[pKey] = { Unit = unit, Rec = rec }
+                end
+                count = count + 1
+            end
+        end
+    end
+    JobsMetrics.StructuresSeen = JobsMetrics.StructuresSeen + count
+
+    -- 0) Close repair/assist jobs whose target perished before allocating new
+    --    rebuild jobs so freed slots and workers are immediately available on
+    --    this same tick.
+    local staleJobs = {}
+    for _, job in pairs(DomainJobs(domain)) do
+        if job.Kind ~= "rebuild" and job.Target then
+            local aliveRead, alive = pcall(function()
+                return IsEntity(job.Target) and not job.Target.Dead
+            end)
+            if not aliveRead or not alive or seen[job.Target] == nil then
+                table.insert(staleJobs, job)
+            end
+        end
+    end
+    for index = 1, table.getn(staleJobs) do
+        FinishJob(domain, staleJobs[index], "target lost", true)
+        jobTargets = false
+    end
+
+    -- 1) REBUILD FIRST: structures that vanished from the snapshot take slot
+    --    priority ahead of repairs, suppress peaceful in-place upgrades, and
+    --    spill overflow into PendingRebuilds so nothing is lost on spikes.
+    local vanishedList = {}
+    for unit, rec in pairs(domain.Structures) do
+        if seen[unit] == nil and rec.Bp then
+            local vanishedKey = PositionKey(rec.Pos)
+            local knownBuild = (ModBuildJournal[vanishedKey] ~= nil)
+            if (not rec.BeingBuilt)
+                or ScanMemory.WasCompleted(domain, vanishedKey)
+                or knownBuild
+            then
+                table.insert(vanishedList, rec)
+            else
+                -- First seen under construction, never finished at this cell and
+                -- never built by this domain: the owner cancelled the build or an
+                -- enemy killed unfinished work, so it is not resurrected. Say so
+                -- once (bounded) instead of failing silently.
+                JobsMetrics.UnfinishedVanished = (JobsMetrics.UnfinishedVanished or 0) + 1
+                ScanMemory.ExplainUnfinished(domain, rec, vanishedKey)
+            end
+        end
+    end
+    table.sort(vanishedList, function(a, b)
+        if a.Pos[1] ~= b.Pos[1] then
+            return a.Pos[1] < b.Pos[1]
+        end
+        if a.Pos[3] ~= b.Pos[3] then
+            return a.Pos[3] < b.Pos[3]
+        end
+        return tostring(a.Bp) < tostring(b.Bp)
+    end)
+
+    local claims = ScanMemory.RebuildClaims(domain.Owner)
+    for index = 1, table.getn(vanishedList) do
+        local rec = vanishedList[index]
+        local position = rec.Pos
+        local pKey = PositionKey(position)
+        local completedAtSpot = seenCompletedByKey[pKey]
+        local buildingAtSpot = seenBuildingByKey[pKey]
+        local peacefulUpgrade = (completedAtSpot ~= nil)
+            or (buildingAtSpot ~= nil
+                and buildingAtSpot.Rec.Bp
+                and BlueprintUpgradesFrom(buildingAtSpot.Rec.Bp, rec.Bp))
+
+        -- Three independent sources, so a broken callback cannot resurrect a
+        -- building the owner destroyed on purpose: the intent recorded when the
+        -- click happened, the same intent keyed by cell, and the engine's own
+        -- self-destruct countdown flag left on the vanished unit.
+        local demolitionReason = Approval.Consume(rec.EntityId)
+        local demolitionSource = "intent"
+        if not demolitionReason then
+            demolitionReason = Approval.CheckPosition(position)
+            demolitionSource = "cell"
+        end
+        if not demolitionReason and not Approval.WasCancelled(rec.EntityId)
+            and ScanMemory.IsSelfDestructing(rec.Unit)
+        then
+            demolitionReason = "self-destruct"
+            demolitionSource = "thread"
+            Approval.RecordPosition(position, "self-destruct", rec.EntityId)
+        end
+
+        if demolitionReason then
+            -- E5 hard rule: the owner destroyed this structure on purpose
+            -- (Ctrl+K countdown completed, or its own army reclaimed the live
+            -- building). It is not an accident, so it must not come back - and
+            -- neither must a queued rebuild for this cell.
+            ForgetModBuild(position)
+            Approval.ForgetQueue(position)
+            local droppedPending = ScanMemory.DropPendingRebuild(domain, position)
+            local closedJobs = ScanMemory.CloseRebuildAt(domain, pKey)
+            JobsMetrics.OwnerDemolitions = JobsMetrics.OwnerDemolitions + 1
+            if demolitionReason == "owner reclaim" then
+                JobsMetrics.OwnerDemolitionsReclaim = JobsMetrics.OwnerDemolitionsReclaim + 1
+            else
+                JobsMetrics.OwnerDemolitionsSelfDestruct = JobsMetrics.OwnerDemolitionsSelfDestruct + 1
+            end
+            if Approval.Logs < Approval.LogLimit then
+                Approval.Logs = Approval.Logs + 1
+                LOG(string.format(
+                    "Supreme Commander Domain E5: rebuild suppressed for owner-demolished %s at (%.1f, %.1f) in domain %d (%s, source %s, dropped %d queued, closed %d jobs)",
+                    tostring(rec.Bp or "structure"),
+                    position[1],
+                    position[3],
+                    domain.Id,
+                    tostring(demolitionReason),
+                    tostring(demolitionSource),
+                    droppedPending,
+                    closedJobs
+                ))
+            end
+        elseif not peacefulUpgrade then
+            local rebuildKey = "rebuild:" .. pKey
+            -- Another domain of the same army may already own this cell. Two
+            -- foundations on one cell finish inside each other, so only the
+            -- first domain builds it.
+            local claimedBy = claims[pKey]
+            if claimedBy ~= nil and claimedBy ~= domain.Id then
+                ScanMemory.NoteCrossDomainSkip(domain, rec, position, claimedBy)
+            else
+                -- v33: a cold domain without a manually assigned engineer does
+                -- not act - the request is only queued and waits there.
+                local job = false
+                if CanWorkDomain(domain) then
+                    job = CreateJob(
+                        domain,
+                        rebuildKey,
+                        "rebuild",
+                        position,
+                        rec.Bp,
+                        false,
+                        false
+                    )
+                end
+                if job then
+                    claims[pKey] = domain.Id
+                    if job.CreatedTick == JobsTickCounter then
+                        RecordModBuild(domain, position, rec.Bp)
+                    end
+                elseif EnqueuePendingRebuild(domain, rebuildKey, position, rec.Bp) then
+                    claims[pKey] = domain.Id
+                end
+            end
+        end
+    end
+
+    DrainPendingRebuilds(domain, seenCompletedByKey)
+
+    -- 2a) Fast rebuilds (e.g. T1 wall segments built by a T3 engineer in <1s)
+    --     can go from ordered -> completed between two 5s scans without ever
+    --     appearing as BeingBuilt: attach ONLY brand-new matching structures
+    --     on the exact cell so intact neighbour walls never steal rebuilds.
+    for unit, rec in pairs(seen) do
+        if not rec.BeingBuilt then
+            local fastRebuild = FindUnattachedRebuildForStructure(
+                domain,
+                unit,
+                rec,
+                CurrentJobTargets()
+            )
+            if fastRebuild and fastRebuild.Target == false
+                and JobsTickCounter > fastRebuild.CreatedTick
+            then
+                fastRebuild.Target = unit
+                jobTargets = false
+            end
+        end
+    end
+
+    -- 2b) Structures currently under construction: attach rebuild foundations,
+    --     classify via the architect-of-change journal, or adopt an owner
+    --     unfinished structure ONLY when its initial builder died AND
+    --     construction did not continue for 15 seconds (3 scans).
+    for unit, rec in pairs(seen) do
+        if rec.BeingBuilt then
+            local prevRec = domain.Structures[unit]
+            local key = PositionKey(rec.Pos)
+            local entry = ModBuildJournal[key]
+            local jobs = DomainJobs(domain)
+            local matchedRebuild = FindUnattachedRebuildForStructure(
+                domain,
+                unit,
+                rec,
+                CurrentJobTargets()
+            )
+
+            if IsTargetOfAnyJob(domain, unit, CurrentJobTargets()) then
+                -- Already attached to an active rebuild or assist job.
+            elseif matchedRebuild ~= false and matchedRebuild ~= nil then
+                if matchedRebuild.Target == false then
+                    matchedRebuild.Target = unit
+                    matchedRebuild.FoundedProgress = rec.Progress
+                    jobTargets = false
+                end
+                if entry ~= nil and entry.DomainId == domain.Id and entry.State ~= "foundation" then
+                    entry.State = "foundation"
+                end
+            elseif entry ~= nil and entry.DomainId == domain.Id
+                and domain.IgnoredStructures[unit] == nil
+                and BlueprintIdsMatchForRebuild(rec.Bp, entry.BlueprintId)
+            then
+                local job = CreateJob(
+                    domain,
+                    "rebuild:" .. key,
+                    "rebuild",
+                    rec.Pos,
+                    rec.Bp or entry.BlueprintId,
+                    unit,
+                    false
+                )
+                if job then
+                    jobTargets = false
+                end
+                if job and job.Target == false then
+                    job.Target = unit
+                    job.FoundedProgress = rec.Progress
+                    jobTargets = false
+                end
+                if entry.State ~= "foundation" then
+                    entry.State = "foundation"
+                end
+            elseif jobs["assist:" .. tostring(unit.EntityId or PositionKey(rec.Pos))] ~= nil then
+                -- Manual anchor job already owns this structure.
+            else
+                if domain.IgnoredStructures[unit] == nil then
+                    -- Architect is the player/AI: remember the skip once.
+                    domain.IgnoredStructures[unit] = true
+                    JobsMetrics.ArchitectSkipped = JobsMetrics.ArchitectSkipped + 1
+                    JobsDirty = true
+                    LOG(string.format(
+                        "Supreme Commander Domain E4: ignoring externally started construction at (%.1f, %.1f)",
+                        rec.Pos[1],
+                        rec.Pos[3]
+                    ))
+                end
+
+                local ownerOk = (unit.Army == nil) or (unit.Army == domain.Owner)
+                if ownerOk then
+                    local unitSnapshot = ReadStructureSnapshot(unit)
+                    local nativeBuilder = (unitSnapshot and unitSnapshot.OriginalBuilder) or false
+
+                    local initialBuilder = nativeBuilder
+                        or (prevRec and prevRec.InitialBuilder)
+                        or (builderFocus and builderFocus.FocusBuilder[unit])
+                        or false
+                    rec.InitialBuilder = initialBuilder
+
+                    if IsUnitConfirmedDead(initialBuilder) then
+                        local activeExternal = (builderFocus and builderFocus.ActiveFocus[unit] == true)
+                            or HasActiveExternalRepairer(unit)
+                        if activeExternal then
+                            rec.AbandonedSinceTick = false
+                            rec.AbandonedProgress = rec.Progress
+                        elseif prevRec == nil or not prevRec.AbandonedSinceTick then
+                            rec.AbandonedSinceTick = JobsTickCounter
+                            rec.AbandonedProgress = rec.Progress
+                        elseif rec.Progress > (prevRec.AbandonedProgress or 0) + 0.0005 then
+                            -- Another engineer briefly continued building:
+                            -- restart the 15-second post-stall countdown.
+                            rec.AbandonedSinceTick = JobsTickCounter
+                            rec.AbandonedProgress = rec.Progress
+                        else
+                            rec.AbandonedSinceTick = prevRec.AbandonedSinceTick
+                            rec.AbandonedProgress = prevRec.AbandonedProgress or rec.Progress
+                            if JobsTickCounter - rec.AbandonedSinceTick >= AbandonedBuildWaitScans then
+                                local adoptKey = "rebuild:" .. key
+                                local adopted = CreateJob(
+                                    domain,
+                                    adoptKey,
+                                    "rebuild",
+                                    rec.Pos,
+                                    rec.Bp,
+                                    unit,
+                                    false
+                                )
+                                if adopted then
+                                    adopted.Target = unit
+                                    jobTargets = false
+                                    adopted.FoundedProgress = rec.Progress
+                                    adopted.AdoptedUnfinished = true
+                                    domain.IgnoredStructures[unit] = nil
+                                    rec.AbandonedSinceTick = false
+                                    JobsMetrics.AbandonedAdopted = JobsMetrics.AbandonedAdopted + 1
+                                    LOG(string.format(
+                                        "Supreme Commander Domain E4: adopted abandoned owner structure %s at (%.1f, %.1f) (initial builder died, stalled 15s)",
+                                        adoptKey,
+                                        rec.Pos[1],
+                                        rec.Pos[3]
+                                    ))
+                                end
+                            end
+                        end
+                    else
+                        rec.AbandonedSinceTick = false
+                        rec.AbandonedProgress = rec.Progress
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3) REPAIR SECOND: damaged completed structures fill remaining slots
+    --    (most heavily damaged first, deterministic coordinates on ties).
+    local damagedList = {}
+    for unit, rec in pairs(seen) do
+        if not rec.BeingBuilt and rec.Hp < RepairHealthThreshold then
+            table.insert(damagedList, { Unit = unit, Rec = rec })
+        end
+    end
+    table.sort(damagedList, function(a, b)
+        if a.Rec.Hp ~= b.Rec.Hp then
+            return a.Rec.Hp < b.Rec.Hp
+        end
+        if a.Rec.Pos[1] ~= b.Rec.Pos[1] then
+            return a.Rec.Pos[1] < b.Rec.Pos[1]
+        end
+        if a.Rec.Pos[3] ~= b.Rec.Pos[3] then
+            return a.Rec.Pos[3] < b.Rec.Pos[3]
+        end
+        return (a.Unit.EntityId or 0) < (b.Unit.EntityId or 0)
+    end)
+    for index = 1, table.getn(damagedList) do
+        local entry = damagedList[index]
+        local unit = entry.Unit
+        local rec = entry.Rec
+        -- v33: a cold domain does not order repairs either; the damage stays in
+        -- the structure snapshot and the job appears as soon as it is hot.
+        if CanWorkDomain(domain) then
+            CreateJob(
+                domain,
+                "repair:" .. tostring(unit.EntityId or PositionKey(rec.Pos)),
+                "repair",
+                rec.Pos,
+                rec.Bp,
+                unit,
+                false
+            )
+        end
+    end
+
+    -- prune bookkeeping for units that left the snapshot
+    for unit in pairs(domain.IgnoredStructures) do
+        if seen[unit] == nil then
+            domain.IgnoredStructures[unit] = nil
+        end
+    end
+
+    domain.Structures = seen
+    return seenCompletedByKey
+end
+
+local function ProcessPendingHomeMoves()
+    if table.getn(PendingHomeMoves) == 0 then
+        return
+    end
+
+    local remaining = {}
+    for _, entry in pairs(PendingHomeMoves) do
+        local unit = entry.Unit
+        local aliveRead, alive = pcall(function()
+            return IsEntity(unit) and not unit.Dead
+        end)
+        local domain = Domains[entry.DomainId]
+
+        if aliveRead and alive and domain then
+            local center = GetDomainCenter(domain)
+            if center then
+                local issued, reason = TryIssueDomainMove(domain, unit, center)
+                if issued or reason == "unit is already at the selected point" then
+                    JobsMetrics.HomeMoves = JobsMetrics.HomeMoves + 1
+                else
+                    entry.Attempts = entry.Attempts + 1
+                    if entry.Attempts < 10 then
+                        table.insert(remaining, entry)
+                    end
+                end
+            end
+        end
+    end
+
+    PendingHomeMoves = remaining
+end
+
+local function BuildJobsSnapshot()
+    local snapshot = { Metrics = {}, Domains = {} }
+    for key, value in pairs(JobsMetrics) do
+        snapshot.Metrics[key] = value
+    end
+    snapshot.Metrics.Rejects = JobsMetrics.RejectNotIdle + JobsMetrics.RejectQueue
+        + JobsMetrics.RejectAi + JobsMetrics.RejectProtected
+        + JobsMetrics.RejectCapability + JobsMetrics.RejectNoPath
+        + JobsMetrics.RejectOther
+
+    for id, domain in pairs(Domains) do
+        local jobs = {}
+        for key, job in pairs(DomainJobs(domain)) do
+            table.insert(jobs, {
+                Key = key,
+                Kind = job.Kind,
+                Workers = job.WorkerCount,
+                Anchor = job.Anchor,
+                HasTarget = job.Target and true or false,
+                AdoptedUnfinished = job.AdoptedUnfinished and true or false,
+                Pos = { job.Pos[1], job.Pos[2], job.Pos[3] },
+            })
+        end
+        snapshot.Domains[tostring(id)] = {
+            Id = id,
+            JobWorkers = domain.JobWorkersCount,
+            JobWorkerCap = GetDomainWorkerOfferCap(domain),
+            UnrebuiltStructures = CountUnrebuiltStructures(domain),
+            PendingRebuilds = table.getn(DomainPendingRebuilds(domain)),
+            Jobs = jobs,
+        }
+    end
+
+    return snapshot
+end
+
+function FlushJobsPublish()
+    if not JobsDirty then
+        return false
+    end
+
+    JobsDirty = false
+    local snapshot = BuildJobsSnapshot()
+    Publish({
+        Action = "jobs",
+        Metrics = snapshot.Metrics,
+        Domains = snapshot.Domains,
+    })
+    return true
+end
+
+-- Full pass for one domain: structure snapshot lookup (one engine read per
+-- structure per pass, shared by every domain), then the strictly budgeted job
+-- state machine in deterministic REBUILD -> ASSIST -> REPAIR order.
+local function ProcessDomainJobsCycle(domain)
+    -- Owner reclaims are detected from the reclaimer side before the snapshot is
+    -- taken, so a structure that dies between two scans is already marked.
+    Approval.ScanOwnerReclaims(domain.Owner)
+
+    local structures = CollectOwnerStructures(domain.Owner)
+    local candidates = CollectDomainStructureCandidates(domain, structures)
+
+    -- Builder focus (one GetFocusUnit per engineer of the owner) is only ever
+    -- consulted for structures that are under construction, so an army with no
+    -- construction in progress pays nothing for it.
+    local builderFocus = false
+    if candidates then
+        for index = 1, table.getn(candidates) do
+            if candidates[index].Snap.BeingBuilt then
+                builderFocus = CollectOwnerBuilderFocus(domain.Owner)
+                break
+            end
+        end
+    end
+
+    local seenCompletedByKey = ScanStructuresForDomain(domain, candidates, builderFocus)
+    if seenCompletedByKey ~= false then
+        UpdateDomainRebuildDrought(domain, seenCompletedByKey)
+    end
+
+    -- v33: a cold domain keeps scanning (so nothing is lost) but orders nothing.
+    -- Existing workers are released when the domain is switched cold.
+    if not CanWorkDomain(domain) then
+        return
+    end
+
+    local budget = 0
+    local tickBudget = GetEffectiveJobTickBudget(domain)
+    local jobs = DomainJobs(domain)
+    local rebuildJobs, assistJobs, repairJobs = {}, {}, {}
+    for _, job in pairs(jobs) do
+        if job.Kind == "rebuild" then
+            table.insert(rebuildJobs, job)
+        elseif job.Kind == "repair" then
+            table.insert(repairJobs, job)
+        else
+            table.insert(assistJobs, job)
+        end
+    end
+    local function jobLess(a, b)
+        if a.Pos[1] ~= b.Pos[1] then
+            return a.Pos[1] < b.Pos[1]
+        end
+        if a.Pos[3] ~= b.Pos[3] then
+            return a.Pos[3] < b.Pos[3]
+        end
+        return a.Key < b.Key
+    end
+    table.sort(rebuildJobs, jobLess)
+    table.sort(assistJobs, jobLess)
+    table.sort(repairJobs, jobLess)
+    local function processList(list)
+        for _, job in pairs(list) do
+            if budget >= tickBudget then
+                JobsMetrics.BudgetHits = JobsMetrics.BudgetHits + 1
+                return false
+            end
+            budget = budget + 1
+            ProcessJob(domain, job)
+        end
+        return true
+    end
+    if processList(rebuildJobs) then
+        if processList(assistJobs) then
+            processList(repairJobs)
+        end
+    end
+end
+
+-- Domains are ordered by owner then id so that one army's domains stay
+-- contiguous: its structure list is enumerated and snapshotted once per pass
+-- no matter how the domains are spread over the slices.
+local function CollectDomainList()
+    local list = {}
+    for _, domain in pairs(Domains) do
+        table.insert(list, domain)
+    end
+
+    table.sort(list, function(a, b)
+        local ownerA = a.Owner or 0
+        local ownerB = b.Owner or 0
+        if ownerA ~= ownerB then
+            return ownerA < ownerB
+        end
+        return a.Id < b.Id
+    end)
+
+    return list
+end
+
+local function SplitDomainChunks(domains)
+    local chunks = {}
+    local total = table.getn(domains)
+    for index = 1, RosterSliceCount do
+        chunks[index] = {}
+    end
+    if total == 0 then
+        return chunks
+    end
+
+    for index = 1, total do
+        -- Spread domains evenly over the slices without ever putting more than
+        -- one extra domain in an early slice.
+        local slot = math.floor((index - 1) * RosterSliceCount / total) + 1
+        if slot > RosterSliceCount then
+            slot = RosterSliceCount
+        end
+        table.insert(chunks[slot], domains[index])
+    end
+
+    return chunks
+end
+
+-- The per-pass plan shared by every slice of one scan pass.
+local function BeginRosterCycle()
+    JobsTickCounter = JobsTickCounter + 1
+    Approval.Prune()
+    Approval.PrunePositions()
+    Approval.PruneCancelled()
+    local domains = CollectDomainList()
+
+    return {
+        Domains = domains,
+        Chunks = SplitDomainChunks(domains),
+    }
+end
+
+-- Runs one slice of a scan pass. Every domain is still revisited exactly once
+-- per pass (5 s), but the pass itself is spread over RosterSliceCount engine
+-- ticks so no single Sim frame ever absorbs the whole base.
+function RosterTickSlice(sliceIndex)
+    if sliceIndex <= 0 or RosterCycle == false then
+        RosterCycle = BeginRosterCycle()
+        RosterCycle.Memo = NewMemo()
+        PruneTrackedMoves()
+    end
+
+    -- The pass memo is owned by the cycle, so blueprints, categories, engineer
+    -- lists and the structure snapshot are read once for the whole pass.
+    Memo = RosterCycle.Memo
+    MemoDepth = 1
+
+    local chunk = RosterCycle.Chunks[sliceIndex + 1] or false
+    if chunk and table.getn(chunk) > 0 then
+        -- Positions and builder focus are cheap and re-read per slice so
+        -- ordering decisions stay current.
+        MemoResetVolatile()
+        for index = 1, table.getn(chunk) do
+            local domain = chunk[index]
+            if Domains[domain.Id] == domain then
+                -- One domain can never block the other domains of the pass.
+                local ok, err = pcall(function()
+                    if PruneStaleMembersFor(domain) then
+                        PublishStaff(domain)
+                    end
+                    AutoRecruitForDomain(domain)
+                    ProcessDomainJobsCycle(domain)
+                end)
+                if not ok and ReportScanError then
+                    ReportScanError("domain " .. tostring(domain.Id) .. " scan", err)
+                end
+            end
+        end
+    end
+
+    if sliceIndex >= RosterSliceCount - 1 then
+        JobsMetrics.Scans = JobsMetrics.Scans + 1
+        ProcessPendingHomeMoves()
+        FlushJobsPublish()
+        RosterCycle = false
+    end
+
+    Memo = false
+    MemoDepth = 0
+end
+
+function JobsTick()
+    -- Full synchronous pass: every domain in a single call (used by tests and
+    -- by one-shot callers such as Create).
+    local opened = MemoOpen()
+    JobsTickCounter = JobsTickCounter + 1
+    Approval.Prune()
+    Approval.PrunePositions()
+    Approval.PruneCancelled()
+    if next(Domains) ~= nil then
+        local domains = CollectDomainList()
+        for index = 1, table.getn(domains) do
+            ProcessDomainJobsCycle(domains[index])
+        end
+        JobsMetrics.Scans = JobsMetrics.Scans + 1
+        ProcessPendingHomeMoves()
+    end
+    FlushJobsPublish()
+    MemoClose(opened)
+end
+
+function FindJobAnchorAt(domain, position)
+    if type(domain) ~= "table" or type(position) ~= "table" then
+        return false
+    end
+
+    local category = GetStructureCategory()
+    if not category then
+        return false
+    end
+
+    local list = FetchStructureList(domain.Owner)
+    if not list then
+        return false
+    end
+
+    local best = false
+    local bestDist = 6.25 -- 2.5 m click radius
+    for _, unit in pairs(list) do
+        if IsEntity(unit) and not unit.Dead then
+            local posRead, pos = pcall(function()
+                return unit:GetPosition()
+            end)
+            if posRead and type(pos) == "table" and IsInsideBounds(domain, pos) then
+                local builtRead, beingBuilt = pcall(function()
+                    return unit:IsBeingBuilt()
+                end)
+                if builtRead and beingBuilt then
+                    local dist = DistanceSquared2D(pos, position)
+                    if dist <= bestDist then
+                        best = unit
+                        bestDist = dist
+                    end
+                end
+            end
+        end
+    end
+
+    return best
+end
+
+function TryJoinJobAnchor(domain, structure, unit)
+    if structure == false or structure == nil then
+        return false
+    end
+    if JobByUnit[unit] ~= nil then
+        return false
+    end
+    if domain.JobWorkersCount >= GetDomainWorkerOfferCap(domain) then
+        return false
+    end
+
+    local posRead, pos = pcall(function()
+        return structure:GetPosition()
+    end)
+    if not posRead or type(pos) ~= "table" then
+        return false
+    end
+
+    local bpId = false
+    local bpRead, blueprint = pcall(function()
+        return structure:GetBlueprint()
+    end)
+    if bpRead and type(blueprint) == "table" then
+        bpId = blueprint.BlueprintId or false
+    end
+
+    local key = "assist:" .. tostring(structure.EntityId or PositionKey(pos))
+    local job = CreateJob(domain, key, "assist", pos, bpId, structure, true)
+    if not job then
+        return false
+    end
+    if job.AnchorCounted ~= true then
+        job.AnchorCounted = true
+        JobsMetrics.AnchorCreated = JobsMetrics.AnchorCreated + 1
+    end
+
+    if job.WorkerCount >= GetMaxWorkersForJob(job) then
+        return false
+    end
+
+    local freeOk = CheckFreeUnitState(unit, domain.Owner)
+    if not freeOk then
+        return false
+    end
+
+    local capabilityOk = JobCapabilityOk(job, unit)
+    if not capabilityOk then
+        return false
+    end
+
+    local pathRead, canPath = pcall(function()
+        return unit:CanPathTo(job.Pos)
+    end)
+    if not pathRead or canPath == false then
+        return false
+    end
+
+    return IssueJobOrder(domain, job, unit) == true
+end
+
+function ReleaseDomainJobs(domain)
+    if type(domain) ~= "table" then
+        return
+    end
+
+    domain.PendingRebuilds = {}
+    domain.RebuildDroughtStartTick = false
+    domain.RebuildDroughtBonus = 0
+    domain.LastLoggedWorkerCap = JobWorkerCap
+    if type(domain.Jobs) ~= "table" then
+        return
+    end
+
+    local keys = {}
+    for key in pairs(domain.Jobs) do
+        table.insert(keys, key)
+    end
+    for _, key in pairs(keys) do
+        local job = domain.Jobs[key]
+        local workers = {}
+        for unit in pairs(job.Workers) do
+            table.insert(workers, unit)
+        end
+        for _, unit in pairs(workers) do
+            ReleaseJobWorker(domain, job, unit, false)
+        end
+        domain.Jobs[key] = nil
+        if job.Kind == "rebuild" then
+            ForgetModBuild(job.Pos)
+        end
+    end
+    domain.JobWorkersCount = 0
+    JobsDirty = true
+end
+
+-- E5: an owner demolition must also drop the rebuild job already standing in
+-- the recovery list for that cell. The intent record stops the job from placing
+-- a new foundation, so without this it would sit in the list forever - exactly
+-- the "still holds it in the list to restore" the player sees after Ctrl+K.
+--- Bounded log for a cell another domain already rebuilds. Lives here so the
+--- scan keeps its Lua 5.0 upvalue budget.
+function ScanMemory.NoteCrossDomainSkip(domain, rec, position, claimedBy)
+    JobsMetrics.CrossDomainRebuildSkips = (JobsMetrics.CrossDomainRebuildSkips or 0) + 1
+    if ScanNoticesLogged >= ScanNoticeLogLimit then
+        return
+    end
+
+    ScanNoticesLogged = ScanNoticesLogged + 1
+    LOG(string.format(
+        "Supreme Commander Domain E4: not rebuilding %s at (%.1f, %.1f) in domain %d - domain %d already rebuilds that cell",
+        tostring(rec.Bp or "structure"),
+        position[1],
+        position[3],
+        domain.Id,
+        claimedBy
+    ))
+end
+
+function ScanMemory.CloseRebuildAt(domain, key)
+    local jobs = DomainJobs(domain)
+    if next(jobs) == nil then
+        return 0
+    end
+
+    local doomed = {}
+    for _, job in pairs(jobs) do
+        if job.Kind == "rebuild" and PositionKey(job.Pos) == key then
+            table.insert(doomed, job)
+        end
+    end
+
+    for index = 1, table.getn(doomed) do
+        FinishJob(domain, doomed[index], "owner demolition", true)
+    end
+
+    return table.getn(doomed)
+end
+
+function GetJobsMetrics()
+    return JobsMetrics
+end
+
+function GetJobsSnapshot()
+    return BuildJobsSnapshot()
+end
