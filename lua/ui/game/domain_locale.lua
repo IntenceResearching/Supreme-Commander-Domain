@@ -17,11 +17,10 @@
 -- pinned is stored in the client preferences and survives a restart.
 local Locale = {}
 
-Locale.PreferenceId = "supreme_commander_domain_language"
--- Languages with a translation here, and the modes the button switches between.
-Locale.Languages = { "en", "ru" }
-Locale.Modes = { "auto", "en", "ru" }
-Locale.Mode = "auto"      -- "auto" = follow the game, "en"/"ru" = pinned
+-- v45: the panel has no language switch any more. It speaks the language the
+-- game is set to, the way every other part of the interface does; a stored
+-- "pinned" language from v41-v43 is ignored, so a player who once pressed the
+-- button does not keep a panel in the other language for good.
 Locale.Language = "en"    -- the language actually used, always "en" or "ru"
 
 Locale.Strings = {
@@ -29,7 +28,7 @@ Locale.Strings = {
         -- Short on purpose: folded, the panel is 166 px wide and the stock
         -- title bar cannot clip a long caption, so it would run past the frame.
         title = "SC Domains",
-        draw = "Create Domain (draw)",
+        draw = "Create Domain",
         appoint = "Appoint Engineers",
         remove = "Delete",
         view = "View: %s",
@@ -146,80 +145,6 @@ function Locale.GameLanguage()
     return "en"
 end
 
---- Which language a mode means: a pinned one as it is, "auto" as the game's.
-function Locale.Resolve(mode)
-    if mode == "en" or mode == "ru" then
-        return mode
-    end
-
-    return Locale.GameLanguage()
-end
-
---- True when `mode` is "auto" or one of the pinned languages.
-function Locale.IsMode(mode)
-    if type(mode) ~= "string" then
-        return false
-    end
-
-    local lowered = string.lower(mode)
-    for index = 1, table.getn(Locale.Modes) do
-        if Locale.Modes[index] == lowered then
-            return true
-        end
-    end
-
-    return false
-end
-
---- True when `code` is one of the languages this module actually ships.
-function Locale.IsSupported(code)
-    if type(code) ~= "string" then
-        return false
-    end
-
-    local lowered = string.lower(code)
-    for index = 1, table.getn(Locale.Languages) do
-        if Locale.Languages[index] == lowered then
-            return true
-        end
-    end
-
-    return false
-end
-
---- The client preference is read inside a pcall: older clients and the test
---- mock may not provide the preference API, and FAF strict globals raise on an
---- unknown read instead of returning nil.
-function Locale.ReadPreference()
-    local ok, value = pcall(function()
-        return GetPreference(Locale.PreferenceId)
-    end)
-    if ok and Locale.IsMode(value) then
-        return string.lower(value)
-    end
-
-    return false
-end
-
-function Locale.WritePreference(language)
-    pcall(function()
-        SetPreference(Locale.PreferenceId, language)
-    end)
-end
-
---- Sets the mode ("auto", "en" or "ru"). Unknown codes are ignored, so a stale
---- preference file can never leave the UI without strings.
-function Locale.SetLanguage(language)
-    if not Locale.IsMode(language) then
-        return false
-    end
-
-    Locale.Mode = string.lower(language)
-    Locale.Language = Locale.Resolve(Locale.Mode)
-    Locale.WritePreference(Locale.Mode)
-    return true
-end
-
 --- English first, then the key itself: a missing translation shows readable
 --- English instead of an empty button.
 function Locale.Text(key)
@@ -240,38 +165,10 @@ function Locale.Text(key)
     return key
 end
 
---- Label for the toggle button: the language in use, plus "auto" while it
---- simply follows the game ("EN (auto)", "RU (авто)").
-function Locale.Label()
-    local label = string.upper(Locale.Language)
-    if Locale.Mode == "auto" then
-        return label .. " (" .. Locale.Text("auto") .. ")"
-    end
-
-    return label
-end
-
---- Follows the game, then pins the other language, then follows it again. The
---- first press always changes what is on screen (it pins the language the game
---- is *not* using), the second one goes back to the game's language.
-function Locale.Cycle()
-    if Locale.Mode == "auto" then
-        local other = "ru"
-        if Locale.Language == "ru" then
-            other = "en"
-        end
-        Locale.SetLanguage(other)
-    else
-        Locale.SetLanguage("auto")
-    end
-
-    return Locale.Language
-end
-
---- Called once at load: a pinned choice wins, otherwise the game's language.
+--- Settles the language once, at load time: the game's own language, nothing
+--- else. The Text function reads it, so no further call is needed.
 function Locale.Initialise()
-    Locale.Mode = Locale.ReadPreference() or "auto"
-    Locale.Language = Locale.Resolve(Locale.Mode)
+    Locale.Language = Locale.GameLanguage()
     return Locale.Language
 end
 

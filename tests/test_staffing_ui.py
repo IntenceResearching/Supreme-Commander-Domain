@@ -417,17 +417,15 @@ class StaffingUiTests(unittest.TestCase):
         lua.execute(WORLDVIEW_HOOK_SOURCE)
         lua.execute(r"""
             prototype.CreateButtons({})
-            -- v41: one vertical column of six buttons (draw, appoint engineers,
-            -- delete, view, cold/hot, language) and the list to their right.
-            assert(table.getn(Buttons) == 6)
-            assert(Buttons[1].label.text == "Create Domain (draw)")
+            -- v45: one vertical column of five buttons (draw, appoint engineers,
+            -- delete, view, cold/hot) and the list to their right. The language
+            -- button is gone: the panel speaks the language of the game.
+            assert(table.getn(Buttons) == 5)
+            assert(Buttons[1].label.text == "Create Domain")
             assert(Buttons[2].label.text == "Appoint Engineers")
             assert(Buttons[3].label.text == "Delete")
             assert(Buttons[4].label.text == "View: all")
             assert(Buttons[5].label.text == "Change Activity")
-            -- v43: the panel follows the game language until pinned, and the
-            -- label says "(auto)" while it is simply following.
-            assert(Buttons[6].label.text == "Lang: EN (auto)")
 
             local window = Windows[1]
             -- v41: the caption fits the folded 166 px column; the stock title
@@ -437,9 +435,10 @@ class StaffingUiTests(unittest.TestCase):
             -- v27 default: under the resource bar, right of the icon column.
             assert(window.PreferenceId == "supreme_commander_domain_panel_v3")
             assert(window.Left() == 200 and window.Top() == 124)
-            -- v41: folded, the panel is the button column only; the list width
-            -- comes back when the player unfolds it.
-            assert(window.Width() == 166, "folded width, got " .. tostring(window.Width()))
+            -- v45: the panel opens expanded, so the totals and the list are on
+            -- screen from the first second instead of one click later.
+            assert(window.Width() == 600, "expanded width, got " .. tostring(window.Width()))
+            assert(window.Height() == 340, "expanded height, got " .. tostring(window.Height()))
             -- v41: the stock frame itself is translucent and our own wash is
             -- semi-transparent, so the map stays visible under the panel.
             assert(window.windowAlpha == 0.6, "the window frame is translucent")
@@ -458,19 +457,21 @@ class StaffingUiTests(unittest.TestCase):
             assert(frameBitmap.color == "cc5e7c8c")
             assert(fillBitmap.color == "730b0f12", "the fill is about 45% opaque")
             assert(fillBitmap.hitTestDisabled, "the backdrop never eats clicks")
-            assert(glowPlates == 6, "one glow plate per button")
+            -- v45: no plate is painted over a button any more. The v41 plate
+            -- stayed on the two buttons that never went through the glow code.
+            assert(glowPlates == 0, "no glow plate over a button")
             -- v35: the wheel goes through the stock window hook (FAF delivers it
             -- as WheelRotation), so only the window itself changes.
             assert(type(window.OnMouseWheel) == "function", "the list must catch the wheel")
-            -- v27 opens collapsed: no list until the player asks for it.
-            assert(Groups[3].hidden == true)
+            -- v45 opens expanded: the list is there without a click.
+            assert(Groups[3].hidden == false)
             assert(window.Pinned == true)
-            -- Folded, the panel is exactly the button column.
+            -- Folded, the panel is exactly the button column: five buttons.
             assert(window.minimumResize[1] == 166)
-            assert(window.minimumResize[2] == 202)
+            assert(window.minimumResize[2] == 170)
             assert(Buttons[1].width == 150 and Buttons[1].height == 26)
-            -- Vertical column: one x for all six, and one row each.
-            for index = 1, 6 do
+            -- Vertical column: one x for all five, and one row each.
+            for index = 1, 5 do
                 assert(Buttons[index].x == 8, "buttons share one column")
                 assert(Buttons[index].y == 8 + (index - 1) * 32, "and stack downwards")
             end
@@ -517,10 +518,10 @@ class StaffingUiTests(unittest.TestCase):
             -- v32/v41: the Appoint Engineers button asks the engine to attach
             -- the current selection and sends the click position, so Sim can
             -- assign the selected engineers to the domain under the cursor.
-            -- An active mode glows; its label never changes.
+            -- A mode button keeps its label; the mode itself is the state.
             Buttons[2].OnClick()
             assert(Buttons[2].label.text == "Appoint Engineers")
-            assert(Buttons[2].Glow.hidden == false, "an active mode glows")
+            assert(Buttons[2].Glow == nil, "v45: no glow plate on any button")
             assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 2)
             assert(table.getn(callbackCalls) == 3)
@@ -532,14 +533,13 @@ class StaffingUiTests(unittest.TestCase):
 
             -- Staff mode is a toggle and stays on for repeated assignments.
             Buttons[2].OnClick()
-            assert(Buttons[2].Glow.hidden == true, "toggling off puts the glow out")
             assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 3)
 
             -- v33: Change Activity asks Sim to flip the domain under the click
             -- between cold and hot; the border repaints from the sync upsert.
             Buttons[5].OnClick()
-            assert(Buttons[5].Glow.hidden == false, "the cold/hot switch glows too")
+            assert(Buttons[5].Glow == nil)
             assert(WorldView.HandleEvent(worldView, press) == true)
             assert(baseWorldViewCalls == 3)
             assert(table.getn(callbackCalls) == 4)
@@ -1161,18 +1161,18 @@ class StaffingUiTests(unittest.TestCase):
             -- The window close button collapses the list instead of destroying
             -- the panel: the buttons and totals stay reachable.
             -- (Groups[1] is the window, [2] its client group, [3] the row list.)
-            -- v27 opens collapsed, so the first click expands, the second folds.
+            -- v45 opens expanded, so the first click folds, the second expands.
             local rowsGroup = Groups[3]
             local top = window.Top()
+            assert(rowsGroup.hidden == false)
+            assert(window.Bottom.Get() == top + 340)
+            -- Folded the panel is the five-button column, 170 px tall.
+            window.OnClose()
             assert(rowsGroup.hidden == true)
-            -- v41: folded the panel is the six-button column, 202 px tall.
-            assert(window.Bottom.Get() == top + 202)
+            assert(window.Bottom.Get() == top + 170)
             window.OnClose()
             assert(rowsGroup.hidden == false)
             assert(window.Bottom.Get() == top + 340)
-            window.OnClose()
-            assert(rowsGroup.hidden == true)
-            assert(window.Bottom.Get() == top + 202)
 
             prototype.SetOverlayHidden(true)
             assert(window.hidden)
@@ -1210,15 +1210,26 @@ class StaffingUiTests(unittest.TestCase):
             prototype.ProcessSync(batch)
 
             prototype.CreateButtons({})
-            -- The mock client is 300 px tall, so the row list keeps 13 of those
-            -- pixels per row after the two header lines and the padding: 16 rows
-            -- of 15 px fit, the other four must not paint over anything.
-            assert(table.getn(RowTexts()) == 16, "rows painted: " .. tostring(table.getn(RowTexts())))
-            assert(Texts[1].text == "20 domains | 20 eng | rep 0 reb 0 | unbuilt 0 | +4 below",
+            -- v35/v45: the expanded panel grows itself until every row is on
+            -- screen (40 px of chrome + the two header lines + 15 px a row).
+            assert(table.getn(RowTexts()) == 20, "rows painted: " .. tostring(table.getn(RowTexts())))
+            assert(Windows[1].Height() == 40 + 38 + 8 + 20 * 15,
+                "panel height, got " .. tostring(Windows[1].Height()))
+            assert(Texts[1].text == "20 domains | 20 eng | rep 0 reb 0 | unbuilt 0",
                 "summary, got " .. tostring(Texts[1].text))
 
             -- Every shown row is a real domain and the pool never grows.
             assert(RowTexts()[1].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 1/6")
+
+            -- The growth stops at the row limit instead of running off the
+            -- screen; the rest is reachable with the mouse wheel.
+            for id = 21, 60 do
+                prototype.ProcessSync({ { Action = "upsert", Domain = {
+                    Id = id, Owner = 1, Polygon = polygon, StaffCount = 1 } } })
+            end
+            assert(table.getn(RowTexts()) == 32, "row limit, got " .. tostring(table.getn(RowTexts())))
+            assert(string.find(Texts[1].text, "+28 below", 1, true) ~= nil,
+                "summary, got " .. tostring(Texts[1].text))
         """)
 
     def test_the_domain_list_grows_and_scrolls(self):
@@ -1235,7 +1246,7 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
             local window = Windows[1]
             -- The mock client group follows the window, exactly as in the game.
-            window.OnClose()   -- expand: v27 opens collapsed
+            -- v45 opens expanded, so the list is already there.
             assert(Groups[3].hidden == false)
 
             local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
@@ -1335,9 +1346,7 @@ class StaffingUiTests(unittest.TestCase):
 
     def test_every_button_label_fits_inside_its_button(self):
         """v41: a label may not paint outside the button that owns it."""
-        lua = self.runtime(
-            "CreateButtons = CreateButtons, ToggleLanguageMode = ToggleLanguageMode"
-        )
+        lua = self.runtime("CreateButtons = CreateButtons")
         lua.execute(r"""
             __active_mods = {
                 { uid = "supreme_commander_domain_41", location = "/mock-mod" },
@@ -1352,26 +1361,26 @@ class StaffingUiTests(unittest.TestCase):
                 assert(label.size >= 8 and label.size <= 11, "font stays readable")
             end
 
-            for index = 1, 6 do
+            for index = 1, 5 do
                 checkFit(Buttons[index].label)
                 assert(string.len(Buttons[index].label.text) > 1, "no empty label")
             end
 
-            -- The same holds for the Russian labels, which are wider.
-            prototype.ToggleLanguageMode()
-            for index = 1, 6 do
-                checkFit(Buttons[index].label)
-            end
+            -- v45: the English "Create Domain (draw)" did not fit the 150 px
+            -- button and painted past it, so the mode is no longer in the name.
+            assert(Buttons[1].label.text == "Create Domain")
+            assert(string.find(Buttons[1].label.text, "(draw)", 1, true) == nil)
         """)
 
-    def test_russian_translation_switches_every_label_and_is_remembered(self):
+    def test_a_russian_game_shows_every_label_in_russian(self):
+        """v45: the panel speaks the game's language, with no switch to press."""
         lua = self.runtime(
-            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
-            "ToggleLanguageMode = ToggleLanguageMode"
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync",
+            prelude='__language = "ru"'
         )
         lua.execute(r"""
             __active_mods = {
-                { uid = "supreme_commander_domain_41", location = "/mock-mod" },
+                { uid = "supreme_commander_domain_45", location = "/mock-mod" },
             }
             local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
             prototype.ProcessSync({
@@ -1380,84 +1389,74 @@ class StaffingUiTests(unittest.TestCase):
             })
             prototype.CreateButtons({})
 
-            -- English is the source language and stays available.
-            assert(Buttons[1].label.text == "Create Domain (draw)")
-            assert(Buttons[6].label.text == "Lang: EN (auto)")
-            assert(string.sub(Texts[1].text, 1, 9) == "1 domains")
-
-            prototype.ToggleLanguageMode()
-
             assert(Buttons[1].label.text == "Создать домен")
             assert(Buttons[2].label.text == "Назначить инженеров")
             assert(Buttons[3].label.text == "Удалить")
             assert(Buttons[4].label.text == "Вид: все")
             assert(Buttons[5].label.text == "Активность")
-            assert(Buttons[6].label.text == "Язык: RU")
+            assert(Windows[1].Title == "Домены")
             -- Lua 5.0 strings are bytes, so Cyrillic is compared in full.
             assert(string.find(Texts[1].text, "доменов", 1, true) ~= nil,
-                "summary follows, got " .. tostring(Texts[1].text))
+                "summary, got " .. tostring(Texts[1].text))
             assert(Texts[2].text == "задач 4 | готово 3 | отказов 0 | ошибок 0",
-                "jobs line follows, got " .. tostring(Texts[2].text))
-            assert(storedPreferences["supreme_commander_domain_language"] == "ru")
-
-            -- Second press goes back to following the game, and that is what is
-            -- remembered: the game language (English in this mock).
-            prototype.ToggleLanguageMode()
-            assert(Buttons[1].label.text == "Create Domain (draw)")
-            assert(Buttons[6].label.text == "Lang: EN (auto)")
-            assert(storedPreferences["supreme_commander_domain_language"] == "auto")
+                "jobs line, got " .. tostring(Texts[2].text))
+            -- Nothing is written into the preferences any more: the game is the
+            -- only source of the language.
+            assert(storedPreferences["supreme_commander_domain_language"] == nil)
         """)
 
-    def test_the_language_button_starts_in_the_stored_language(self):
+    def test_a_language_pinned_by_an_older_release_is_ignored(self):
+        """v45: the language button is gone, so an old "ru" pin must not stick."""
         lua = self.runtime(
             "CreateButtons = CreateButtons",
-            prelude='storedPreferences["supreme_commander_domain_language"] = "ru"'
+            prelude='storedPreferences["supreme_commander_domain_language"] = "ru"\n'
+                    '__language = "us"'
         )
         lua.execute(r"""
             __active_mods = {
-                { uid = "supreme_commander_domain_41", location = "/mock-mod" },
+                { uid = "supreme_commander_domain_45", location = "/mock-mod" },
             }
             prototype.CreateButtons({})
-            assert(Buttons[6].label.text == "Язык: RU",
-                "stored language, got " .. tostring(Buttons[6].label.text))
+            assert(Buttons[1].label.text == "Create Domain",
+                "label, got " .. tostring(Buttons[1].label.text))
+            assert(Buttons[4].label.text == "View: all",
+                "label, got " .. tostring(Buttons[4].label.text))
+            assert(Windows[1].Title == "SC Domains")
         """)
 
-    def test_active_toggle_buttons_glow_and_their_plate_never_takes_a_click(self):
+    def test_no_button_carries_a_glow_plate(self):
+        """v45: the v41 plate could not be switched off and stayed on two buttons.
+
+        It was an opaque-ish yellow rectangle painted over the button, so the
+        View and Language buttons sat under a wash nobody could remove (the glow
+        code only ever visited the four mode buttons). It is gone: nothing is
+        painted over a button, and the label alone says what the button does.
+        """
         lua = self.runtime(
             "CreateButtons = CreateButtons, HandleWorldViewEvent = HandleWorldViewEvent"
         )
         lua.execute(r"""
             __active_mods = {
-                { uid = "supreme_commander_domain_41", location = "/mock-mod" },
+                { uid = "supreme_commander_domain_45", location = "/mock-mod" },
             }
             prototype.CreateButtons({})
 
-            local function glowOf(index)
-                local glow = Buttons[index].Glow
-                assert(glow ~= nil, "every button owns a glow plate")
-                assert(glow.hitTestDisabled, "the glow never eats clicks")
-                return glow
+            for index = 1, 5 do
+                assert(Buttons[index].Glow == nil, "no glow plate on any button")
             end
 
-            -- Nothing glows while no mode is active.
-            for index = 1, 6 do
-                assert(glowOf(index).hidden == true)
+            for _, bitmap in pairs(Bitmaps) do
+                assert(bitmap.color ~= "66ffd479", "the glow colour is gone")
             end
 
-            -- Drawing mode lights up and goes out again.
+            -- Switching a mode on changes nothing but the state: the label and
+            -- the button face stay as they are.
+            local before = Buttons[1].label.text
             Buttons[1].OnClick()
-            assert(glowOf(1).hidden == false)
-            assert(Buttons[1].label.color ~= nil, "the label brightens too")
+            assert(Buttons[1].label.text == before, "the label never changes")
+            assert(Buttons[1].Glow == nil)
             Buttons[1].OnClick()
-            assert(glowOf(1).hidden == true)
-
-            -- The appoint and cold/hot modes glow independently.
-            Buttons[2].OnClick()
-            assert(glowOf(2).hidden == false and glowOf(3).hidden == true)
-            Buttons[2].OnClick()
-            Buttons[5].OnClick()
-            assert(glowOf(5).hidden == false and glowOf(2).hidden == true)
-            Buttons[5].OnClick()
+            assert(Buttons[1].Glow == nil)
         """)
 
     def test_rows_and_header_lines_are_truncated_and_never_overflow(self):
@@ -1481,7 +1480,7 @@ class StaffingUiTests(unittest.TestCase):
             prototype.ProcessSync(batch)
 
             prototype.CreateButtons({})
-            Windows[1].OnClose()   -- unfold: the list has a column only then
+            -- v45: the panel opens expanded, so the list has its column already.
 
             local columnWidth = 600 - 20 - 166 - 10 - 8
             local function fits(textControl)
@@ -1518,19 +1517,21 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
             local window = Windows[1]
 
-            -- v27 opens folded: only the six buttons are on screen.
+            -- v45 opens expanded: summary, jobs line and the list are all there.
+            assert(window.Width() == 600, "expanded width, got " .. tostring(window.Width()))
+            assert(Texts[1].visible == true and Texts[2].visible == true)
+            assert(Groups[3].hidden == false)
+
+            prototype.TogglePanelCollapsed()   -- fold
             assert(window.Width() == 166, "folded width, got " .. tostring(window.Width()))
             assert(Texts[1].visible == false, "the summary is hidden while folded")
             assert(Texts[2].visible == false, "the jobs line is hidden while folded")
             assert(Groups[3].hidden == true)
 
-            prototype.TogglePanelCollapsed()   -- unfold
+            prototype.TogglePanelCollapsed()   -- unfold again
             assert(window.Width() >= 472, "the list gets its column back")
             assert(Texts[1].visible == true and Texts[2].visible == true)
             assert(Groups[3].hidden == false)
-
-            prototype.TogglePanelCollapsed()   -- fold again
-            assert(window.Width() == 166)
         """)
 
 
@@ -1538,7 +1539,7 @@ class StaffingUiTests(unittest.TestCase):
         """v42: the bubble waits ~1.5 s and describes the control under it."""
         lua = self.runtime(
             "CreateButtons = CreateButtons, AnimateVisuals = AnimateVisuals, "
-            "Tooltip = Tooltip, ToggleLanguageMode = ToggleLanguageMode"
+            "Tooltip = Tooltip"
         )
         lua.execute(r"""
             __active_mods = {
@@ -1555,7 +1556,7 @@ class StaffingUiTests(unittest.TestCase):
             HoverFor(draw, 0.75)
             assert(prototype.Tooltip.Shown == true, "the bubble opens after 1.5 s")
             assert(prototype.Tooltip.Group.hidden == false)
-            assert(prototype.Tooltip.Lines[1].text == "Create Domain (draw)",
+            assert(prototype.Tooltip.Lines[1].text == "Create Domain",
                 "title, got " .. tostring(prototype.Tooltip.Lines[1].text))
             local body = ""
             for index = 2, table.getn(prototype.Tooltip.Lines) do
@@ -1579,17 +1580,17 @@ class StaffingUiTests(unittest.TestCase):
             HoverFor(Buttons[2], 1.6)
             assert(prototype.Tooltip.Lines[1].text == "Appoint Engineers")
 
-            -- And in Russian after the switch.
+            -- The last button explains the cold/hot switch.
             LeaveControl(Buttons[2])
-            prototype.ToggleLanguageMode()
-            HoverFor(Buttons[6], 1.6)
-            assert(prototype.Tooltip.Lines[1].text == "Язык: RU",
+            HoverFor(Buttons[5], 1.6)
+            assert(prototype.Tooltip.Lines[1].text == "Change Activity",
                 "title, got " .. tostring(prototype.Tooltip.Lines[1].text))
-            local russian = ""
+            local activityBody = ""
             for index = 2, table.getn(prototype.Tooltip.Lines) do
-                russian = russian .. " " .. tostring(prototype.Tooltip.Lines[index].text)
+                activityBody = activityBody .. " " .. tostring(prototype.Tooltip.Lines[index].text)
             end
-            assert(string.find(russian, "язык", 1, true) ~= nil, "Russian body, got " .. russian)
+            assert(string.find(activityBody, "cold", 1, true) ~= nil,
+                "the body explains the switch, got " .. activityBody)
         """)
 
     def test_hovering_a_row_describes_that_zone(self):
@@ -1610,7 +1611,7 @@ class StaffingUiTests(unittest.TestCase):
                 } },
             })
             prototype.CreateButtons({})
-            Windows[1].OnClose()   -- the list is only visible unfolded
+            -- v45: the list is visible from the start, no click needed.
 
             local rows = RowTexts()
             assert(table.getn(rows) == 2)
@@ -1648,7 +1649,7 @@ class StaffingUiTests(unittest.TestCase):
         )
         lua.execute(r"""
             prototype.CreateButtons({})
-            prototype.TogglePanelCollapsed()   -- v27 opens folded; unfold first
+            -- v45 opens expanded, so the buttons are clickable right away.
             HoverFor(Buttons[1], 1.6)
             assert(prototype.Tooltip.Shown == true)
 
@@ -1659,6 +1660,7 @@ class StaffingUiTests(unittest.TestCase):
 
             -- Nor must hiding the overlay.
             prototype.TogglePanelCollapsed()
+            prototype.TogglePanelCollapsed()
             HoverFor(Buttons[1], 1.6)
             assert(prototype.Tooltip.Shown == true)
             prototype.SetOverlayHidden(true)
@@ -1668,21 +1670,21 @@ class StaffingUiTests(unittest.TestCase):
 
 
     def test_the_panel_speaks_the_language_the_game_is_set_to(self):
-        """v43: a Russian game gets a Russian panel with nothing to press."""
+        """v43/v45: a Russian game gets a Russian panel with nothing to press."""
         cases = (
-            ("ru", "ru", "Язык: RU (авто)", "Создать домен", "1 доменов"),
-            ("us", "en", "Lang: EN (auto)", "Create Domain (draw)", "1 domains"),
+            ("ru", "Создать домен", "1 доменов"),
+            ("us", "Create Domain", "1 domains"),
             # Languages without a translation here fall back to English.
-            ("de", "en", "Lang: EN (auto)", "Create Domain (draw)", "1 domains"),
+            ("de", "Create Domain", "1 domains"),
         )
-        for game_language, expected, label, first_button, summary in cases:
+        for game_language, first_button, summary in cases:
             lua = self.runtime(
                 "CreateButtons = CreateButtons, ProcessSync = ProcessSync",
                 prelude='__language = "{}"'.format(game_language)
             )
             lua.execute(r"""
                 __active_mods = {
-                    { uid = "supreme_commander_domain_43", location = "/mock-mod" },
+                    { uid = "supreme_commander_domain_45", location = "/mock-mod" },
                 }
                 local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
                 prototype.ProcessSync({
@@ -1691,44 +1693,11 @@ class StaffingUiTests(unittest.TestCase):
                 prototype.CreateButtons({})
                 assert(Buttons[1].label.text == "%s",
                     "button, got " .. tostring(Buttons[1].label.text))
-                assert(Buttons[6].label.text == "%s",
-                    "language button, got " .. tostring(Buttons[6].label.text))
                 assert(string.find(Texts[1].text, "%s", 1, true) ~= nil,
                     "summary, got " .. tostring(Texts[1].text))
-                -- Nothing was written: following the game is not a choice of the
-                -- player, so the preference stays empty until the button is used.
+                -- Nothing is written: the game is the only source of the language.
                 assert(storedPreferences["supreme_commander_domain_language"] == nil)
-            """ % (first_button, label, summary))
-
-    def test_a_pinned_language_wins_over_the_game_language(self):
-        """The button is an override: the stored choice beats the game setting."""
-        lua = self.runtime(
-            "CreateButtons = CreateButtons, ToggleLanguageMode = ToggleLanguageMode",
-            prelude='__language = "ru"\n'
-                    'storedPreferences["supreme_commander_domain_language"] = "en"'
-        )
-        lua.execute(r"""
-            __active_mods = {
-                { uid = "supreme_commander_domain_43", location = "/mock-mod" },
-            }
-            prototype.CreateButtons({})
-            assert(Buttons[1].label.text == "Create Domain (draw)")
-            -- Pinned, so no "(auto)" marker: the panel is not following the game.
-            assert(Buttons[6].label.text == "Lang: EN",
-                "label, got " .. tostring(Buttons[6].label.text))
-
-            -- One press drops the pin and follows the game again (Russian
-            -- here); the next one pins the other language (English).
-            prototype.ToggleLanguageMode()
-            assert(Buttons[6].label.text == "Язык: RU (авто)",
-                "after one press, got " .. tostring(Buttons[6].label.text))
-            assert(storedPreferences["supreme_commander_domain_language"] == "auto")
-
-            prototype.ToggleLanguageMode()
-            assert(Buttons[6].label.text == "Lang: EN",
-                "after two presses, got " .. tostring(Buttons[6].label.text))
-            assert(storedPreferences["supreme_commander_domain_language"] == "en")
-        """)
+            """ % (first_button, summary))
 
     def test_the_panel_still_works_without_language_information(self):
         """No __language, no preference API: English, no crash."""
@@ -1739,8 +1708,9 @@ class StaffingUiTests(unittest.TestCase):
                     { uid = "supreme_commander_domain_43", location = "/mock-mod" },
                 }
                 prototype.CreateButtons({})
-                assert(Buttons[1].label.text == "Create Domain (draw)")
-                assert(Buttons[6].label.text == "Lang: EN (auto)")
+                assert(Buttons[1].label.text == "Create Domain")
+                assert(Buttons[4].label.text == "View: all")
+                assert(Windows[1].Title == "SC Domains")
             """)
 
     def test_the_game_language_is_read_from_the_options_when_absent(self):
@@ -1756,7 +1726,8 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
             assert(Buttons[1].label.text == "Создать домен",
                 "button, got " .. tostring(Buttons[1].label.text))
-            assert(Buttons[6].label.text == "Язык: RU (авто)")
+            assert(Buttons[4].label.text == "Вид: все",
+                "button, got " .. tostring(Buttons[4].label.text))
         """)
 
 
@@ -1803,21 +1774,24 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
 
             -- English defaults, and a full panel rather than one bare button.
-            assert(table.getn(Buttons) == 6, "buttons, got " .. tostring(table.getn(Buttons)))
-            assert(Buttons[1].label.text == "Create Domain (draw)")
+            assert(table.getn(Buttons) == 5, "buttons, got " .. tostring(table.getn(Buttons)))
+            assert(Buttons[1].label.text == "Create Domain")
             assert(Buttons[4].label.text == "View: all")
-            assert(Buttons[6].label.text == "Lang: EN")
+            assert(Buttons[5].label.text == "Change Activity")
             assert(Windows[1].Title == "SC Domains",
                 "title, got " .. tostring(Windows[1].Title))
             assert(string.find(Texts[1].text, "domains", 1, true) ~= nil,
                 "summary, got " .. tostring(Texts[1].text))
 
-            -- Folded to the button column, not left as a wide empty window.
-            assert(Windows[1].Width() == 166, "folded width, got " .. tostring(Windows[1].Width()))
-            assert(Windows[1].Height() == 202, "folded height, got " .. tostring(Windows[1].Height()))
+            -- Expanded, with the list and the totals, not a wide empty window.
+            assert(Windows[1].Width() == 600, "width, got " .. tostring(Windows[1].Width()))
+            assert(Windows[1].Height() == 340, "height, got " .. tostring(Windows[1].Height()))
 
-            -- The X of the panel collapses instead of raising into the engine.
+            -- The X of the panel folds it down to the button column instead of
+            -- raising into the engine.
             Windows[1].OnClose()
+            assert(Windows[1].Width() == 166, "folded width, got " .. tostring(Windows[1].Width()))
+            assert(Windows[1].Height() == 170, "folded height, got " .. tostring(Windows[1].Height()))
 
             -- And the reason is in the log, once.
             local warned = 0
@@ -1854,9 +1828,10 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
 
             -- The headers are missing, the buttons and the collapse still work.
-            assert(table.getn(Buttons) == 6, "buttons, got " .. tostring(table.getn(Buttons)))
+            assert(table.getn(Buttons) == 5, "buttons, got " .. tostring(table.getn(Buttons)))
             assert(Buttons[2].label.text == "Appoint Engineers")
-            assert(Windows[1].Width() == 166, "folded width, got " .. tostring(Windows[1].Width()))
+            assert(Windows[1].Width() == 600, "width, got " .. tostring(Windows[1].Width()))
+            assert(Windows[1].Height() == 340, "height, got " .. tostring(Windows[1].Height()))
 
             local warned = 0
             for index = 1, table.getn(warnings) do
@@ -1903,8 +1878,8 @@ class StaffingUiTests(unittest.TestCase):
             -- A Russian game gets the Russian panel through the environment.
             assert(Buttons[1].label.text == "Создать домен",
                 "button, got " .. tostring(Buttons[1].label.text))
-            assert(Buttons[6].label.text == "Язык: RU (авто)",
-                "language button, got " .. tostring(Buttons[6].label.text))
+            assert(Buttons[4].label.text == "Вид: все",
+                "button, got " .. tostring(Buttons[4].label.text))
             assert(Windows[1].Title == "Домены",
                 "title, got " .. tostring(Windows[1].Title))
             assert(string.find(Texts[1].text, "доменов", 1, true) ~= nil,

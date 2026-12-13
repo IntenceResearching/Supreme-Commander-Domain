@@ -132,7 +132,7 @@ end
 -- labels instead of raw keys or empty buttons.
 local DefaultStrings = {
     title = "SC Domains",
-    draw = "Create Domain (draw)",
+    draw = "Create Domain",
     appoint = "Appoint Engineers",
     remove = "Delete",
     view = "View: %s",
@@ -242,7 +242,6 @@ local DeleteButton = false
 local ViewButton = false
 local StaffButton = false
 local ActivityButton = false
-local LanguageButton = false
 -- Remembered expanded width: folding shrinks the window down to the button
 -- column, unfolding restores what the player had (v41).
 local PanelExpandedWidth = false
@@ -283,7 +282,7 @@ local PanelLayout = {
     ButtonGap = 6,
     ButtonFontSize = 11,    -- label size; shrinks down to ButtonMinFontSize
     ButtonMinFontSize = 8,
-    ButtonCount = 6,        -- draw, appoint, delete, view, activity, language
+    ButtonCount = 5,        -- draw, appoint, delete, view, activity
     Padding = 8,            -- inner margin of the panel on every side
     ListGap = 10,           -- gap between the button column and the list
     ListMinWidth = 300,     -- the list never gets narrower than this
@@ -331,11 +330,11 @@ local PanelColorAlarm = "ffff8a7a"
 local PanelFrameColor = "cc5e7c8c"
 local PanelBackdropColor = "730b0f12"
 local PanelWindowAlpha = 0.6
--- A lit plate drawn over the active toggle button: the stock Button only knows
--- up/down/over/disabled textures, so "this mode is on" is shown by an overlay
--- that glows in the option colour plus a brighter label.
-local PanelGlowColor = "66ffd479"
-local PanelGlowTextColor = "fff6f0c8"
+-- v45: the "lit plate" of v41 is gone. The plate was a plain rectangle over the
+-- button, and the two buttons that never passed through the glow code (View and
+-- Language) kept it visible on top of themselves for good: a yellow wash over
+-- the button with no way to switch it off. The active mode is readable from the
+-- label ("View: cursor"), the cursor and the borders themselves.
 -- Hover help bubble: near-opaque (it is read, not looked through) with the same
 -- cold frame colour as the panel.
 local TooltipBackdropColor = "ee0b0f12"
@@ -380,58 +379,6 @@ local function LocaleText(key)
     end
 
     return key
-end
-
-local function LocaleLanguageLabel()
-    local module = LocaleModule
-    if type(module) == "table" then
-        local ok, label = pcall(function()
-            if type(module.Label) ~= "function" then
-                return false
-            end
-            return module.Label()
-        end)
-        if ok and type(label) == "string" then
-            return label
-        end
-    end
-
-    return "EN"
-end
-
-local function LocaleSupportedLanguages()
-    local module = LocaleModule
-    if type(module) == "table" then
-        local ok, languages = pcall(function()
-            if type(module.Languages) ~= "table" then
-                return false
-            end
-            return module.Languages
-        end)
-        if ok and type(languages) == "table" and table.getn(languages) > 0 then
-            return languages
-        end
-    end
-
-    return { "en" }
-end
-
---- Cycles the panel language and remembers the choice. Returns the language.
-function CyclePanelLanguage()
-    local module = LocaleModule
-    if type(module) == "table" then
-        local ok, language = pcall(function()
-            if type(module.Cycle) ~= "function" then
-                return false
-            end
-            return module.Cycle()
-        end)
-        if ok and type(language) == "string" then
-            return language
-        end
-    end
-
-    return "en"
 end
 
 local function IsFiniteNumber(value)
@@ -2227,31 +2174,6 @@ local function SetButtonLabel(button, text)
     end
 end
 
---- "Lit" state of a toggle button: the stock Button only ships up/down/over/
---- disabled textures, so an active mode gets a glowing plate over the button
---- plus a brighter label. No textures, no extra assets.
-local function SetButtonGlow(button, active)
-    if not button then
-        return
-    end
-
-    if button.Glow then
-        pcall(function()
-            if active then
-                button.Glow:Show()
-            else
-                button.Glow:Hide()
-            end
-        end)
-    end
-
-    if button.label then
-        pcall(function()
-            button.label:SetColor(active and PanelGlowTextColor or PanelColorNormal)
-        end)
-    end
-end
-
 local function CreatePanelButton(parent, key, tipKey, row, onClick)
     local button = UIUtil.CreateButtonStd(parent, "/game/medium-btn/medium", "", PanelLayout.ButtonFontSize)
     LayoutHelpers.SetDimensions(button, PanelLayout.ButtonWidth, PanelLayout.ButtonHeight)
@@ -2264,27 +2186,6 @@ local function CreatePanelButton(parent, key, tipKey, row, onClick)
     LayoutHelpers.DepthOverParent(button, parent, 1)
     button.OnClick = onClick
     button.LocaleKey = key
-
-    -- The plate is created after the button, so MAUI paints it on top; it never
-    -- takes a click. Failure to build it only costs the glow, not the button.
-    local glowOk, glow = pcall(function()
-        local plate = Bitmap(parent)
-        plate:SetSolidColor(PanelGlowColor)
-        LayoutHelpers.AtLeftTopIn(
-            plate,
-            parent,
-            PanelLayout.Padding,
-            PanelLayout.Padding + (row - 1) * (PanelLayout.ButtonHeight + PanelLayout.ButtonGap)
-        )
-        LayoutHelpers.SetDimensions(plate, PanelLayout.ButtonWidth, PanelLayout.ButtonHeight)
-        plate:DisableHitTest()
-        LayoutHelpers.DepthOverParent(plate, parent, 3)
-        plate:Hide()
-        return plate
-    end)
-    if glowOk and glow then
-        button.Glow = glow
-    end
 
     SetButtonLabel(button, LocaleText(key))
 
@@ -2369,61 +2270,31 @@ function ProcessSync(events)
     end
 end
 
---- v41: the label no longer carries an "ON" suffix. An active mode glows
---- instead, and the name stays the same length in both states.
+--- Sets every button label. The label alone carries the state: the mode name is
+--- the same in both states (no "ON" suffix), and the view button names the mode
+--- it will switch to next. v45 dropped the glowing plate: it could not be taken
+--- off the two buttons that were never refreshed through it.
 local function RefreshButtons()
     if DrawButton then
         SetButtonLabel(DrawButton, LocaleText("draw"))
-        SetButtonGlow(DrawButton, CurrentMode == "draw")
     end
 
     if StaffButton then
         SetButtonLabel(StaffButton, LocaleText("appoint"))
-        SetButtonGlow(StaffButton, CurrentMode == "staff")
     end
 
     if DeleteButton then
         SetButtonLabel(DeleteButton, LocaleText("remove"))
-        SetButtonGlow(DeleteButton, CurrentMode == "delete")
     end
 
     if ActivityButton then
         SetButtonLabel(ActivityButton, LocaleText("activity"))
-        SetButtonGlow(ActivityButton, CurrentMode == "activity")
     end
 
     if ViewButton then
         local modeKey = ViewModeLabels[ViewMode] or "viewAll"
         SetButtonLabel(ViewButton, string.format(LocaleText("view"), LocaleText(modeKey)))
     end
-
-    if LanguageButton then
-        SetButtonLabel(LanguageButton, string.format(LocaleText("language"), LocaleLanguageLabel()))
-    end
-end
-
---- v41: switches the panel language (en <-> ru) and repaints everything that
---- carries text. The choice is stored in the client preferences by the locale
---- module, so the game keeps the chosen language after a restart.
-function ToggleLanguageMode()
-    local language = CyclePanelLanguage()
-
-    -- The open bubble is in the old language: close it, the next hover is new.
-    Tooltip.Hide()
-    RefreshButtons()
-    RenderPanel()
-
-    -- The window title comes from the stock frame; it is localized too, but a
-    -- missing SetTitle must never break the panel.
-    if Panel then
-        pcall(function()
-            if type(Panel.SetTitle) == "function" then
-                Panel:SetTitle(LocaleText("title"))
-            end
-        end)
-    end
-
-    return language
 end
 
 -- ---------------------------------------------------------------------------
@@ -3152,9 +3023,11 @@ local function CreatePanelWindow(parent)
     end)
 
     PanelExpandedHeight = math.max(Panel.Height(), PanelMinimumHeight)
-    -- v27: the panel opens collapsed (title, totals, three buttons). The map
-    -- stays clear until the player asks for the list by clicking the title bar.
-    PanelCollapsed = true
+    -- v45: the panel opens expanded. It used to open as the button column only,
+    -- and the first thing every player did was unfold it; the list, the totals
+    -- and the buttons are what the panel is for. The close button still folds it
+    -- back to the column, so a player who wants the map clear is one click away.
+    PanelCollapsed = false
 
     Panel.OnClose = function(self)
         -- The stock close button used to be able to raise straight into the
@@ -3268,10 +3141,6 @@ local function CreatePanelButtons(client)
     ActivityButton = CreatePanelButton(client, "activity", "tipActivity", 5, function()
         ToggleActivityMode()
     end)
-    -- v41: English and Russian, side by side; the choice is remembered.
-    LanguageButton = CreatePanelButton(client, "language", "tipLanguage", 6, function()
-        ToggleLanguageMode()
-    end)
 end
 
 local function EnsurePanelWidthFitsButtons()
@@ -3329,7 +3198,6 @@ local function ResetPanelState()
     DeleteButton = false
     ViewButton = false
     ActivityButton = false
-    LanguageButton = false
 end
 
 --- Runs one panel-building step. Until v43 a single failing call aborted the

@@ -1,7 +1,6 @@
 21db43ce66e58942426f06fcb5e92e3bba81be2d1547012ea6ed6c403f6b61b6  Desync-Probe-v1.zip
 9004b8c1e884db9a5b04884ebbd4ec81e8c37f1adf643bbd4f316ce2ce7a40db  Desync-Probe-v2.zip
 cd60d5bfb3915a7716d63eb35c088731d740c3aa81c7f21f4ee1798ecd30e793  Desync-Probe-v3.zip
-0d68d62196c879271c30eea91fc08a61b26858b80416070abbcde27ab2ab04cd  Supreme-Commander-Domain-E4-v35.zip
 6f024d1614e884c0c95e1994533bfa503e68b913c6b3d925a1f441362de88b97  Supreme-Commander-Domain-E4-v36.zip
 c5a71249be88120f364a159f80abcfe17cdd0e11960c5a774211bb7204107f19  Supreme-Commander-Domain-E4-v37.zip
 3edc86947fba0f23fd03c8cc9fe4b468df1dfc22b50bb32322d4c046dac04ac4  Supreme-Commander-Domain-E4-v38.zip
@@ -11,3 +10,4 @@ ba69831dda244aefcd0c71961235975d6e21bb434dc2166bde20bca710ff09a5  Supreme-Comman
 663f6b1af4540bbe1bcd96337d0db912963da89df1a1872a6d6646ea149bb966  Supreme-Commander-Domain-E4-v42.zip
 0a4e6e9fa0b0ff2eddbcba5a37198c76db9cdeb24118feb118c1a8b7f6b3d481  Supreme-Commander-Domain-E4-v43.zip
 a0d1c1308299a3175fb0f13fcf3eaf571648403661d13592c60266542b706aa2  Supreme-Commander-Domain-E4-v44.zip
+12d280c5442702f468d30f088eb996eba9be82ca1512d2fbc3be9d22ec7188db  Supreme-Commander-Domain-E4-v45.zip
