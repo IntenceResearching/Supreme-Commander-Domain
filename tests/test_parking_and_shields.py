@@ -1,0 +1,214 @@
+"""v38: idle engineers park under shields and top the domes up in their free time.
+
+Two complaints from the field drove this:
+
+* after a repair the worker stayed next to the building it had just fixed - in
+  the line of fire and bunched together with the rest of the staff instead of
+  waiting somewhere safe, and fifteen engineers all crowded onto one shield;
+* nothing used the idle time: a dome that had been knocked down to half strength
+  was left to regenerate on its own while the engineers stood around.
+
+Lupa mocks only; they do not replace a FAF LuaPlus/game runtime test.
+"""
+from lupa.lua51 import LuaRuntime
+import unittest
+
+from test_domain_jobs import JOB_MOCKS, MOCKS, SIM_SOURCE
+
+
+BIG_RECT = """
+Create({ Active = true, Polygon = {
+    { 10, 0, 10 }, { 50, 0, 10 }, { 50, 0, 50 }, { 10, 0, 50 },
+} })
+"""
+
+
+class ParkingAndShieldTests(unittest.TestCase):
+    def runtime(self):
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(MOCKS)
+        lua.execute(JOB_MOCKS)
+        lua.execute(SIM_SOURCE)
+        return lua
+
+    def test_an_idle_member_parks_at_the_shield_not_on_the_repaired_building(self):
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            local shield = makeStructure({ 45, 0, 45 }, { Shield = true, ShieldRatio = 1 })
+            local damaged = makeStructure({ 42, 0, 42 }, { Hp = 40 })
+            local engineer = makeJobEngineer({ 14, 0, 14 })
+            ArmyBrains[1].Structures = { shield, damaged }
+            ArmyBrains[1].Engineers = { engineer }
+
+            RosterTick()
+            assert(table.getn(repairCalls) == 1, "the damage is repaired first")
+
+            -- Repair finished: the worker walks to the shield ring, never to the
+            -- building it just fixed and never to the bare centre.
+            damaged.Health = 100
+            RosterTick()
+
+            assert(lastMovePosition ~= false, "the freed worker walks somewhere")
+            local dx = lastMovePosition[1] - 45
+            local dz = lastMovePosition[3] - 45
+            assert(math.sqrt(dx * dx + dz * dz) <= 13, "parked on the shield ring")
+            assert(math.abs(lastMovePosition[1] - 30) > 1 or math.abs(lastMovePosition[3] - 30) > 1,
+                "not parked in the bare centre")
+
+            local parking = GetParkingSnapshot().Domains["1"]
+            assert(parking.Shields == 1)
+            assert(table.getn(parking.Members) == 1)
+            local spot = parking.Members[1].Spot
+            assert(math.sqrt((spot[1] - 45) * (spot[1] - 45) + (spot[3] - 45) * (spot[3] - 45)) <= 13)
+        """)
+
+    def test_members_are_spread_over_all_shields(self):
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            -- Three shields and six staffed engineers: two per shield, never all
+            -- six on the closest one.
+            local s1 = makeStructure({ 14, 0, 14 }, { Shield = true, ShieldRatio = 1 })
+            local s2 = makeStructure({ 46, 0, 14 }, { Shield = true, ShieldRatio = 1 })
+            local s3 = makeStructure({ 14, 0, 46 }, { Shield = true, ShieldRatio = 1 })
+            ArmyBrains[1].Structures = { s1, s2, s3 }
+
+            local engineers = {}
+            for index = 1, 6 do
+                table.insert(engineers, makeJobEngineer({ 30 + index, 0, 30 }))
+            end
+            ArmyBrains[1].Engineers = engineers
+
+            local function validator(selection)
+                return selection
+            end
+            for _, engineer in pairs(engineers) do
+                AssignSelectionToDomain({ Position = { 30, 0, 30 } }, { engineer }, validator)
+            end
+
+            RosterTick()
+
+            local parking = GetParkingSnapshot().Domains["1"]
+            assert(parking.Shields == 3)
+            assert(table.getn(parking.Members) == 6)
+
+            local function nearestShield(spot)
+                local best, bestDist = false, 1e9
+                for index, shield in pairs({ s1, s2, s3 }) do
+                    local pos = shield:GetPosition()
+                    local dx = spot[1] - pos[1]
+                    local dz = spot[3] - pos[3]
+                    local dist = math.sqrt(dx * dx + dz * dz)
+                    if dist < bestDist then
+                        best, bestDist = index, dist
+                    end
+                end
+                return best, bestDist
+            end
+
+            local perShield = { 0, 0, 0 }
+            for _, member in pairs(parking.Members) do
+                local which, dist = nearestShield(member.Spot)
+                assert(dist <= 13, "every spot sits on a shield ring")
+                perShield[which] = perShield[which] + 1
+            end
+            assert(perShield[1] == 2 and perShield[2] == 2 and perShield[3] == 2,
+                "six engineers spread two per shield")
+        """)
+
+    def test_a_dome_below_ninety_percent_gets_idle_engineers(self):
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            local shield = makeStructure({ 30, 0, 30 }, { Shield = true, ShieldRatio = 0.5 })
+            local engineer = makeJobEngineer({ 28, 0, 28 })
+            ArmyBrains[1].Structures = { shield }
+            ArmyBrains[1].Engineers = { engineer }
+
+            RosterTick()
+
+            assert(jobMetrics().ShieldRecharges == 1, "a dome at half strength is topped up")
+            assert(table.getn(repairCalls) == 1)
+            assert(repairCalls[1].Target == shield, "the repair order goes to the generator")
+
+            local jobs = GetJobsSnapshot().Domains["1"].Jobs
+            assert(table.getn(jobs) == 1)
+            assert(jobs[1].Shield == true, "the job is flagged as shield work")
+            assert(jobs[1].Kind == "repair")
+
+            -- The dome comes back up: the job closes by itself.
+            shield.ShieldRatio = 1
+            RosterTick()
+
+            assert(jobMetrics().ShieldRecharged == 1)
+            assert(table.getn(GetJobsSnapshot().Domains["1"].Jobs) == 0, "no job left behind")
+            assert(lastMovePosition[1] == 30 and lastMovePosition[3] == 30,
+                "the freed engineer parks on its shield")
+        """)
+
+    def test_shield_recharge_waits_while_anything_is_broken(self):
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            local shield = makeStructure({ 30, 0, 30 }, { Shield = true, ShieldRatio = 0.5 })
+            local damaged = makeStructure({ 34, 0, 34 }, { Hp = 40 })
+            -- Parked exactly on the shield: the mock never "arrives" a move, so a
+            -- worker that had to walk would stay busy for the rest of the test.
+            local engineer = makeJobEngineer({ 30, 0, 30 })
+            ArmyBrains[1].Structures = { shield, damaged }
+            ArmyBrains[1].Engineers = { engineer }
+
+            RosterTick()
+
+            assert(jobMetrics().ShieldRecharges == nil, "real damage comes first")
+            local jobs = GetJobsSnapshot().Domains["1"].Jobs
+            assert(table.getn(jobs) == 1)
+            assert(jobs[1].Shield == false, "only the repair job exists")
+            assert(repairCalls[1].Target == damaged)
+
+            -- Once the building is whole again the dome gets its turn: the
+            -- repair job closes in this pass, the dome job appears on the next.
+            damaged.Health = 100
+            RosterTick()
+            engineer.Queue = {}
+            engineer.Idle = true
+            RosterTick()
+
+            assert(jobMetrics().ShieldRecharges == 1)
+            assert(repairCalls[table.getn(repairCalls)].Target == shield)
+        """)
+
+    def test_a_switched_off_shield_is_not_recharged(self):
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            -- The player turned the shield off: repairing it would burn energy
+            -- and mass for nothing, so the mod leaves it alone.
+            local shield = makeStructure({ 30, 0, 30 },
+                { Shield = true, ShieldRatio = 0.4, ShieldOn = false })
+            local engineer = makeJobEngineer({ 28, 0, 28 })
+            ArmyBrains[1].Structures = { shield }
+            ArmyBrains[1].Engineers = { engineer }
+
+            RosterTick()
+
+            assert(jobMetrics().ShieldRecharges == nil, "a switched off shield is left alone")
+            assert(table.getn(GetJobsSnapshot().Domains["1"].Jobs) == 0)
+            assert(table.getn(repairCalls) == 0)
+        """)
+
+    def test_without_shields_the_centre_is_the_parking_lot(self):
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            local engineer = makeJobEngineer({ 14, 0, 14 })
+            ArmyBrains[1].Engineers = { engineer }
+
+            RosterTick()
+
+            local parking = GetParkingSnapshot().Domains["1"]
+            assert(parking.Shields == 0)
+            assert(table.getn(parking.Members) == 1)
+            assert(parking.Members[1].Spot[1] == 30 and parking.Members[1].Spot[3] == 30,
+                "no shield: the domain centre is the safe spot")
+            assert(lastMovePosition[1] == 30 and lastMovePosition[3] == 30)
+        """)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
