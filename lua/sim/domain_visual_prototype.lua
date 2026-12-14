@@ -3481,6 +3481,26 @@ local Approval = {
     QueueCap = 32,          -- production orders remembered per factory
     QueueEntries = {},
     QueueCount = 0,
+
+    -- v55: a rebuilt building used to come back EMPTY. The production queue was
+    -- E6's business, but the rally point the player set for a factory, and the
+    -- move/patrol/attack markers on any other building, were simply gone. Both are
+    -- plain data the engine exposes to Sim (`GetRallyPoint`, `GetCommandQueue`), so
+    -- remembering and re-issuing them cannot desync anything.
+    OrderCap = 32,
+    OrderEntries = {},
+    OrderCount = 0,
+    OrderLogLimit = 5,
+    OrderLogs = 0,
+
+    -- v55: the engineers that were assisting a building. Sim has no "who assists
+    -- this" query, but an assisting engineer carries a Guard command in its queue,
+    -- so one queue read per engineer per pass answers it.
+    AssistCap = 32,
+    AssistEntries = {},
+    AssistCount = 0,
+    AssistLogLimit = 5,
+    AssistLogs = 0,
 }
 
 function Approval.Key(unit)
@@ -4168,6 +4188,425 @@ function Approval.RestoreQueue(domain, job, target)
     end
 
     return restored > 0
+end
+
+--- v55: the rally point of a factory as plain numbers, `false` when it has none.
+function Approval.ReadRally(unit)
+    if unit == nil then
+        return false
+    end
+    local ok, rally = pcall(function()
+        return unit:GetRallyPoint()
+    end)
+    if not ok or type(rally) ~= "table" then
+        return false
+    end
+    if not IsFiniteNumber(rally[1]) or not IsFiniteNumber(rally[3]) then
+        return false
+    end
+    return { rally[1], rally[2] or 0, rally[3] }
+end
+
+--- v55: FAF keeps command names in /lua/sim/commands/shared.lua - Sim queue
+--- entries carry a numeric `commandType` (2 = Move, 9 = Attack, 13 = Guard,
+--- 16 = Patrol), so the name has to be looked up rather than guessed.
+function Approval.CommandTypeName(command)
+    if type(command) ~= "table" then
+        return false
+    end
+
+    local named = command.type or command.Type
+    if type(named) == "string" then
+        return named
+    end
+
+    local code = command.commandType
+    if type(code) ~= "number" then
+        return false
+    end
+
+    if Approval.CommandNames == nil then
+        local ok, shared = pcall(function()
+            return import("/lua/sim/commands/shared.lua")
+        end)
+        local table_ = false
+        if ok and type(shared) == "table" then
+            table_ = shared.UnitQueueDataToCommand
+        end
+        Approval.CommandNames = type(table_) == "table" and table_ or {}
+    end
+
+    local entry = Approval.CommandNames[code]
+    if type(entry) == "table" and type(entry.Type) == "string" then
+        return entry.Type
+    end
+    return false
+end
+
+--- v55: the standing orders of a structure (move / patrol / attack / guard), capped.
+--- Production orders are E6's: `CaptureQueue` already remembers those.
+function Approval.ReadStandingOrders(unit)
+    local ok, queue = pcall(function()
+        return unit:GetCommandQueue()
+    end)
+    if not ok or type(queue) ~= "table" then
+        return {}
+    end
+
+    local orders = {}
+    for index = 1, table.getn(queue) do
+        local command = queue[index]
+        local kind = Approval.CommandTypeName(command)
+        if kind == "Move" or kind == "Patrol" or kind == "Attack" or kind == "Guard" then
+            local position = command.Position or command.position
+            local target = command.target or command.Target
+            local record = false
+            if type(position) == "table" and IsFiniteNumber(position[1])
+                and IsFiniteNumber(position[3])
+            then
+                record = { Kind = kind, Pos = { position[1], position[2] or 0, position[3] } }
+            elseif IsFiniteNumber(command.x) and IsFiniteNumber(command.z) then
+                -- Sim queue entries of a move order carry flat x/y/z fields.
+                record = { Kind = kind, Pos = { command.x, command.y or 0, command.z } }
+            elseif target ~= nil then
+                record = { Kind = kind, Target = target }
+            end
+            if record then
+                table.insert(orders, record)
+                if table.getn(orders) >= 12 then
+                    break
+                end
+            end
+        end
+    end
+
+    return orders
+end
+
+--- v55: what is this engineer guarding right now? Returns the guarded unit or false.
+function Approval.ReadGuardTarget(unit)
+    if unit == nil then
+        return false
+    end
+    local ok, queue = pcall(function()
+        return unit:GetCommandQueue()
+    end)
+    if not ok or type(queue) ~= "table" then
+        return false
+    end
+
+    for index = 1, table.getn(queue) do
+        local command = queue[index]
+        if Approval.CommandTypeName(command) == "Guard" then
+            local target = command.target or command.Target
+            if target ~= nil then
+                return target
+            end
+        end
+    end
+
+    return false
+end
+
+--- v55: remember the rally point and standing orders of one structure.
+function Approval.CaptureOrders(domain, rec)
+    local unit = rec and rec.Unit
+    if unit == nil or rec.BeingBuilt then
+        return false
+    end
+
+    local key = PositionKey(rec.Pos)
+    local previous = Approval.OrderEntries[key]
+
+    -- A command queue read per structure per pass was measurable in the scan
+    -- budget (test_performance_scaling), and standing orders do not change every
+    -- five seconds, so the queue is sampled once a minute; between samples the
+    -- last sample of THIS unit is reused. A different unit on the same cell (a
+    -- rebuilt foundation) never inherits the sample - what it inherits is the
+    -- restore below.
+    local sampleDue = Approval.OrderScanPass == nil
+        or JobsTickCounter - Approval.OrderScanPass >= 12
+    local orders = {}
+    if sampleDue then
+        Approval.OrderScanPass = JobsTickCounter
+        orders = Approval.ReadStandingOrders(unit)
+    elseif previous ~= nil and previous.Unit == unit then
+        orders = previous.Orders or {}
+    end
+
+    local rally = Approval.ReadRally(unit)
+    if not rally and table.getn(orders) == 0 then
+        -- v55: a fresh foundation stands empty for a pass or two before the
+        -- rebuild request closes on it, and its markers are exactly what that
+        -- completion has to restore. Only an entry that stayed empty is forgotten.
+        if previous ~= nil then
+            if previous.EmptySince == nil then
+                previous.EmptySince = JobsTickCounter
+                previous.Tick = JobsTickCounter
+            elseif JobsTickCounter - previous.EmptySince >= 3 then
+                Approval.OrderEntries[key] = nil
+                Approval.OrderCount = Approval.OrderCount - 1
+            end
+        end
+        return false
+    end
+
+    if Approval.OrderEntries[key] == nil then
+        if Approval.OrderCount >= Approval.OrderCap then
+            local oldestKey, oldestTick = false, false
+            for otherKey, entry in pairs(Approval.OrderEntries) do
+                if oldestTick == false or (entry.Tick or 0) < oldestTick then
+                    oldestKey, oldestTick = otherKey, entry.Tick or 0
+                end
+            end
+            if oldestKey then
+                Approval.OrderEntries[oldestKey] = nil
+                Approval.OrderCount = Approval.OrderCount - 1
+            end
+        end
+        Approval.OrderCount = Approval.OrderCount + 1
+    end
+
+    JobsMetrics.OrdersCaptured = (JobsMetrics.OrdersCaptured or 0) + 1
+    Approval.OrderEntries[key] = {
+        Unit = unit,
+        Rally = rally,
+        Orders = orders,
+        Bp = rec.Bp,
+        DomainId = domain.Id,
+        Tick = JobsTickCounter,
+    }
+    return true
+end
+
+function Approval.ForgetOrders(position)
+    local key = PositionKey(position)
+    if Approval.OrderEntries[key] ~= nil then
+        Approval.OrderEntries[key] = nil
+        Approval.OrderCount = Approval.OrderCount - 1
+    end
+end
+
+--- v55: re-issue what the lost building was told to do. Consumed exactly once.
+function Approval.RestoreOrders(domain, job, target)
+    if target == nil or job == nil then
+        return 0
+    end
+
+    local key = PositionKey(job.Pos)
+    local entry = Approval.OrderEntries[key]
+    if entry == nil then
+        return 0
+    end
+    Approval.OrderEntries[key] = nil
+    Approval.OrderCount = Approval.OrderCount - 1
+
+    local restored = 0
+    if entry.Rally then
+        local rallyOk, issueRally = pcall(function()
+            return IssueFactoryRallyPoint
+        end)
+        if rallyOk and IsEngineFunction(issueRally) then
+            if pcall(issueRally, { target }, entry.Rally) then
+                restored = restored + 1
+            end
+        end
+    end
+
+    local orders = entry.Orders or {}
+    for index = 1, table.getn(orders) do
+        local order = orders[index]
+        local name = false
+        if order.Kind == "Move" then
+            name = "IssueMove"
+        elseif order.Kind == "Patrol" then
+            name = "IssuePatrol"
+        elseif order.Kind == "Attack" then
+            name = "IssueAttack"
+        elseif order.Kind == "Guard" then
+            name = "IssueGuard"
+        end
+        if name then
+            local readOk, issue = pcall(function()
+                if name == "IssueMove" then return IssueMove end
+                if name == "IssuePatrol" then return IssuePatrol end
+                if name == "IssueAttack" then return IssueAttack end
+                return IssueGuard
+            end)
+            local argument = order.Pos
+            if name == "IssueAttack" or name == "IssueGuard" then
+                argument = order.Target
+            end
+            if readOk and IsEngineFunction(issue) and argument ~= nil
+                and pcall(issue, { target }, argument)
+            then
+                restored = restored + 1
+            end
+        end
+    end
+
+    if restored > 0 then
+        JobsMetrics.StandingOrdersRestored = (JobsMetrics.StandingOrdersRestored or 0) + restored
+        if Approval.OrderLogs < Approval.OrderLogLimit then
+            Approval.OrderLogs = Approval.OrderLogs + 1
+            LOG(string.format(
+                "Supreme Commander Domain E6: restored %d rally/standing order(s) on the rebuilt building of domain %d at (%.1f, %.1f)",
+                restored,
+                domain.Id,
+                job.Pos[1],
+                job.Pos[3]
+            ))
+        end
+    end
+
+    return restored
+end
+
+--- v55: one queue read per engineer per pass tells who guards which building.
+function Approval.CaptureAssists(domain)
+    if Memo ~= false then
+        if Memo.AssistsCaptured then
+            return
+        end
+        Memo.AssistsCaptured = true
+    end
+
+    -- Guard relationships change when a player moves engineers around, not every
+    -- five seconds, and one queue read per engineer per pass was measurable in the
+    -- scan budget (test_performance_scaling): read them every eighth pass instead.
+    local interval = 8
+    if Approval.AssistScanPass ~= nil
+        and JobsTickCounter - Approval.AssistScanPass < interval
+    then
+        return
+    end
+    Approval.AssistScanPass = JobsTickCounter
+
+    local owner = domain and domain.Owner
+    if owner == nil then
+        return
+    end
+
+    local brainOk, brain = pcall(function()
+        return ArmyBrains[owner]
+    end)
+    if not brainOk or brain == nil then
+        return
+    end
+
+    local listOk, engineers = pcall(function()
+        return brain:GetListOfUnits(categories.ENGINEER, false)
+    end)
+    if not listOk or type(engineers) ~= "table" then
+        return
+    end
+
+    local scanned = 0
+    for _, engineer in pairs(engineers) do
+        scanned = scanned + 1
+        if scanned > 256 then
+            break
+        end
+        -- An idle engineer cannot be guarding anything, and in a big base most
+        -- engineers are idle: one cheap state read per engineer keeps the queue
+        -- reads down to the few units that actually have an order.
+        local idleOk, idle = pcall(function()
+            return engineer.Idle
+        end)
+        if IsEntity(engineer) and not engineer.Dead
+            and not (idleOk and idle == true)
+        then
+            local guarded = Approval.ReadGuardTarget(engineer)
+            if guarded then
+                local posOk, position = pcall(function()
+                    return guarded:GetPosition()
+                end)
+                if posOk and type(position) == "table" and IsFiniteNumber(position[1]) then
+                    local key = PositionKey(position)
+                    local entry = Approval.AssistEntries[key]
+                    if entry == nil then
+                        if Approval.AssistCount >= Approval.AssistCap then
+                            local oldestKey, oldestTick = false, false
+                            for otherKey, other in pairs(Approval.AssistEntries) do
+                                if oldestTick == false or (other.Tick or 0) < oldestTick then
+                                    oldestKey, oldestTick = otherKey, other.Tick or 0
+                                end
+                            end
+                            if oldestKey then
+                                Approval.AssistEntries[oldestKey] = nil
+                                Approval.AssistCount = Approval.AssistCount - 1
+                            end
+                        end
+                        entry = { Units = {}, Tick = JobsTickCounter }
+                        Approval.AssistEntries[key] = entry
+                        Approval.AssistCount = Approval.AssistCount + 1
+                    end
+                    entry.Tick = JobsTickCounter
+                    if table.getn(entry.Units) < 8 then
+                        table.insert(entry.Units, engineer)
+                    end
+                end
+            end
+        end
+    end
+end
+
+--- v55: the new building inherits the engineers that were assisting the old one.
+function Approval.RestoreAssists(domain, job, target)
+    if target == nil or job == nil then
+        return 0
+    end
+
+    local key = PositionKey(job.Pos)
+    local entry = Approval.AssistEntries[key]
+    if entry == nil then
+        return 0
+    end
+    Approval.AssistEntries[key] = nil
+    Approval.AssistCount = Approval.AssistCount - 1
+
+    local guardOk, issueGuard = pcall(function()
+        return IssueGuard
+    end)
+    if not guardOk or not IsEngineFunction(issueGuard) then
+        return 0
+    end
+
+    local restored = 0
+    local units = entry.Units or {}
+    for index = 1, table.getn(units) do
+        local engineer = units[index]
+        local aliveOk, alive = pcall(function()
+            return IsEntity(engineer) and not engineer.Dead
+        end)
+        if aliveOk and alive and pcall(issueGuard, { engineer }, target) then
+            restored = restored + 1
+        end
+    end
+
+    if restored > 0 then
+        JobsMetrics.GuardAssistsRestored = (JobsMetrics.GuardAssistsRestored or 0) + restored
+        if Approval.AssistLogs < Approval.AssistLogLimit then
+            Approval.AssistLogs = Approval.AssistLogs + 1
+            LOG(string.format(
+                "Supreme Commander Domain E5: %d assisting engineer(s) sent back to the rebuilt building of domain %d at (%.1f, %.1f)",
+                restored,
+                domain.Id,
+                job.Pos[1],
+                job.Pos[3]
+            ))
+        end
+    end
+
+    return restored
+end
+
+function Approval.ForgetAssists(position)
+    local key = PositionKey(position)
+    if Approval.AssistEntries[key] ~= nil then
+        Approval.AssistEntries[key] = nil
+        Approval.AssistCount = Approval.AssistCount - 1
+    end
 end
 
 local function DomainPendingRebuilds(domain)
@@ -5172,6 +5611,23 @@ local function FinishJob(domain, job, reason, closed)
             -- 1-minute rebuild-drought timer.
             domain.RebuildDroughtStartTick = JobsTickCounter
         end
+
+        if not closed then
+            -- v55: whichever path closes the request, the building that took the
+            -- cell inherits what the lost one was told to do - production queue
+            -- (E6), rally point and standing orders, assisting engineers. Every
+            -- restore consumes its entry, so a path that already restored is a
+            -- no-op here.
+            local finished = job.Target
+            if finished == false or finished == nil then
+                finished = Cascade.LiveStructureAtCell(domain, job.Pos)
+            end
+            if finished then
+                Approval.RestoreQueue(domain, job, finished)
+                Approval.RestoreOrders(domain, job, finished)
+                Approval.RestoreAssists(domain, job, finished)
+            end
+        end
     end
 
     if closed then
@@ -5609,30 +6065,11 @@ function Cascade.OrderUpgrade(domain, job, stepBp, structure, fromBp)
         return false
     end
 
-    -- v53: the engine must agree that this building may become the next rung - the
-    -- same answer the panel's Upgrade button gets, so tech the army has not reached
-    -- cannot be skipped (the field log had a T1 factory climbing straight into a
-    -- support factory). `Unit.UpgradesTo` is the engine's own "this is the next
-    -- upgrade" field and overrides a false answer, so a legal rung is never lost.
-    local techOk = true
-    if IsEngineFunction(structure.CanBuild) then
-        local readOk, canBuild = pcall(function()
-            return structure:CanBuild(target)
-        end)
-        if readOk then
-            techOk = canBuild and true or false
-        end
-    end
-    if not techOk then
-        local nextOk, upgradesTo = pcall(function()
-            return structure.UpgradesTo
-        end)
-        if nextOk and type(upgradesTo) == "string"
-            and string.lower(upgradesTo) == string.lower(target)
-        then
-            techOk = true
-        end
-    end
+    -- v53/v55: the engine must agree that this building may become the next rung,
+    -- but its build menu is not the only legal answer - upgrade-only blueprints
+    -- (mexes, radars, shields) are refused by CanBuild even when the chain is
+    -- exactly right. See Cascade.UpgradeAllowed.
+    local techOk, techReason = Cascade.UpgradeAllowed(structure, fromBp or job.TierStepFrom, target)
     if not techOk then
         job.TierTechWaits = (job.TierTechWaits or 0) + 1
         job.TierUpRetryTick = JobsTickCounter + Cascade.UpgradeRetryScans
@@ -5649,6 +6086,14 @@ function Cascade.OrderUpgrade(domain, job, stepBp, structure, fromBp)
                 job.Pos[3],
                 job.TierTechWaits
             ))
+            if (job.TierTechLogs or 0) == 1 then
+                LOG(string.format(
+                    "Supreme Commander Domain E4: job %s may not upgrade to %s yet (%s)",
+                    tostring(job.Key),
+                    tostring(target),
+                    tostring(techReason)
+                ))
+            end
         end
         return false
     end
@@ -5691,6 +6136,61 @@ function Cascade.OrderUpgrade(domain, job, stepBp, structure, fromBp)
         job.TierUpAttempts
     ))
     return true
+end
+
+--- v55: is an in-place upgrade of this very structure to `target` legal?
+---
+--- The v53 gate asked `structure:CanBuild(target)` and treated "no" as "wait for
+--- tech". game_2826667x.log showed the price: a mass extractor, a radar and a
+--- shield are *upgrade-only* blueprints - they never appear in an engineer's build
+--- menu, so CanBuild answers no to every one of them, and the T3 mex the player had
+--- built stayed a T1 forever. Three answers are legal, in this order:
+---   1. the blueprint chain: the target is upgraded from the building that stands
+---      here (`General.UpgradesFrom`), which no other faction's blueprint can be;
+---   2. the engine's own next-upgrade hint (`Unit.UpgradesTo`);
+---   3. the engine's build menu (support factories and other directly buildable
+---      rungs, where CanBuild is true and the chain does not apply).
+function Cascade.UpgradeAllowed(structure, fromBp, target)
+    local currentBp = fromBp
+    if type(currentBp) ~= "string" then
+        local bpOk, blueprint = pcall(function()
+            return structure:GetBlueprint()
+        end)
+        if bpOk and type(blueprint) == "table" then
+            currentBp = blueprint.BlueprintId
+        end
+    end
+    if type(currentBp) ~= "string" then
+        return false, "unknown"
+    end
+    if string.lower(currentBp) == string.lower(target) then
+        return false, "already"
+    end
+
+    local parent = Cascade.ParentBp(target)
+    if parent and string.lower(parent) == string.lower(currentBp) then
+        return true, "chain"
+    end
+
+    local hintOk, upgradesTo = pcall(function()
+        return structure.UpgradesTo
+    end)
+    if hintOk and type(upgradesTo) == "string"
+        and string.lower(upgradesTo) == string.lower(target)
+    then
+        return true, "engine"
+    end
+
+    if IsEngineFunction(structure.CanBuild) then
+        local readOk, canBuild = pcall(function()
+            return structure:CanBuild(target)
+        end)
+        if readOk and canBuild then
+            return true, "canbuild"
+        end
+    end
+
+    return false, "tech"
 end
 
 --- v47: the lower tier was ordered but not a single brick has been laid yet (the
@@ -5851,6 +6351,8 @@ function Cascade.Process(domain, job, rec)
         if rec and Cascade.IsRequested(rec.Bp, job.TierUpBp) then
             if job.Target then
                 Approval.RestoreQueue(domain, job, job.Target)
+                Approval.RestoreOrders(domain, job, job.Target)
+                Approval.RestoreAssists(domain, job, job.Target)
             end
             FinishJob(domain, job, "restored to the asked-for building", false)
             return true
@@ -6003,6 +6505,11 @@ local function ProcessJob(domain, job)
                     job.WorkStartedTick = false
                     job.AdoptedTick = JobsTickCounter
                     JobsDirty = true
+                    -- v55: the rung the chain just took inherits the rally point,
+                    -- the standing orders and the assisting engineers of the
+                    -- building it replaced.
+                    Approval.RestoreOrders(domain, job, replacement)
+                    Approval.RestoreAssists(domain, job, replacement)
                     return false
                 end
 
@@ -6094,6 +6601,8 @@ local function ProcessJob(domain, job)
                 end
 
                 Approval.RestoreQueue(domain, job, job.Target)
+                Approval.RestoreOrders(domain, job, job.Target)
+                Approval.RestoreAssists(domain, job, job.Target)
                 FinishJob(domain, job, "construction finished", false)
                 return
             end
@@ -6931,6 +7440,10 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
     local seenBuildingByKey = {}
     local count = 0
 
+    -- v55: who is assisting which building right now (one queue read per engineer
+    -- per pass). Done before the diff so a building lost this pass is covered.
+    Approval.CaptureAssists(domain)
+
     -- Lazily rebuilt unit -> true map of every job target in this domain; it is
     -- invalidated whenever a job is created, attached or finished below.
     local jobTargets = false
@@ -6978,7 +7491,13 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
                 -- Another structure standing here means the owner rebuilt the
                 -- cell: the demolition record has done its job.
                 Approval.ClearPosition(rec.Pos, rec.EntityId)
+                -- v55: the record keeps its unit. The E5 fallback keyed off
+                -- `rec.Unit` and always got nil, which is why a demolition log line
+                -- read "entity ?", and the rally/standing orders of a structure can
+                -- only be read from the unit itself.
+                rec.Unit = unit
                 Approval.CaptureQueue(domain, unit, rec)
+                Approval.CaptureOrders(domain, rec)
 
                 seen[unit] = rec
                 local pKey = PositionKey(rec.Pos)
@@ -7092,6 +7611,8 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
             -- neither must a queued rebuild for this cell.
             ForgetModBuild(position)
             Approval.ForgetQueue(position)
+            Approval.ForgetOrders(position)
+            Approval.ForgetAssists(position)
             local droppedPending = ScanMemory.DropPendingRebuild(domain, position)
             local closedJobs = ScanMemory.CloseRebuildAt(domain, pKey)
             -- v52: the cell is not "waiting to be restored" any more - it is a
@@ -7856,6 +8377,13 @@ end
 
 function GetJobsSnapshot()
     return BuildJobsSnapshot()
+end
+
+--- v55: read-only verdict of the in-place upgrade rule - "may this building become
+--- that blueprint?". Used by the tests, and the answer a game log reader needs when
+--- a building refuses to climb.
+function GetUpgradeVerdict(structure, fromBp, target)
+    return Cascade.UpgradeAllowed(structure, fromBp, target)
 end
 
 --- v38: read-only view of the parking plan - who stands where and why. Used by
