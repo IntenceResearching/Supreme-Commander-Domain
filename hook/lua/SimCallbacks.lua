@@ -66,32 +66,11 @@ do
             end)
         end
 
-        -- E5: a completed Ctrl+K must never be rebuilt. FAF routes the command
-        -- through Callbacks.ToggleSelfDestruct (lua/SimCallbacks.lua ->
-        -- lua/selfdestruct.lua), so the mod remembers the owner's intent before
-        -- the original handler starts its five second countdown. A second Ctrl+K
-        -- on the same units clears the mark again (toggle off).
-        local function WrapSelfDestruct(callbackName)
-            local previous = Callbacks[callbackName]
-            if type(previous) ~= "function" then
-                -- v52: silence here meant "owner demolitions are invisible to the
-                -- mod" without a single line in the log. Say it out loud instead.
-                WARN("Supreme Commander Domain E5: FAF has no "
-                    .. tostring(callbackName)
-                    .. " callback; owner self-destructs of domain structures cannot be tracked")
-                return
-            end
-
-            Callbacks[callbackName] = function(data, units)
-                GuardedRun("self-destruct intent", function()
-                    prototype.MarkOwnerSelfDestruct(units)
-                end)
-                return previous(data, units)
-            end
-        end
-
-        WrapSelfDestruct("ToggleSelfDestruct")
-        WrapSelfDestruct("SelfDestruct")
+        -- E5: a completed Ctrl+K must never be rebuilt. v54: the wrapper is
+        -- installed by the Sim module itself (MarkOwnerSelfDestruct /
+        -- Approval.EnsureSelfDestructObserver) and re-asserted on every scan pass,
+        -- because this chunk cannot reach FAF's local DoCallback and another mod
+        -- hooking the same file can replace whatever we put on the table here.
 
         -- v30: the desync fingerprint lives in its own passive mod
         -- (`desync-probe/`), so this gameplay mod no longer writes diagnostic
