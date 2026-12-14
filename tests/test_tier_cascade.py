@@ -526,63 +526,102 @@ class TierCascadeTests(unittest.TestCase):
             assert(JobCount(1) <= 1, "jobs: " .. tostring(JobCount(1)))
         """)
 
-    def test_the_engine_decides_whether_the_building_may_become_the_next_rung(self):
-        """v53: a T1 factory must not climb into tech the army has not reached."""
+    def test_an_upgrade_only_rung_is_climbed_even_when_the_build_menu_says_no(self):
+        """v55: game_2826667x.log — the T3 mex stayed a T1 forever.
+
+        Mass extractors, radars and shields are upgrade-only blueprints: they never
+        appear in an engineer's build menu, so `structure:CanBuild` answers no to
+        every one of them. The v53 gate took that as "wait for tech" and the post-
+        rebuild climb never started. The blueprint chain is the authority instead.
+        """
         lua = self.runtime()
         lua.execute(HELPERS + RECT + r"""
             __blueprints = {
-                ueb0303 = { General = { UpgradesFrom = "ueb0101" } },
-                ueb0301 = { General = { UpgradesFrom = "ueb0201" } },
-                ueb0201 = { General = { UpgradesFrom = "ueb0101" } },
-                ueb0101 = { General = {} },
+                ueb1103 = { General = { UpgradesFrom = "ueb1102" } },
+                ueb1102 = { General = { UpgradesFrom = "ueb1101" } },
+                ueb1101 = { General = {} },
             }
 
-            local hq = makeStructure({ 15, 0, 15 }, { Bp = "ueb0303" })
-            local t2 = makeJobEngineer({ 12, 0, 12 })
-            t2.CanBuild = function(self, blueprintId) return blueprintId == "ueb0101" end
+            local mex = makeStructure({ 15, 0, 15 }, { Bp = "ueb1103" })
+            local engineer = makeJobEngineer({ 12, 0, 12 })
+            engineer.CanBuild = function(self, blueprintId) return blueprintId == "ueb1101" end
 
-            ArmyBrains[1].Structures = { hq }
-            ArmyBrains[1].Engineers = { t2 }
+            ArmyBrains[1].Structures = { mex }
+            ArmyBrains[1].Engineers = { engineer }
             RosterTick()
 
-            hq.Dead = true
+            -- A T3 mex cannot be placed on an empty cell: the rebuild puts T1 there.
+            mex.Dead = true
             ArmyBrains[1].Structures = {}
             RosterTick()
             for _ = 1, 60 do
                 RosterTick()
             end
+            assert(table.getn(buildCalls) == 1, "calls: " .. tostring(table.getn(buildCalls)))
 
-            local interim = makeStructure({ 15, 0, 15 }, { Bp = "ueb0101", Built = true, Progress = 0.4 })
-            -- The engine reports the build menu of this building: nothing above T1
-            -- is available yet.
-            interim.CanBuild = function(self, blueprintId) return false end
-            ArmyBrains[1].Structures = { interim }
+            local t1 = makeStructure({ 15, 0, 15 }, { Bp = "ueb1101", Built = true, Progress = 0.4 })
+            -- The engine's build menu of a mex refuses both upgrade-only rungs.
+            t1.CanBuild = function(self, blueprintId) return false end
+            ArmyBrains[1].Structures = { t1 }
             RosterTick()
-            interim.Built = false
-            interim.Idle = true
-            RosterTick()
-            t2.Idle = true
-            t2.Queue = {}
-            RosterTick()
+            t1.Built = false
+            t1.Idle = true
+            engineer.Idle = true
+            engineer.Queue = {}
 
-            assert(table.getn(upgradeCalls) == 0,
-                "upgrades: " .. tostring(table.getn(upgradeCalls)))
-            assert(jobMetrics().CascadeTechWaits >= 1,
-                "waits: " .. tostring(jobMetrics().CascadeTechWaits))
-            assert(JobCount(1) == 1, "the request stays open")
-
-            -- The engine's own "this is the next upgrade" field overrides a false
-            -- answer, so a legal rung is never lost to a broken CanBuild.
-            interim.UpgradesTo = "ueb0303"
-            interim.CanBuild = function(self, blueprintId) return false end
             for _ = 1, 14 do
                 RosterTick()
             end
-            assert(table.getn(upgradeCalls) == 1,
-                "upgrades after the engine named the rung itself: "
-                .. tostring(table.getn(upgradeCalls)))
-            assert(upgradeCalls[1].BlueprintId == "ueb0303",
-                "got " .. tostring(upgradeCalls[1].BlueprintId))
+
+            assert(table.getn(upgradeCalls) >= 1,
+                "the chain must be climbed: " .. tostring(table.getn(upgradeCalls)))
+            assert(upgradeCalls[1].BlueprintId == "ueb1102",
+                "one rung at a time, got " .. tostring(upgradeCalls[1].BlueprintId))
+        """)
+
+    def test_the_upgrade_rule_names_every_legal_answer_and_no_other(self):
+        """v55: chain first, then the engine's hint, then the build menu."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                ueb1103 = { General = { UpgradesFrom = "ueb1102" } },
+                ueb1102 = { General = { UpgradesFrom = "ueb1101" } },
+                ueb1101 = { General = {} },
+                zeb9501 = { General = {} },
+            }
+
+            local function structure(bp, canBuild, upgradesTo)
+                return {
+                    BlueprintId = bp,
+                    UpgradesTo = upgradesTo,
+                    GetBlueprint = function(self)
+                        return { BlueprintId = self.BlueprintId, General = {} }
+                    end,
+                    CanBuild = function(self, other) return canBuild end,
+                }
+            end
+
+            -- 1) the blueprint chain: a mex climbs to the next rung although its
+            --    build menu refuses every upgrade-only blueprint.
+            local ok, why = GetUpgradeVerdict(structure("ueb1101", false), "ueb1101", "ueb1102")
+            assert(ok == true and why == "chain", tostring(ok) .. "/" .. tostring(why))
+
+            -- 2) the engine's own next-upgrade hint.
+            ok, why = GetUpgradeVerdict(structure("ueb0303", false, "ueb0303"), "ueb0101", "ueb0303")
+            assert(ok == true and why == "engine", tostring(ok) .. "/" .. tostring(why))
+
+            -- 3) the build menu, for rungs with no chain at all.
+            ok, why = GetUpgradeVerdict(structure("ueb0101", true), "ueb0101", "ueb0303")
+            assert(ok == true and why == "canbuild", tostring(ok) .. "/" .. tostring(why))
+
+            -- 4) a rung nothing explains is refused - this is what keeps a building
+            --    from drifting into another faction's blueprint.
+            ok, why = GetUpgradeVerdict(structure("zeb9501", false), "zeb9501", "ueb1102")
+            assert(ok == false and why == "tech", tostring(ok) .. "/" .. tostring(why))
+
+            -- 5) and a building is never "upgraded" into what it already is.
+            ok, why = GetUpgradeVerdict(structure("ueb1101", true), "ueb1101", "ueb1101")
+            assert(ok == false and why == "already", tostring(ok) .. "/" .. tostring(why))
         """)
 
     def test_a_support_factory_is_never_replaced_by_a_lower_tier(self):
