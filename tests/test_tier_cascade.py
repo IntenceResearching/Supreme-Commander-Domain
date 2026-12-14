@@ -579,6 +579,122 @@ class TierCascadeTests(unittest.TestCase):
                 "one rung at a time, got " .. tostring(upgradeCalls[1].BlueprintId))
         """)
 
+    def test_a_mex_chain_that_only_knows_its_base_climbs_one_tier_at_a_time(self):
+        """v56: mex T2/T3 reach the base through UpgradesFromBase, not a chain.
+
+        Read as "the next rung", a T1 mex is then asked to become a T3 mex in one
+        go - an upgrade the engine silently ignores. The engine itself is asked
+        which rung is legal: `Unit:CanBuild` names the T2 mex, so the T2 mex is
+        what gets ordered.
+        """
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                ueb1103 = { General = { UpgradesFromBase = "ueb1101" } },
+                ueb1102 = { General = { UpgradesFromBase = "ueb1101" } },
+                -- The forward pointer is the only data that names the next tier.
+                ueb1101 = { General = { UpgradesTo = "ueb1102" } },
+            }
+
+            local mex = makeStructure({ 15, 0, 15 }, { Bp = "ueb1103" })
+            local engineer = makeJobEngineer({ 12, 0, 12 })
+            engineer.Buildables = { ueb1101 = true }
+
+            ArmyBrains[1].Structures = { mex }
+            ArmyBrains[1].Engineers = { engineer }
+            RosterTick()
+
+            mex.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            for _ = 1, 20 do
+                RosterTick()
+            end
+
+            local t1 = makeStructure({ 15, 0, 15 }, { Bp = "ueb1101", Built = true, Progress = 0.4 })
+            -- The engine's build menu of a mex: only the next tier is legal.
+            t1.CanBuild = function(self, blueprintId) return blueprintId == "ueb1102" end
+            ArmyBrains[1].Structures = { t1 }
+            RosterTick()
+            t1.Built = false
+            t1.Idle = true
+            engineer.Idle = true
+            engineer.Queue = {}
+
+            for _ = 1, 14 do
+                RosterTick()
+            end
+
+            assert(table.getn(upgradeCalls) >= 1,
+                "the mex must climb: " .. tostring(table.getn(upgradeCalls)))
+            assert(upgradeCalls[1].BlueprintId == "ueb1102",
+                "the rung the engine named, got " .. tostring(upgradeCalls[1].BlueprintId))
+        """)
+
+    def test_a_rung_the_engine_ignored_is_replaced_by_another(self):
+        """v56: a refused upgrade throws nothing - it is simply ignored.
+
+        The mod therefore watches the blueprint after ordering: if it did not move
+        and nothing is under construction, that rung is remembered as tried and the
+        next pass picks another one.
+        """
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                ueb1103 = { General = { UpgradesFrom = "ueb1102" } },
+                ueb1102 = { General = { UpgradesFrom = "ueb1101" } },
+                ueb1101 = { General = {} },
+            }
+
+            -- The engine takes the T2 rung and quietly ignores anything else.
+            IssueUpgrade = function(units, blueprintId)
+                local unit = units[1]
+                table.insert(upgradeCalls, { Unit = unit, BlueprintId = blueprintId })
+                if blueprintId ~= "ueb1102" then
+                    return nil
+                end
+                unit.Built = true
+                unit.Work = 0
+                return { commandType = 20, blueprintId = blueprintId }
+            end
+
+            local mex = makeStructure({ 15, 0, 15 }, { Bp = "ueb1103" })
+            local engineer = makeJobEngineer({ 12, 0, 12 })
+            engineer.Buildables = { ueb1101 = true }
+            ArmyBrains[1].Structures = { mex }
+            ArmyBrains[1].Engineers = { engineer }
+            RosterTick()
+
+            mex.Dead = true
+            ArmyBrains[1].Structures = {}
+            RosterTick()
+            for _ = 1, 20 do
+                RosterTick()
+            end
+
+            local t1 = makeStructure({ 15, 0, 15 }, { Bp = "ueb1101", Built = true, Progress = 0.4 })
+            t1.CanBuild = function(self, blueprintId) return blueprintId == "ueb1103" end
+            ArmyBrains[1].Structures = { t1 }
+            RosterTick()
+            t1.Built = false
+            t1.Idle = true
+            engineer.Idle = true
+            engineer.Queue = {}
+
+            for _ = 1, 24 do
+                RosterTick()
+            end
+
+            assert(table.getn(upgradeCalls) >= 2,
+                "calls: " .. tostring(table.getn(upgradeCalls)))
+            assert(upgradeCalls[1].BlueprintId == "ueb1103",
+                "first the rung the menu claimed: " .. tostring(upgradeCalls[1].BlueprintId))
+            assert(upgradeCalls[2].BlueprintId == "ueb1102",
+                "then the one the engine takes: " .. tostring(upgradeCalls[2].BlueprintId))
+            assert((jobMetrics().CascadeSilentRefusals or 0) >= 1,
+                "refusals: " .. tostring(jobMetrics().CascadeSilentRefusals))
+        """)
+
     def test_the_upgrade_rule_names_every_legal_answer_and_no_other(self):
         """v55: chain first, then the engine's hint, then the build menu."""
         lua = self.runtime()

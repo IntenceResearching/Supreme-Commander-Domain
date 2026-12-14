@@ -79,6 +79,7 @@ local Cascade = {
     MaxSkip = 8,              -- never walk more than the upgrade chain
     UpgradeAttempts = 6,      -- upgrade orders tried before the job waits quietly
     UpgradeRetryScans = 12,   -- 60 s between two upgrade attempts
+    RungProbeScans = 2,       -- 10 s to see whether the engine took a rung
     PreemptAttempts = 3,      -- how often a walking order may be handed upward
     -- v53: a cell that swallows orders without ever growing a building (blocked
     -- ground, a structure the mod cannot see) is retried rarely instead of every
@@ -5964,6 +5965,154 @@ function Cascade.NextStep(currentBp, requestedBp)
     return false
 end
 
+--- v56: FAF's forward pointer of an upgrade chain - the blueprint this one
+--- becomes. A mex chain has no step-wise UpgradesFrom (T2 and T3 both point at the
+--- base), so the forward pointer is the only data that names the next tier.
+function Cascade.UpgradesToBp(blueprintId)
+    if type(blueprintId) ~= "string" then
+        return false
+    end
+
+    local bp = LookupBlueprintTable(blueprintId)
+    local general = bp and bp.General
+    local upTo = general and (general.UpgradesTo or general.UpgradesToBase)
+    if type(upTo) ~= "string" or string.len(upTo) == 0 or upTo == "none" then
+        return false
+    end
+    if string.lower(upTo) == string.lower(blueprintId) then
+        return false
+    end
+    return upTo
+end
+
+--- v56: does the forward chain of `fromBp` reach `targetBp`? Used so a forward
+--- pointer is never followed away from what the domain actually lost.
+function Cascade.ReachesBp(fromBp, targetBp)
+    local levelBp = fromBp
+    local visited = {}
+    for _ = 1, 12 do
+        if string.lower(levelBp) == string.lower(targetBp) then
+            return true
+        end
+        if visited[levelBp] then
+            return false
+        end
+        visited[levelBp] = true
+
+        local nextBp = Cascade.UpgradesToBp(levelBp)
+        if not nextBp then
+            return false
+        end
+        levelBp = nextBp
+    end
+
+    return false
+end
+
+--- v56: every rung between the building that stands here and what the request
+--- asks for, nearest first.
+---
+--- `NextStep` answers this for a step-wise chain, but a mex chain is not
+--- step-wise in the blueprint data: T2 and T3 point at the *base* through
+--- `General.UpgradesFromBase`, so "the next rung" reads as T3 and the engine
+--- silently ignores an upgrade that skips a tier. Listing the candidates lets the
+--- engine pick: `ChooseRung` asks `Unit:CanBuild` about each one.
+function Cascade.RungCandidates(currentBp, requestedBp)
+    if type(currentBp) ~= "string" or type(requestedBp) ~= "string" then
+        return {}
+    end
+
+    local chain, visited = {}, {}
+    local levelBp = requestedBp
+    for _ = 1, 12 do
+        if visited[levelBp] then
+            break
+        end
+        visited[levelBp] = true
+        if string.lower(levelBp) ~= string.lower(currentBp) then
+            table.insert(chain, levelBp)
+        end
+
+        local parent = Cascade.ParentBp(levelBp)
+        if not parent or string.lower(parent) == string.lower(currentBp) then
+            break
+        end
+        levelBp = parent
+    end
+
+    -- chain was collected from the request downwards; nearest first is the
+    -- reverse of that.
+    local candidates = {}
+    for index = table.getn(chain), 1, -1 do
+        table.insert(candidates, chain[index])
+    end
+    return candidates
+end
+
+--- v56: which rung to order, and why. `Unit:CanBuild` is not used as a veto any
+--- more (v53 learned that upgrade-only blueprints make it say no to legal rungs) -
+--- it is used to *choose*: the first candidate the engine says yes to wins, then
+--- the nearest one the job has not tried yet.
+function Cascade.ChooseRung(structure, currentBp, requestedBp, tried)
+    local chain = Cascade.RungCandidates(currentBp, requestedBp)
+
+    -- The forward pointer of the chain ("this blueprint becomes that one"). It is
+    -- the only data naming the next tier of a mex chain, so it is a candidate -
+    -- but only a step the chain really takes from here, and only after every rung
+    -- the chain itself offers.
+    local forward = Cascade.UpgradesToBp(currentBp)
+    if forward then
+        local parent = Cascade.ParentBp(forward)
+        if not parent or string.lower(parent) ~= string.lower(currentBp) then
+            forward = false
+        elseif string.lower(forward) == string.lower(requestedBp) then
+            forward = false               -- already a chain candidate
+        end
+    end
+
+    local function untried(candidate)
+        return not (tried ~= nil and tried[candidate])
+    end
+
+    -- The engine is the oracle: the first rung it says yes to wins. This is how a
+    -- mex climbs one tier at a time even when the chain data only knows the base.
+    if IsEngineFunction(structure and structure.CanBuild) then
+        for index = 1, table.getn(chain) do
+            local candidate = chain[index]
+            if untried(candidate) then
+                local ok, canBuild = pcall(function()
+                    return structure:CanBuild(candidate)
+                end)
+                if ok and canBuild then
+                    return candidate, "engine"
+                end
+            end
+        end
+        if forward and untried(forward) then
+            local ok, canBuild = pcall(function()
+                return structure:CanBuild(forward)
+            end)
+            if ok and canBuild then
+                return forward, "engine-forward"
+            end
+        end
+    end
+
+    -- Nothing the engine would confirm: the nearest rung not tried yet, then the
+    -- forward pointer as the last resort.
+    for index = 1, table.getn(chain) do
+        local candidate = chain[index]
+        if untried(candidate) then
+            return candidate, "chain"
+        end
+    end
+    if forward and untried(forward) then
+        return forward, "forward"
+    end
+
+    return false, false
+end
+
 --- v47: is the player producing from this factory right now? An upgrade order
 --- drops whatever the factory was building, so the cascade waits for it to fall
 --- idle instead of wiping the player's queue.
@@ -6123,6 +6272,15 @@ function Cascade.OrderUpgrade(domain, job, stepBp, structure, fromBp)
     if fromBp then
         job.TierStepFrom = fromBp
     end
+
+    -- v56: remember what was asked for, so the next passes can see whether the
+    -- engine actually took it. A refused upgrade throws nothing - it is simply
+    -- ignored - and a mex that was asked to skip a tier looked exactly like a
+    -- building nobody had ordered anything for.
+    job.TierAwaitingBp = target
+    job.TierAwaitingFrom = fromBp or job.TierStepFrom
+    job.TierAwaitingTick = JobsTickCounter
+
     JobsMetrics.CascadeUpgrades = (JobsMetrics.CascadeUpgrades or 0) + 1
     JobsDirty = true
     LOG(string.format(
@@ -6372,12 +6530,45 @@ function Cascade.Process(domain, job, rec)
         if rec and rec.BeingBuilt then
             job.TierUpAttempts = 0
             job.TierUpRetryTick = 0
+            job.TierAwaitingBp = false
             return false
+        end
+
+        -- v56: did the engine take the rung we ordered? A refused upgrade throws
+        -- nothing, it is ignored - and then the request sat there for ever while
+        -- the building stayed a tier below. If the blueprint did not move and
+        -- nothing is under construction, that rung is recorded as tried and the
+        -- next pass picks another one.
+        if rec and job.TierAwaitingBp
+            and JobsTickCounter - (job.TierAwaitingTick or 0) >= Cascade.RungProbeScans
+        then
+            local moved = type(rec.Bp) == "string" and type(job.TierAwaitingFrom) == "string"
+                and string.lower(rec.Bp) ~= string.lower(job.TierAwaitingFrom)
+            if not moved then
+                job.TierTried = job.TierTried or {}
+                job.TierTried[job.TierAwaitingBp] = true
+                job.TierStepBp = false
+                job.TierUpRetryTick = 0
+                JobsMetrics.CascadeSilentRefusals = (JobsMetrics.CascadeSilentRefusals or 0) + 1
+                JobsDirty = true
+                if not job.TierRefusedLogged then
+                    job.TierRefusedLogged = true
+                    LOG(string.format(
+                        "Supreme Commander Domain E4: job %s asked %s at (%.1f, %.1f) to become %s and the engine did not take it - trying another rung of the chain",
+                        tostring(job.Key),
+                        tostring(job.TierAwaitingFrom or "?"),
+                        job.Pos[1],
+                        job.Pos[3],
+                        tostring(job.TierAwaitingBp)
+                    ))
+                end
+            end
+            job.TierAwaitingBp = false
         end
 
         local stepBp = false
         if rec and job.TierUpBp and not Cascade.IsRequested(rec.Bp, job.TierUpBp) then
-            stepBp = Cascade.NextStep(rec.Bp, job.TierUpBp)
+            stepBp = Cascade.ChooseRung(rec.Unit, rec.Bp, job.TierUpBp, job.TierTried)
             if stepBp and stepBp ~= job.TierStepBp then
                 job.TierStepBp = stepBp
                 job.TierStepFrom = rec.Bp
