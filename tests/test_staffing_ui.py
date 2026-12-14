@@ -179,6 +179,33 @@ function RowTexts()
     end
     return rows
 end
+--- v61: the list scrollbar is a Bitmap with the dim panel colour, parented to the
+--- client group. Tests reach it the same way the player sees it: by colour.
+function ScrollThumb()
+    local window = Windows[table.getn(Windows)]
+    if not window then
+        return nil
+    end
+    for _, bitmap in pairs(Bitmaps) do
+        if bitmap.color == "ffb9b9b9" and bitmap.parent == window.ClientGroup then
+            return bitmap
+        end
+    end
+    return nil
+end
+
+--- Rows that are painted right now (the pool keeps created controls, v61 hides the
+--- ones outside the viewport instead of destroying them).
+function VisibleRows()
+    local shown = {}
+    local rows = RowTexts()
+    for index = 1, table.getn(rows) do
+        if rows[index].visible then
+            table.insert(shown, rows[index])
+        end
+    end
+    return shown
+end
 Shapes = {}
 Meshes = {}
 storedPreferences = {}
@@ -464,21 +491,25 @@ class StaffingUiTests(unittest.TestCase):
             -- v41: the stock frame itself is translucent and our own wash is
             -- semi-transparent, so the map stays visible under the panel.
             assert(window.windowAlpha == 0.6, "the window frame is translucent")
-            local frameBitmap, fillBitmap = nil, nil
+            local frameBitmap, fillBitmap, scrollThumb = nil, nil, nil
             local glowPlates = 0
             for _, bitmap in pairs(Bitmaps) do
                 if bitmap.color == "66ffd479" then
                     glowPlates = glowPlates + 1
-                elseif not frameBitmap then
+                elseif bitmap.color == "cc5e7c8c" then
                     frameBitmap = bitmap
-                else
+                elseif bitmap.color == "730b0f12" then
                     fillBitmap = bitmap
+                elseif bitmap.color == "ffb9b9b9" then
+                    scrollThumb = bitmap      -- v61: the list scrollbar
                 end
             end
             assert(frameBitmap ~= nil and fillBitmap ~= nil, "a frame and a fill")
             assert(frameBitmap.color == "cc5e7c8c")
             assert(fillBitmap.color == "730b0f12", "the fill is about 45% opaque")
             assert(fillBitmap.hitTestDisabled, "the backdrop never eats clicks")
+            assert(scrollThumb ~= nil, "v61: the list has a scrollbar")
+            assert(scrollThumb.hidden == true, "no thumb while the list fits")
             -- v45: no plate is painted over a button any more. The v41 plate
             -- stayed on the two buttons that never went through the glow code.
             assert(glowPlates == 0, "no glow plate over a button")
@@ -1277,11 +1308,14 @@ class StaffingUiTests(unittest.TestCase):
                 "empty hint, got " .. tostring(freshRows[1].text))
         """)
 
-    def test_domain_panel_clamps_rows_to_the_window_height(self):
-        lua = self.runtime(
-            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
-            "OnUIDestroyed = OnUIDestroyed"
-        )
+    def test_the_list_never_grows_the_window(self):
+        """v61: adding domains must not resize the panel by itself.
+
+        v35 grew the window on every new domain ("панель растёт с каждой записью",
+        image-16.png), and the growth also ignored whatever size the player had
+        given the window, so the rows ended up outside the frame.
+        """
+        lua = self.runtime("CreateButtons = CreateButtons, ProcessSync = ProcessSync")
         lua.execute(r"""
             local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
             local batch = {}
@@ -1298,43 +1332,45 @@ class StaffingUiTests(unittest.TestCase):
             prototype.ProcessSync(batch)
 
             prototype.CreateButtons({})
-            -- v35/v45: the expanded panel grows itself until every row is on
-            -- screen (40 px of chrome + the two header lines + 15 px a row).
-            assert(table.getn(RowTexts()) == 20, "rows painted: " .. tostring(table.getn(RowTexts())))
-            assert(Windows[1].Height() == 40 + 38 + 8 + 20 * 15,
-                "panel height, got " .. tostring(Windows[1].Height()))
-            assert(Texts[1].text == "20 domains | 20 eng | rep 0 reb 0 | unbuilt 0",
-                "summary, got " .. tostring(Texts[1].text))
+            local window = Windows[1]
+            assert(window.Height() == 340 and window.Width() == 600,
+                "the panel keeps the size it was given")
 
-            -- Every shown row is a real domain and the pool never grows.
+            -- The viewport: 340 px of window, 40 px of chrome, two header lines
+            -- and the padding leave 254 px of rows, which is 16 rows of 15 px.
+            assert(table.getn(RowTexts()) == 16, "rows painted: " .. tostring(table.getn(RowTexts())))
+            assert(Texts[1].text == "20 domains | 20 eng | rep 0 reb 0 | unbuilt 0 | +4 below",
+                "summary, got " .. tostring(Texts[1].text))
             assert(RowTexts()[1].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 1/6")
 
-            -- The growth stops at the row limit instead of running off the
-            -- screen; the rest is reachable with the mouse wheel.
+            -- Forty more domains change the counters, not the window.
             for id = 21, 60 do
                 prototype.ProcessSync({ { Action = "upsert", Domain = {
                     Id = id, Owner = 1, Polygon = polygon, StaffCount = 1 } } })
             end
-            assert(table.getn(RowTexts()) == 32, "row limit, got " .. tostring(table.getn(RowTexts())))
-            assert(string.find(Texts[1].text, "+28 below", 1, true) ~= nil,
+            assert(window.Height() == 340, "the window never grows by itself, got "
+                .. tostring(window.Height()))
+            assert(table.getn(RowTexts()) == 16, "the viewport is fixed, got "
+                .. tostring(table.getn(RowTexts())))
+            assert(string.find(Texts[1].text, "+44 below", 1, true) ~= nil,
                 "summary, got " .. tostring(Texts[1].text))
         """)
 
-    def test_the_domain_list_grows_and_scrolls(self):
-        """v35: a base with dozens of domains is a list, not a wall of "+N below".
+    def test_the_domain_list_scrolls_instead_of_growing(self):
+        """v35/v61: a base with dozens of domains is a scrolling list.
 
-        game_28259025 had fifteen domains: the panel only painted as many rows as
-        the window happened to fit and offered no way to reach the rest.
+        game_28259025 had fifteen domains: the panel painted only the rows the
+        window fitted and offered no way to reach the rest. Since v61 the place
+        for them is the wheel and the scrollbar, not a taller window.
         """
         lua = self.runtime(
             "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
-            "ScrollPanel = ScrollPanel, AnimateVisuals = AnimateVisuals"
+            "ScrollPanel = ScrollPanel, AnimateVisuals = AnimateVisuals, "
+            "OnUIDestroyed = OnUIDestroyed"
         )
         lua.execute(r"""
             prototype.CreateButtons({})
             local window = Windows[1]
-            -- The mock client group follows the window, exactly as in the game.
-            -- v45 opens expanded, so the list is already there.
             assert(Groups[3].hidden == false)
 
             local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
@@ -1351,18 +1387,15 @@ class StaffingUiTests(unittest.TestCase):
             table.insert(batch, snapshot)
             prototype.ProcessSync(batch)
 
-            -- The window grows itself to fit the rows it has, up to 32 of them.
-            -- 40 px chrome + two header lines, the padding and 32 rows of 15 px.
-            assert(window.Height() == 40 + 38 + 8 + 32 * 15,
-                "the panel grows to its row limit, got " .. tostring(window.Height()))
-            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | +8 below",
+            assert(window.Height() == 340, "the window stays put, got " .. tostring(window.Height()))
+            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | +24 below",
                 "summary, got " .. tostring(Texts[1].text))
             assert(RowTexts()[1].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
-            assert(RowTexts()[32].text == "#32  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+            assert(RowTexts()[16].text == "#16  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
 
             -- Scrolling by hand.
             assert(prototype.ScrollPanel(4) == true)
-            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | 4 above | +4 below",
+            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | 4 above | +20 below",
                 "scrolled summary, got " .. tostring(Texts[1].text))
             assert(RowTexts()[1].text == "#5  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
 
@@ -1377,40 +1410,90 @@ class StaffingUiTests(unittest.TestCase):
             assert(RowTexts()[1].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6",
                 "one event scrolls at most four notches and stops at the top, got "
                     .. tostring(RowTexts()[1].text))
-            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | +8 below")
+            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | +24 below")
             window.OnMouseWheel(window, 0)      -- noise is ignored
             assert(RowTexts()[1].text == "#1  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
 
             -- The ends clamp instead of scrolling into empty space.
             assert(prototype.ScrollPanel(1000) == true)
-            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | 8 above",
+            assert(Texts[1].text == "40 domains | 40 eng | rep 0 reb 0 | unbuilt 0 | 24 above",
                 "bottom summary, got " .. tostring(Texts[1].text))
-            assert(RowTexts()[32].text == "#40  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
+            assert(RowTexts()[16].text == "#40  eng 1  rep 0  reb 0  unbuilt 0  wrk 0/6")
             assert(prototype.ScrollPanel(5) == false, "already at the bottom")
 
             -- A new domain keeps the end in view while the list is at the end.
             prototype.ProcessSync({ { Action = "upsert", Domain = {
                 Id = 41, Owner = 1, Polygon = polygon, StaffCount = 1 } } })
-            assert(string.sub(RowTexts()[32].text, 1, 3) == "#41",
-                "the newest domain stays visible, got " .. tostring(RowTexts()[32].text))
+            assert(string.sub(RowTexts()[16].text, 1, 3) == "#41",
+                "the newest domain stays visible, got " .. tostring(RowTexts()[16].text))
 
-            -- Dragging the window shorter shows fewer rows without a new sync.
-            prototype.ScrollPanel(-1000)
-            -- 40 px chrome + two header lines + padding + ten rows of 15 px.
+            -- v61: the scrollbar thumb says where in the list the player is. The
+            -- viewport is 254 px for 41 rows, so the thumb is 254 * 16 / 41 = 99
+            -- px tall and sits at the bottom while the list is scrolled to the end.
+            local thumb = ScrollThumb()
+            assert(thumb ~= nil, "the list has a scrollbar")
+            assert(thumb.hidden == false, "the thumb is shown while the list overflows")
+            assert(thumb.Bottom() - thumb.Top() == 99,
+                "thumb height, got " .. tostring(thumb.Bottom() - thumb.Top()))
+            assert(thumb.Top() == 38 + (254 - 99),
+                "the thumb reaches the bottom, got " .. tostring(thumb.Top()))
+
+            -- Nothing to scroll, nothing to show.
+            prototype.OnUIDestroyed()
+            prototype.ProcessSync({ { Action = "upsert", Domain = {
+                Id = 1, Owner = 1, Polygon = polygon, StaffCount = 1 } } })
+            prototype.CreateButtons({})
+            assert(ScrollThumb().hidden == true, "one row needs no scrollbar")
+        """)
+
+    def test_the_list_follows_a_manually_resized_window(self):
+        """v61: the frame is the viewport, so dragging it shorter hides rows at once.
+
+        image-17.png: 22 rows painted over a window body about 170 px tall. The
+        row count was the one from the last sync - the stock window is resizable
+        (CreateWindowStd is called with lockSize = false) and remembers its size,
+        but the mod never listened to OnResize/OnResizeSet.
+        """
+        lua = self.runtime("CreateButtons = CreateButtons, ProcessSync = ProcessSync")
+        lua.execute(r"""
+            prototype.CreateButtons({})
+            local window = Windows[1]
+            local polygon = { {0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10} }
+            for id = 1, 40 do
+                prototype.ProcessSync({ { Action = "upsert", Domain = {
+                    Id = id, Owner = 1, Polygon = polygon, StaffCount = 1 } } })
+            end
+            assert(table.getn(VisibleRows()) == 16,
+                "full viewport, got " .. tostring(table.getn(VisibleRows())))
+
+            -- The player drags the bottom edge up: 10 rows of list left.
             window.Bottom:Set(window.Top() + 40 + 38 + 8 + 10 * 15)
-            prototype.AnimateVisuals(0.016)
-            assert(Texts[1].text == "41 domains | 41 eng | rep 0 reb 0 | unbuilt 0 | +31 below",
-                "a short window, got " .. tostring(Texts[1].text))
-            local shortRows = RowTexts()
-            assert(shortRows[10].visible == true and shortRows[11].visible == false,
-                "the short window shows exactly ten rows")
+            window.OnResizeSet(window)
 
-            -- A very tall window still stops at the row pool limit, so the row
-            -- list can never grow without bound.
+            assert(table.getn(VisibleRows()) == 10,
+                "the list follows the frame at once, got " .. tostring(table.getn(VisibleRows())))
+            -- And every painted row really is inside the window: the rows area is
+            -- 150 px of client height, so ten rows of 15 px fit and an eleventh
+            -- would paint over the map.
+            local rows = RowTexts()
+            for index = 1, 10 do
+                assert((index - 1) * 15 + 15 <= 150,
+                    "row " .. index .. " would leave the frame")
+                assert(rows[index].visible == true, "row " .. index .. " is painted")
+            end
+            assert(window.Width() == 600, "a vertical drag does not change the width")
+
+            -- A taller window shows more rows, up to the row pool limit.
             window.Bottom:Set(window.Top() + 40 + 38 + 8 + 60 * 15)
-            prototype.AnimateVisuals(0.016)
-            assert(RowTexts()[32].visible == true and table.getn(RowTexts()) == 32,
-                "the row list stops at PanelRowLimit, got " .. tostring(table.getn(RowTexts())))
+            window.OnResize()
+            assert(table.getn(VisibleRows()) == 32,
+                "never more than PanelRowLimit rows, got " .. tostring(table.getn(VisibleRows())))
+
+            -- Back to the size it opened with.
+            window.Bottom:Set(window.Top() + 340)
+            window.OnResizeSet(window)
+            assert(table.getn(VisibleRows()) == 16,
+                "back to 16 rows, got " .. tostring(table.getn(VisibleRows())))
         """)
 
     def test_panel_pin_locks_the_position_and_missing_window_api_is_survivable(self):

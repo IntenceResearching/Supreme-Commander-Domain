@@ -1,6 +1,6 @@
 name = "Supreme Commander Domain"
-uid = "supreme_commander_domain_60"
-version = 60
+uid = "supreme_commander_domain_61"
+version = 61
 copyright = "Copyright © 2026 MacJoystick. Distributed under the FAF vault license; hooked FAF/GPG game files remain under their original copyrights."
 description = "Domains auto-repair, rebuild and upgrade a marked base area. Built by MacJoystick with AI assistance; FAF vault license; not affiliated with GPG or FAF; hooked files keep their original copyrights."
 author = "MacJoystick"
