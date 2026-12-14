@@ -224,9 +224,12 @@ local function makeWindow(parent, title, icon, pin, config, lockSize, lockPositi
     window.SetPositionLock = function(self, locked) self.positionLocked = locked end
     window.ClientGroup = makeGroup()
     -- The client area follows the window frame, so folding the panel (which
-    -- shrinks the window) narrows the list exactly as it does in the game.
-    window.ClientGroup.Width = function() return window.Width() - 20 end
-    window.ClientGroup.Height = function() return window.Height() - 40 end
+    -- shrinks the window) narrows the list exactly as it does in the game. The
+    -- insets are the engine's own (lua/maui/window.lua): 5 px side borders, a
+    -- 30 px title group and an 8 px bottom border - 10 px of width and 38 px of
+    -- height that no mod gets to use.
+    window.ClientGroup.Width = function() return window.Width() - 10 end
+    window.ClientGroup.Height = function() return window.Height() - 38 end
     window.OnClose = false
     window.OnPinCheck = false
     window.OnConfigClick = false
@@ -446,7 +449,8 @@ class StaffingUiTests(unittest.TestCase):
             assert(Buttons[5].label.text == "Change Activity")
 
             local window = Windows[1]
-            -- v41: the caption fits the folded 166 px column; the stock title
+            -- v41: the caption fits the folded button column (166 px of client
+            -- width, 176 px of window since v60); the stock title
             -- bar cannot clip, so a long name would paint past the frame.
             assert(window.Title == "SC Domains")
             -- v26 default spot: under the resource bar, right of the unit card.
@@ -485,7 +489,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(Groups[3].hidden == false)
             assert(window.Pinned == true)
             -- Folded, the panel is exactly the button column: five buttons.
-            assert(window.minimumResize[1] == 166)
+            assert(window.minimumResize[1] == 176)
             assert(window.minimumResize[2] == 210)
             assert(Buttons[1].width == 150 and Buttons[1].height == 26)
             -- Vertical column: one x for all five, and one row each.
@@ -1566,7 +1570,7 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
             -- v45: the panel opens expanded, so the list has its column already.
 
-            local columnWidth = 600 - 20 - 166 - 10 - 8
+            local columnWidth = 600 - 10 - 166 - 10 - 8
             local function fits(textControl)
                 assert(textControl.clipToWidth == true, "every line is clipped")
                 assert(textControl:TextAdvance() <= textControl.Right() - textControl.Left(),
@@ -1607,15 +1611,65 @@ class StaffingUiTests(unittest.TestCase):
             assert(Groups[3].hidden == false)
 
             prototype.TogglePanelCollapsed()   -- fold
-            assert(window.Width() == 166, "folded width, got " .. tostring(window.Width()))
+            assert(window.Width() == 176, "folded width, got " .. tostring(window.Width()))
             assert(Texts[1].visible == false, "the summary is hidden while folded")
             assert(Texts[2].visible == false, "the jobs line is hidden while folded")
             assert(Groups[3].hidden == true)
 
             prototype.TogglePanelCollapsed()   -- unfold again
-            assert(window.Width() >= 472, "the list gets its column back")
+            assert(window.Width() >= 486, "the list gets its column back")
             assert(Texts[1].visible == true and Texts[2].visible == true)
             assert(Groups[3].hidden == false)
+        """)
+
+    def test_folded_panel_keeps_every_button_inside_the_client_area(self):
+        """v60: the window frame eats 10 px of width and 38 px of height before a
+        mod gets an inch. The folded window is the button column plus that chrome,
+        so all five buttons sit inside the client area with the panel padding on
+        every side. The mock keeps the engine's own insets (lua/maui/window.lua),
+        so dropping either chrome from the folded size fails here - v59 left the
+        height out and the last button hung below the frame, v60 found the width.
+        """
+        lua = self.runtime("CreateButtons = CreateButtons, TogglePanelCollapsed = TogglePanelCollapsed")
+        lua.execute(r"""
+            local PADDING = 8        -- PanelLayout.Padding
+            local BUTTON_WIDTH = 150
+            local BUTTON_HEIGHT = 26
+            local BUTTON_GAP = 6
+
+            prototype.CreateButtons({})
+            local window = Windows[1]
+            prototype.TogglePanelCollapsed()   -- fold to the button column
+
+            local client = window.ClientGroup
+            local neededWidth = PADDING + BUTTON_WIDTH + PADDING
+            local neededHeight = PADDING + 5 * BUTTON_HEIGHT + 4 * BUTTON_GAP + PADDING
+            -- Width is exact: the column and the two paddings, nothing left over.
+            assert(client.Width() == neededWidth,
+                "folded client width, got " .. tostring(client.Width()))
+            -- Height carries the 2 px of slack the chrome constant keeps on top
+            -- of the frame's real 38 px, so the last button never touches it.
+            assert(client.Height() >= neededHeight,
+                "folded client height, got " .. tostring(client.Height()))
+            assert(client.Height() <= neededHeight + 4,
+                "the folded panel wastes height: " .. tostring(client.Height())
+                    .. " vs " .. tostring(neededHeight))
+
+            assert(table.getn(Buttons) == 5, "five buttons")
+            for index = 1, table.getn(Buttons) do
+                local button = Buttons[index]
+                assert(button.x == PADDING, "button " .. index .. " keeps the left margin")
+                assert(button.y == PADDING + (index - 1) * (BUTTON_HEIGHT + BUTTON_GAP),
+                    "button " .. index .. " keeps its row")
+                assert(button.x + button.width + PADDING <= client.Width(),
+                    "button " .. index .. " runs past the client area on the right: "
+                        .. tostring(button.x + button.width + PADDING) .. " > "
+                        .. tostring(client.Width()))
+                assert(button.y + button.height + PADDING <= client.Height(),
+                    "button " .. index .. " runs past the client area at the bottom: "
+                        .. tostring(button.y + button.height + PADDING) .. " > "
+                        .. tostring(client.Height()))
+            end
         """)
 
 
@@ -1874,7 +1928,7 @@ class StaffingUiTests(unittest.TestCase):
             -- The X of the panel folds it down to the button column instead of
             -- raising into the engine.
             Windows[1].OnClose()
-            assert(Windows[1].Width() == 166, "folded width, got " .. tostring(Windows[1].Width()))
+            assert(Windows[1].Width() == 176, "folded width, got " .. tostring(Windows[1].Width()))
             -- v59: folded height carries the window chrome, so the last button
             -- (Activity) sits inside the frame instead of hanging past it.
             assert(Windows[1].Height() == 210, "folded height, got " .. tostring(Windows[1].Height()))

@@ -260,9 +260,9 @@ local ApplyVisualVisibility = false
 -- (image-4.png, image-5.png): the stock top-left corner stacks the resource bar
 -- (about 66 px tall) and the selected-unit order row (about 120 px tall, roughly
 -- 265 px wide), plus a column of unit icons down the left edge. The panel opens
--- right of and below all three, and it starts collapsed so it covers no map
--- until the player wants the list. The preference id gains a suffix because a
--- stored v19-v26 position would otherwise win over the new default; the panel
+-- right of and below all three (expanded since v45; the title-bar close button
+-- still folds it to the button column). The preference id gains a suffix because
+-- a stored v19-v26 position would otherwise win over the new default; the panel
 -- stays freely draggable and remembers where it is put.
 local PanelPreferenceId = "supreme_commander_domain_panel_v3"
 local PanelDefaultLeft = 200
@@ -288,20 +288,33 @@ local PanelLayout = {
     ListMinWidth = 300,     -- the list never gets narrower than this
     RowsTop = 2 * PanelRowHeight + 8,   -- two header lines above the rows
 }
--- Window height spent on the title bar and frame: the remainder is split
--- between the two header lines and the domain rows. It has to be declared before
--- the folded height below, because the buttons live in the window's client group
--- and that group is exactly this much shorter than the window.
-local PanelWindowChrome = 40
+-- The chrome is not ours: it comes from FA's own window class
+-- (lua/maui/window.lua). The title group is 30 px tall from the window top, the
+-- bottom corner/border is 8 px (`_cornerSize`), and the side borders are 5 px
+-- each (`_borderSize`). The client group - where every button, header line and
+-- row lives - is therefore 38 px shorter and 10 px narrower than the window.
+--
+-- Both numbers are declared before the folded size below, because a folded panel
+-- is exactly the button column plus the chrome around it, and getting either one
+-- wrong hangs the last button outside the frame (v59: height, v60: width).
+local PanelWindowChrome = 40            -- 30 (title) + 8 (bottom border) + 2 slack
+local PanelWindowChromeWidth = 5 + 5    -- left border + right border
 -- Folded panel: only the button column, so a collapsed panel is a clean vertical
 -- bar instead of an empty box.
 --
--- v59: the folded height now includes the window chrome. Without it the last
--- button (Activity) hung outside the window's bottom edge - the field screenshot
--- from the collapsed panel showed it half past the frame, because the five buttons
--- need Padding * 2 + 5 * ButtonHeight + 4 * ButtonGap inside the client group,
--- which is PanelWindowChrome shorter than the window itself.
-local PanelCollapsedWidth = PanelLayout.Padding * 2 + PanelLayout.ButtonWidth
+-- v59: the folded height includes the window chrome. Without it the last button
+-- (Activity) hung outside the window's bottom edge - the field screenshot from
+-- the collapsed panel showed it half past the frame, because the five buttons
+-- need Padding * 2 + 5 * ButtonHeight + 4 * ButtonGap of client height, which is
+-- PanelWindowChrome shorter than the window itself.
+--
+-- v60: the same for the width. The client group is 10 px narrower than the
+-- window, so a folded window built from the button column alone was 10 px too
+-- narrow for it: the column needs 166 px of client width and got 156, which put
+-- the right 2 px of every button on the frame border (the left padding read 13 px
+-- against 3 px on the right).
+local PanelButtonColumnWidth = PanelLayout.Padding * 2 + PanelLayout.ButtonWidth
+local PanelCollapsedWidth = PanelWindowChromeWidth + PanelButtonColumnWidth
 local PanelCollapsedHeight = PanelWindowChrome + PanelLayout.Padding * 2
     + PanelLayout.ButtonCount * PanelLayout.ButtonHeight
     + (PanelLayout.ButtonCount - 1) * PanelLayout.ButtonGap
@@ -1536,7 +1549,7 @@ local function GetPanelColumnWidth()
             return Panel.ClientGroup.Width()
         end)
         if ok and IsFiniteNumber(width) then
-            return math.max(width - PanelCollapsedWidth - PanelLayout.ListGap - PanelLayout.Padding, 0)
+            return math.max(width - PanelButtonColumnWidth - PanelLayout.ListGap - PanelLayout.Padding, 0)
         end
     end
 
@@ -1816,9 +1829,9 @@ end
 -- Rows are plain Text controls: they do not clip, so a long list used to paint
 -- over the buttons (game_28256372 screenshot). Only as many rows as fit between
 -- the jobs line and the buttons are shown; the rest is reported in the summary.
--- The capacity is taken from the expanded height, not from the live group: the
--- panel opens collapsed, and a folded group would otherwise report every row as
--- hidden.
+-- The capacity is taken from the expanded height, not from the live group: once
+-- the player folds the panel, a folded group would otherwise report every row as
+-- hidden and the summary would claim the list is empty.
 local function GetPanelRowsHeight()
     if PanelRowsGroup and not PanelCollapsed then
         local ok, value = pcall(PanelRowsGroup.Height, PanelRowsGroup)
@@ -3154,8 +3167,10 @@ end
 
 local function CreatePanelTexts(client)
     -- v41: the two summary lines sit above the list column, not above the
-    -- buttons: the button column owns the left edge of the panel.
-    local columnLeft = PanelCollapsedWidth + PanelLayout.ListGap
+    -- buttons: the button column owns the left edge of the panel. The offset is
+    -- in client coordinates, so it uses the column width, not the folded window
+    -- width (which also carries the side chrome since v60).
+    local columnLeft = PanelButtonColumnWidth + PanelLayout.ListGap
 
     PanelSummary = UIUtil.CreateText(client, "", PanelRowFontSize, UIUtil.bodyFont, true)
     PanelSummary:DisableHitTest()
@@ -3180,7 +3195,7 @@ local function CreatePanelRowsGroup(client)
     LayoutHelpers.AtLeftTopIn(
         PanelRowsGroup,
         client,
-        PanelCollapsedWidth + PanelLayout.ListGap,
+        PanelButtonColumnWidth + PanelLayout.ListGap,
         PanelLayout.RowsTop
     )
     PanelRowsGroup:DisableHitTest()
