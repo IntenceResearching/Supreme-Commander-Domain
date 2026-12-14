@@ -486,7 +486,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(window.Pinned == true)
             -- Folded, the panel is exactly the button column: five buttons.
             assert(window.minimumResize[1] == 166)
-            assert(window.minimumResize[2] == 170)
+            assert(window.minimumResize[2] == 210)
             assert(Buttons[1].width == 150 and Buttons[1].height == 26)
             -- Vertical column: one x for all five, and one row each.
             for index = 1, 5 do
@@ -1249,10 +1249,11 @@ class StaffingUiTests(unittest.TestCase):
             local top = window.Top()
             assert(rowsGroup.hidden == false)
             assert(window.Bottom.Get() == top + 340)
-            -- Folded the panel is the five-button column, 170 px tall.
+            -- Folded the panel is the five-button column plus the window chrome,
+            -- 210 px tall (v59: the Activity button used to hang past the frame).
             window.OnClose()
             assert(rowsGroup.hidden == true)
-            assert(window.Bottom.Get() == top + 170)
+            assert(window.Bottom.Get() == top + 210)
             window.OnClose()
             assert(rowsGroup.hidden == false)
             assert(window.Bottom.Get() == top + 340)
@@ -1874,7 +1875,9 @@ class StaffingUiTests(unittest.TestCase):
             -- raising into the engine.
             Windows[1].OnClose()
             assert(Windows[1].Width() == 166, "folded width, got " .. tostring(Windows[1].Width()))
-            assert(Windows[1].Height() == 170, "folded height, got " .. tostring(Windows[1].Height()))
+            -- v59: folded height carries the window chrome, so the last button
+            -- (Activity) sits inside the frame instead of hanging past it.
+            assert(Windows[1].Height() == 210, "folded height, got " .. tostring(Windows[1].Height()))
 
             -- And the reason is in the log, once.
             local warned = 0

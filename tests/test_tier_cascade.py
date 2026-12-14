@@ -695,6 +695,62 @@ class TierCascadeTests(unittest.TestCase):
                 "refusals: " .. tostring(jobMetrics().CascadeSilentRefusals))
         """)
 
+    def test_an_upgrade_never_crosses_a_faction(self):
+        """v59: game_28266928.log had urb0102 -> zrb9502 refused six times."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                urb1102 = { General = { FactionName = "Cybran",
+                                        UpgradesFrom = "urb1101" } },
+                urb1101 = { General = { FactionName = "Cybran" } },
+                zrb9502 = { General = { FactionName = "Seraphim" } },
+            }
+
+            local structure = {
+                BlueprintId = "urb1101",
+                GetBlueprint = function(self)
+                    return { BlueprintId = self.BlueprintId, General = {} }
+                end,
+                CanBuild = function(self, other) return true end,
+            }
+
+            local ok, why = GetUpgradeVerdict(structure, "urb1101", "urb1102")
+            assert(ok == true and why == "chain", tostring(ok) .. "/" .. tostring(why))
+
+            ok, why = GetUpgradeVerdict(structure, "urb1101", "zrb9502")
+            assert(ok == false and why == "faction", tostring(ok) .. "/" .. tostring(why))
+        """)
+
+    def test_a_mobile_unit_on_the_cell_is_not_adopted_as_the_next_rung(self):
+        """v59: the engine was asked to turn a Cybran engineer into a structure."""
+        lua = self.runtime()
+        lua.execute(HELPERS + RECT + r"""
+            __blueprints = {
+                zrb9502 = { General = { FactionName = "Seraphim" } },
+                urb0102 = { General = { FactionName = "Cybran" } },
+            }
+
+            local tower = makeStructure({ 15, 0, 15 }, { Bp = "zrb9502" })
+            local engineer = makeJobEngineer({ 12, 0, 12 })
+            ArmyBrains[1].Structures = { tower }
+            ArmyBrains[1].Engineers = { engineer }
+            RosterTick()
+
+            -- The tower is lost; a mobile unit happens to stand on the cell.
+            local walker = makeStructure({ 15, 0, 15 }, { Bp = "urb0102" })
+            walker.Blueprint = { BlueprintId = "urb0102", CategoriesHash = { ENGINEER = true },
+                                 Categories = { "ENGINEER" } }
+            tower.Dead = true
+            ArmyBrains[1].Structures = { walker }
+            for _ = 1, 6 do
+                RosterTick()
+            end
+
+            assert(table.getn(upgradeCalls) == 0,
+                "no upgrade may be ordered on a mobile unit: "
+                    .. tostring(table.getn(upgradeCalls)))
+        """)
+
     def test_the_upgrade_rule_names_every_legal_answer_and_no_other(self):
         """v55: chain first, then the engine's hint, then the build menu."""
         lua = self.runtime()
