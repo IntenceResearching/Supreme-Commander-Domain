@@ -3818,6 +3818,7 @@ function MarkOwnerSelfDestruct(units)
         return 0, 0
     end
 
+
     local marked, cleared = 0, 0
     for index = 1, table.getn(units) do
         local unit = units[index]
@@ -3825,6 +3826,7 @@ function MarkOwnerSelfDestruct(units)
             return IsEntity(unit) and not unit.Dead
         end)
         if aliveOk and alive then
+            local key = Approval.Key(unit)
             local pendingOk, pending = pcall(function()
                 return unit.SelfDestructThread
             end)
@@ -3832,8 +3834,17 @@ function MarkOwnerSelfDestruct(units)
                 -- This click toggles an already running countdown off.
                 if Approval.Clear(unit) then
                     cleared = cleared + 1
+                    -- v54: more than one wrapper can be alive at once (another mod
+                    -- may chain ours on the SimCallbacks table). The second one
+                    -- would see no countdown left and mark the cell again, turning
+                    -- the cancel back into a demolition - remember the clear for
+                    -- this pass.
+                    Approval.ClearedPass = Approval.ClearedPass or {}
+                    Approval.ClearedPass[tostring(key)] = JobsTickCounter
                 end
-            elseif Approval.Record(unit, "self-destruct") then
+            elseif (Approval.ClearedPass or {})[tostring(key)] ~= JobsTickCounter
+                and Approval.Record(unit, "self-destruct")
+            then
                 marked = marked + 1
             end
         end
@@ -3851,40 +3862,47 @@ function MarkOwnerSelfDestruct(units)
     return marked, cleared
 end
 
---- v53: keeps the owner's self-destruct intent observable whatever other mods do
---- with the SimCallbacks table.
+--- v53/v54: keeps the owner's self-destruct intent observable whatever other mods
+--- do with the SimCallbacks table.
 ---
 --- game_28266541.log: three self-destruct orders (148, 14 and 224 units) and not a
---- single recorded intent, although FAF does have the callback we hook. A second
---- mod (platoonsquadgenerator) hooks the same /lua/simcallbacks.lua right after us
---- and can drop our wrapper from `Callbacks` without a word. The dispatcher itself
---- is a global function, so wrapping that instead - and re-asserting it on every
---- scan pass - cannot be undone silently.
+--- single recorded intent, although the wrapper was installed at hook time. A
+--- second mod (platoonsquadgenerator) hooks the same /lua/simcallbacks.lua right
+--- after us, so the entry can be replaced under our feet. Re-asserting the wrapper
+--- from the Sim side on every scan pass closes that hole.
+---
+--- The dispatcher itself (DoCallback) is a *local* of FAF's simcallbacks.lua and
+--- hidden behind strict globals: game_28266675.log died on "access to nonexistent
+--- global variable DoCallback" in every roster slice. Only the global Callbacks
+--- table is reachable from here, and it is read through pcall for the same reason.
 function Approval.EnsureSelfDestructObserver()
-    local dispatcher = DoCallback
-    if not IsEngineFunction(dispatcher) then
+    local ok, callbacks = pcall(function()
+        return Callbacks
+    end)
+    if not ok or type(callbacks) ~= "table" then
         return false
     end
-    if dispatcher == Approval.ObserverWrapper then
+
+    local current = callbacks.ToggleSelfDestruct
+    if not IsEngineFunction(current) then
+        if not Approval.MissingCallbackLogged then
+            Approval.MissingCallbackLogged = true
+            LOG("Supreme Commander Domain E5: FAF has no ToggleSelfDestruct callback;"
+                .. " owner self-destructs of domain structures cannot be tracked")
+        end
+        return false
+    end
+    if current == Approval.ObserverWrapper then
         return true
     end
 
-    local previous = dispatcher
-    local function observer(callbackName, data, units)
-        if callbackName == "ToggleSelfDestruct" then
-            pcall(MarkOwnerSelfDestruct, units)
-        end
-        return previous(callbackName, data, units)
+    local previous = current
+    local function observer(data, units)
+        pcall(MarkOwnerSelfDestruct, units)
+        return previous(data, units)
     end
 
-    local ok = pcall(function()
-        DoCallback = observer
-        return DoCallback == observer
-    end)
-    if not ok then
-        return false
-    end
-
+    callbacks.ToggleSelfDestruct = observer
     Approval.ObserverWrapper = observer
     return true
 end

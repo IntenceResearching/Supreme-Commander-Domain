@@ -341,18 +341,20 @@ class StaffRosterTests(unittest.TestCase):
             assert(staffed, "the Staff callback must assign the selection to the domain")
         """)
 
-    def test_self_destruct_hook_records_intent_and_calls_the_original(self):
+    def test_the_hook_leaves_the_self_destruct_entry_to_the_sim_module(self):
+        """v54: the wrapper moved into the Sim module.
+
+        This chunk cannot reach FAF's local DoCallback (strict globals killed every
+        roster slice in game_28266675.log), and a second mod hooking the same file
+        can replace anything installed here, so the module owns and re-asserts it.
+        """
         lua = self.runtime()
         lua.execute(r"""
-            marks = 0
             originals = 0
             simPrototype = {
                 Create = function() end,
                 RemoveAtPosition = function() end,
-                MarkOwnerSelfDestruct = function(units)
-                    marks = marks + table.getn(units)
-                    return table.getn(units), 0
-                end,
+                MarkOwnerSelfDestruct = function() end,
             }
             __active_mods = {
                 { uid = "supreme_commander_domain_20", location = "/mock-mod" },
@@ -362,15 +364,17 @@ class StaffRosterTests(unittest.TestCase):
                 originals = originals + 1
                 return "faf-result"
             end
+            fafSelfDestruct = Callbacks.ToggleSelfDestruct
         """)
         lua.execute(SIM_CALLBACK_SOURCE)
         result = lua.execute(r"""
             return Callbacks.ToggleSelfDestruct({ owner = 1 }, { {}, {} })
         """)
         self.assertEqual(result, "faf-result",
-                         "E5 must not swallow FAF's own self-destruct handling")
-        self.assertEqual(lua.globals().marks, 2)
+                         "E5 must never stand between FAF and its own handling")
         self.assertEqual(lua.globals().originals, 1)
+        self.assertTrue(lua.execute("return Callbacks.ToggleSelfDestruct == fafSelfDestruct"),
+                        "the hook must not install a second wrapper (it would double-mark)")
 
     def test_sim_callback_hook_matches_uid_prefix_only(self):
         lua = self.runtime()
