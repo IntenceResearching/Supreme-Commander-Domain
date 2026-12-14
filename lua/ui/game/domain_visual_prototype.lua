@@ -217,15 +217,17 @@ local Panel = false
 local PanelBackdrop = false
 local PanelFrame = false
 local PanelRowsGroup = false
+local PanelScrollThumb = false   -- v61: the thumb, false until the panel exists
 local PanelSummary = false
 local PanelJobsLine = false
 local PanelRows = {}
 local PanelActions = {}
 local PanelCollapsed = false
 local PanelExpandedHeight = false
--- v35: the list scrolls and the window grows itself to fit its rows, so a base
--- with fifteen or thirty domains is a list the player can read, not a wall of
--- "+N below" with no way to reach the rest.
+-- v35: the list scrolls, so a base with fifteen or thirty domains is a list the
+-- player can read instead of a wall of "+N below" with no way to reach the rest.
+-- v61: and it no longer resizes the window on top of that: the viewport is fixed
+-- (the size the player gave it), the overflow is the scrollbar's business.
 local PanelScroll = 0             -- index of the first visible row minus one
 local PanelRenderedCapacity = 0   -- rows painted last time (resize watch)
 local PanelRenderedCount = -1     -- domains painted last time (follow the end)
@@ -287,6 +289,9 @@ local PanelLayout = {
     ListGap = 10,           -- gap between the button column and the list
     ListMinWidth = 300,     -- the list never gets narrower than this
     RowsTop = 2 * PanelRowHeight + 8,   -- two header lines above the rows
+    -- v61: console-style scrollbar on the right edge of the list.
+    ScrollbarWidth = 3,
+    ScrollbarMinHeight = 12,
 }
 -- The chrome is not ours: it comes from FA's own window class
 -- (lua/maui/window.lua). The title group is 30 px tall from the window top, the
@@ -1829,14 +1834,24 @@ end
 -- Rows are plain Text controls: they do not clip, so a long list used to paint
 -- over the buttons (game_28256372 screenshot). Only as many rows as fit between
 -- the jobs line and the buttons are shown; the rest is reported in the summary.
--- The capacity is taken from the expanded height, not from the live group: once
--- the player folds the panel, a folded group would otherwise report every row as
--- hidden and the summary would claim the list is empty.
+--
+-- v61: the list is a fixed viewport, like the console or the chat - it never
+-- grows the window and never paints outside it. Two things are needed for that.
+-- First, the height comes from the window itself, not from the rows group: the
+-- group is a child of the client area and only follows it, so a frame in which
+-- the client had not been recomputed used to hand the list the height it had
+-- before the resize, and the extra rows painted straight over the map
+-- (image-17.png: 22 rows over a 170 px client area). Second, while the panel is
+-- folded the height is the expanded one, otherwise a folded group would report
+-- every row as hidden and the summary would claim the list is empty.
 local function GetPanelRowsHeight()
-    if PanelRowsGroup and not PanelCollapsed then
-        local ok, value = pcall(PanelRowsGroup.Height, PanelRowsGroup)
-        if ok and type(value) == "number" and value > 0 then
-            return value
+    if Panel and not PanelCollapsed then
+        local ok, value = pcall(Panel.Height, Panel)
+        if ok and IsFiniteNumber(value) and value > 0 then
+            return math.max(
+                value - PanelWindowChrome - PanelLayout.RowsTop - PanelLayout.Padding,
+                0
+            )
         end
     end
 
@@ -1863,46 +1878,12 @@ local function GetVisibleRowCount()
     return capacity
 end
 
---- v35: a list taller than the window is not something the player should have
---- to fix by guessing that the window can be resized. The panel grows itself to
---- fit its rows (up to PanelRowLimit); only a list longer than the screen
---- scrolls, and only then the "+N below" / "N above" counters matter.
-local function EnsurePanelFitsRows(count)
-    if not Panel or PanelCollapsed then
-        return
-    end
-
-    local rows = count
-    if rows > PanelRowLimit then
-        rows = PanelRowLimit
-    end
-    local needed = PanelWindowChrome + PanelLayout.RowsTop + PanelLayout.Padding + rows * PanelRowHeight
-
-    local heightOk, height = pcall(function()
-        return Panel.Height()
-    end)
-    if not heightOk or not IsFiniteNumber(height) or needed <= height then
-        return
-    end
-
-    pcall(function()
-        Panel.Bottom:Set(Panel.Top() + needed)
-    end)
-    if not PanelExpandedHeight or needed > PanelExpandedHeight then
-        PanelExpandedHeight = needed
-    end
-end
-
---- v35: opening the list is the player's "fit it to what you have" gesture.
-local function FitPanelToRows()
-    if not Panel then
-        return
-    end
-
-    local ids = GetPanelDomainIds()
-    EnsurePanelFitsRows(table.getn(ids))
-end
-
+--- v61: the list scrolls, it does not grow. v35 grew the window on every new
+--- domain ("панель растёт с каждой записью"), which made the panel climb down the
+--- screen by itself and pushed the rows past the frame when the player had sized
+--- the window by hand. Now the viewport is whatever the player made it, the rest
+--- of the list is reached with the wheel (ScrollPanel) and the scrollbar thumb.
+--- The "N above" / "+N below" counters stay in the summary line.
 local function GetPanelScrollMax(count)
     local capacity = GetVisibleRowCount()
     local max = count - capacity
@@ -1912,15 +1893,51 @@ local function GetPanelScrollMax(count)
     return max
 end
 
+--- v61: the scrollbar thumb. It says "the list continues" without stealing a
+--- column: a 3 px bar on the right edge of the list, sized by how much of the
+--- list is visible and moved by the scroll position.
+local function UpdatePanelScrollbar(count, capacity)
+    local bar = PanelScrollThumb
+    if not bar then
+        return
+    end
+
+    local scrollMax = count - capacity
+    local height = GetPanelRowsHeight()
+    if PanelCollapsed or scrollMax <= 0 or height < PanelLayout.ScrollbarMinHeight then
+        pcall(function()
+            bar:Hide()
+        end)
+        return
+    end
+
+    local thumbHeight = math.floor(height * capacity / count)
+    if thumbHeight < PanelLayout.ScrollbarMinHeight then
+        thumbHeight = PanelLayout.ScrollbarMinHeight
+    end
+    if thumbHeight > height then
+        thumbHeight = height
+    end
+    local travel = height - thumbHeight
+    local offset = 0
+    if travel > 0 then
+        offset = math.floor(travel * PanelScroll / scrollMax)
+    end
+
+    pcall(function()
+        local top = Panel.ClientGroup.Top() + PanelLayout.RowsTop + offset
+        bar.Top:Set(top)
+        bar.Bottom:Set(top + thumbHeight)
+        bar:Show()
+    end)
+end
+
 local function RenderPanel()
     local ids, showOthers = GetPanelDomainIds()
     local count = table.getn(ids)
 
-    -- Grow for new domains and for the first render, never on a plain re-render:
-    -- otherwise every frame would undo a window the player dragged smaller.
-    if PanelRenderedCount < 0 or count > PanelRenderedCount then
-        EnsurePanelFitsRows(count)
-    end
+    -- v61: no growth here any more. The window is the player's business (it is
+    -- resizable and remembers its size), the list is the viewport inside it.
     local staffTotal, repairTotal, rebuildTotal, unbuiltTotal = 0, 0, 0, 0
     local idleDomains = 0
 
@@ -2037,6 +2054,29 @@ local function RenderPanel()
 
     PanelRenderedCapacity = capacity
     PanelRenderedCount = count
+    UpdatePanelScrollbar(count, capacity)
+end
+
+--- v61: the stock window is freely resizable and remembers the size it was
+--- dragged to (lua/maui/window.lua saves it to the preference file), so the list
+--- has to follow the frame the moment the player lets go of it. Without this hook
+--- the painted row count was the one from the last sync, and the rows below the
+--- new edge kept painting over the map.
+local function HandlePanelResized()
+    if not Panel or PanelCollapsed then
+        return
+    end
+
+    local ok, height = pcall(Panel.Height, Panel)
+    if ok and IsFiniteNumber(height) and height > PanelMinimumHeight then
+        PanelExpandedHeight = height
+    end
+    local widthOk, width = pcall(Panel.Width, Panel)
+    if widthOk and IsFiniteNumber(width) and width > PanelMinimumWidth then
+        PanelExpandedWidth = width
+    end
+
+    RenderPanel()
 end
 
 --- v35: public so the wheel handler, tests and any future keybinding scroll the
@@ -2139,9 +2179,6 @@ local function TogglePanelCollapsed()
     end
 
     ApplyCollapsedState()
-    if not PanelCollapsed then
-        FitPanelToRows()
-    end
     RenderPanel()
 end
 
@@ -3129,6 +3166,19 @@ local function CreatePanelWindow(parent)
         HandlePanelWheelRotation(rotation)
     end
 
+    -- v61: the stock frame is resizable (lockSize = false) and remembers the size
+    -- it was dragged to, so the list has to follow the frame the moment the player
+    -- lets go of it. window.lua calls OnResize while dragging and OnResizeSet when
+    -- the drag ends; without those hooks the painted row count stayed the one from
+    -- the last sync and the extra rows kept painting over the map (image-17.png).
+    Panel.OnResize = function(self)
+        pcall(HandlePanelResized)
+    end
+
+    Panel.OnResizeSet = function(self)
+        pcall(HandlePanelResized)
+    end
+
     Panel.OnPinCheck = function(self, checked)
         if type(self.SetPositionLock) == "function" then
             self:SetPositionLock(checked)
@@ -3206,6 +3256,29 @@ local function CreatePanelRowsGroup(client)
     PanelRowsGroup.Height:Set(function()
         return math.max(client.Height() - PanelLayout.RowsTop - PanelLayout.Padding, 0)
     end)
+
+    -- v61: created after the rows group, so it draws over the rows; it is the
+    -- console-style cue that the list continues below (or above) the viewport.
+    local ok, thumb = pcall(function()
+        local bar = Bitmap(client)
+        bar:SetSolidColor(PanelColorDim)
+        bar:DisableHitTest()
+        bar.Left:Set(function()
+            return client.Left() + PanelButtonColumnWidth + PanelLayout.ListGap
+                + math.max(GetPanelColumnWidth() - PanelLayout.ScrollbarWidth, 0)
+        end)
+        bar.Right:Set(function()
+            return client.Left() + PanelButtonColumnWidth + PanelLayout.ListGap
+                + math.max(GetPanelColumnWidth(), 0)
+        end)
+        bar:Hide()
+        return bar
+    end)
+    if ok and thumb then
+        PanelScrollThumb = thumb
+    else
+        PanelScrollThumb = false
+    end
 end
 
 local function CreatePanelButtons(client)
@@ -3275,6 +3348,7 @@ local function ResetPanelState()
     PanelRows = {}
     PanelActions = {}
     PanelRowsGroup = false
+    PanelScrollThumb = false
     PanelSummary = false
     PanelJobsLine = false
     PanelFrame = false
