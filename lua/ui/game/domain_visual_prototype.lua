@@ -288,17 +288,25 @@ local PanelLayout = {
     ListMinWidth = 300,     -- the list never gets narrower than this
     RowsTop = 2 * PanelRowHeight + 8,   -- two header lines above the rows
 }
+-- Window height spent on the title bar and frame: the remainder is split
+-- between the two header lines and the domain rows. It has to be declared before
+-- the folded height below, because the buttons live in the window's client group
+-- and that group is exactly this much shorter than the window.
+local PanelWindowChrome = 40
 -- Folded panel: only the button column, so a collapsed panel is a clean vertical
 -- bar instead of an empty box.
+--
+-- v59: the folded height now includes the window chrome. Without it the last
+-- button (Activity) hung outside the window's bottom edge - the field screenshot
+-- from the collapsed panel showed it half past the frame, because the five buttons
+-- need Padding * 2 + 5 * ButtonHeight + 4 * ButtonGap inside the client group,
+-- which is PanelWindowChrome shorter than the window itself.
 local PanelCollapsedWidth = PanelLayout.Padding * 2 + PanelLayout.ButtonWidth
-local PanelCollapsedHeight = PanelLayout.Padding * 2
+local PanelCollapsedHeight = PanelWindowChrome + PanelLayout.Padding * 2
     + PanelLayout.ButtonCount * PanelLayout.ButtonHeight
     + (PanelLayout.ButtonCount - 1) * PanelLayout.ButtonGap
 local PanelMinimumHeight = PanelCollapsedHeight
 local PanelMinimumWidth = PanelCollapsedWidth + PanelLayout.ListGap + PanelLayout.ListMinWidth
--- Window height spent on the title bar and frame: the remainder is split
--- between the two header lines and the domain rows.
-local PanelWindowChrome = 40
 
 -- v21 view modes: which domains are drawn in the world at all. v28 adds the
 -- two "own" modes, so one button now walks five states in this order:

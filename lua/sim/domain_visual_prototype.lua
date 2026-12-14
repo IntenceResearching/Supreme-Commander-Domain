@@ -5920,6 +5920,22 @@ end
 --- v47: the blueprint `blueprintId` is upgraded in place from, or false when it
 --- stands on its own. Upgrade chains are one-directional blueprint data, so this
 --- is the only place that knows how to read them.
+--- v59: the faction a blueprint declares, read from the blueprint itself (never
+--- from a unit id prefix, which would tie the mod to vanilla naming).
+function Cascade.BlueprintFaction(blueprintId)
+    if type(blueprintId) ~= "string" then
+        return false
+    end
+
+    local bp = LookupBlueprintTable(blueprintId)
+    local general = bp and bp.General
+    local name = general and (general.FactionName or general.Faction)
+    if type(name) ~= "string" or string.len(name) == 0 then
+        return false
+    end
+    return name
+end
+
 function Cascade.ParentBp(blueprintId)
     if type(blueprintId) ~= "string" then
         return false
@@ -6162,7 +6178,12 @@ end
 --- it, and the rebuilt order was sent onto a cell that was already occupied - the
 --- engine ignores such an order silently, the engineer walks back, and the loop
 --- repeated for the whole match. The cell is the answer, the entity is not.
-function Cascade.LiveStructureAtCell(domain, position)
+--- v59: optionally `requestedBp` limits the answer to a unit that is on the chain
+--- of the request. An in-place upgrade replaces the unit, so the cell is adopted -
+--- but a *mobile* unit that happens to stand there is not the next rung of
+--- anything: game_28266928.log ordered a Cybran engineer to become a Seraphim
+--- structure six times before giving up.
+function Cascade.LiveStructureAtCell(domain, position, requestedBp)
     if type(position) ~= "table" then
         return false
     end
@@ -6181,6 +6202,25 @@ function Cascade.LiveStructureAtCell(domain, position)
                 return IsEntity(unit) and not unit.Dead
             end)
             if ok and alive then
+                local isStructure = UnitHasCategoryFlag(unit, categories and categories.STRUCTURE, "STRUCTURE")
+                if isStructure and type(requestedBp) == "string" then
+                    local bpOk, blueprint = pcall(function()
+                        return unit:GetBlueprint()
+                    end)
+                    local unitBp = bpOk and type(blueprint) == "table" and blueprint.BlueprintId or false
+                    if type(unitBp) ~= "string" or (
+                        not Cascade.IsRequested(unitBp, requestedBp)
+                        and not BlueprintUpgradesFrom(unitBp, requestedBp)
+                        and not BlueprintUpgradesFrom(requestedBp, unitBp)
+                    ) then
+                        -- Not on the chain of what the domain lost: leave the cell
+                        -- to the normal rebuild path.
+                        return false
+                    end
+                elseif not isStructure then
+                    return false
+                end
+
                 return unit
             end
         end
@@ -6323,6 +6363,19 @@ function Cascade.UpgradeAllowed(structure, fromBp, target)
     end
     if string.lower(currentBp) == string.lower(target) then
         return false, "already"
+    end
+
+    -- v59: an upgrade never crosses a faction. game_28266928.log had a Cybran
+    -- record asked to become a Seraphim blueprint (urb0102 -> zrb9502) and the
+    -- engine refused it six times; the pair came from a mobile unit adopted onto
+    -- the cell. A faction change is not an in-place upgrade, whatever the chain
+    -- of a modded blueprint set says.
+    local currentFaction = Cascade.BlueprintFaction(currentBp)
+    local targetFaction = Cascade.BlueprintFaction(target)
+    if currentFaction and targetFaction
+        and string.lower(currentFaction) ~= string.lower(targetFaction)
+    then
+        return false, "faction"
     end
 
     local parent = Cascade.ParentBp(target)
@@ -6689,7 +6742,7 @@ local function ProcessJob(domain, job)
                 -- dies exactly when the chain took a step. Whatever stands on the
                 -- cell now is that step - adopt it instead of calling the interim
                 -- lost and ordering the old tier under it again.
-                local replacement = Cascade.LiveStructureAtCell(domain, job.Pos)
+                local replacement = Cascade.LiveStructureAtCell(domain, job.Pos, job.TierUpBp)
                 if replacement then
                     job.Target = replacement
                     job.FoundedProgress = false
