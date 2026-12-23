@@ -2616,20 +2616,13 @@ ResolveBuildableBlueprint = function(unit, blueprintId)
         end
     end
 
-    -- A blueprint that carries General.UpgradesFrom is obtained *in place* from
-    -- its base: T2/T3 factories, mexes, radars, shields and command centres.
-    -- Some mods still expose those in the engineer's build menu (CanBuild says
-    -- yes), and building one from scratch next to its base is exactly what the
-    -- stress test produced: a "T2 HQ" under construction where only an upgrade
-    -- is possible, and a second foundation inside the standing building. So the
-    -- base of the chain is what gets built, never the upgrade blueprint.
-    local requestedBp = LookupBlueprintTable(blueprintId)
-    local requestedGeneral = requestedBp and requestedBp.General
-    local requestedUpFrom = requestedGeneral
-        and (requestedGeneral.UpgradesFrom or requestedGeneral.UpgradesFromBase)
-    local upgradeOnly = type(requestedUpFrom) == "string"
-        and string.len(requestedUpFrom) > 0
-        and requestedUpFrom ~= "none"
+    -- A blueprint with a parent in its upgrade chain is NOT automatically
+    -- upgrade-only: support factories, T2/T3 mexes, shields and radars are also
+    -- placed from scratch by engineers. The blueprint says so itself with a
+    -- BUILTBY...ENGINEER / COMMANDER category. Without one (HQ factories,
+    -- upgrade-only shields) it is obtained in place, even if some mod exposes it
+    -- in a build menu: ordering it from scratch gave an impossible "T2 HQ".
+    local upgradeOnly = not Cascade.Placeable(blueprintId)
 
     local directOk, reason = false, "blueprint only exists as an in-place upgrade; rebuilding its base instead"
     if not upgradeOnly then
@@ -2647,12 +2640,8 @@ ResolveBuildableBlueprint = function(unit, blueprintId)
     local currentId = blueprintId
     local fallbackBp, fallbackHops = false, 0
     for hops = 1, 8 do
-        local bp = LookupBlueprintTable(currentId)
-        local general = bp and bp.General
-        local parentId = general and (general.UpgradesFrom or general.UpgradesFromBase)
-        if type(parentId) ~= "string" or string.len(parentId) == 0
-            or parentId == "none" or visited[parentId]
-        then
+        local parentId = Cascade.ParentBp(currentId)
+        if not parentId or visited[parentId] then
             break
         end
         visited[parentId] = true
@@ -2662,7 +2651,7 @@ ResolveBuildableBlueprint = function(unit, blueprintId)
             -- scratch") is refused, and that is the impossible building the
             -- player reported. The highest such blueprint wins, so a T2 engineer
             -- rebuilds a T3 HQ as a T1 HQ, not as a T2 that cannot be placed.
-            if not Cascade.ParentBp(parentId) then
+            if Cascade.Placeable(parentId) then
                 if bucket ~= false then
                     bucket[blueprintId] = { Resolved = parentId, Hops = hops }
                 end
@@ -5936,6 +5925,91 @@ function Cascade.BlueprintFaction(blueprintId)
     return name
 end
 
+--- v62: can this blueprint be put on an empty cell by an engineer? A base of a
+--- chain always can; a higher rung only when the blueprint declares a builder
+--- category. Whether this particular engineer (and army - HQ restrictions) may
+--- do it is still the engine's answer (`Unit:CanBuild`).
+function Cascade.Placeable(blueprintId)
+    if not Cascade.ParentBp(blueprintId) then
+        return true
+    end
+
+    local bp = LookupBlueprintTable(blueprintId)
+    local list = bp and bp.Categories
+    if type(list) ~= "table" then
+        return false
+    end
+    for _, name in pairs(list) do
+        if type(name) == "string" and string.find(name, "^BUILTBY")
+            and (string.find(name, "ENGINEER$") or string.find(name, "COMMANDER$"))
+        then
+            return true
+        end
+    end
+    return false
+end
+
+function Cascade.HasCategory(blueprintId, wanted)
+    local bp = LookupBlueprintTable(blueprintId)
+    local list = bp and bp.Categories
+    if type(list) ~= "table" then
+        return false
+    end
+    for _, name in pairs(list) do
+        if name == wanted then
+            return true
+        end
+    end
+    return false
+end
+
+--- v62: is `blueprintId` a legal step towards `requestedBp` - either part of the
+--- chain the request comes from, or a building whose forward pointer leads there.
+--- An HQ factory and a support factory share only the T1 base.
+function Cascade.LeadsTo(blueprintId, requestedBp)
+    return Cascade.IsRequested(blueprintId, requestedBp)
+        or BlueprintUpgradesFrom(requestedBp, blueprintId)
+        or Cascade.ReachesBp(blueprintId, requestedBp)
+end
+
+--- v62: the factory on the cell took the other branch (HQ instead of support or
+--- the reverse). No upgrade order can bring it back.
+function Cascade.WrongVariant(currentBp, requestedBp)
+    if type(currentBp) ~= "string" or type(requestedBp) ~= "string" then
+        return false
+    end
+    return (Cascade.HasCategory(currentBp, "FACTORY") or Cascade.ParentBp(currentBp) ~= false)
+        and Cascade.HasCategory(requestedBp, "FACTORY")
+        and not Cascade.LeadsTo(currentBp, requestedBp)
+end
+
+--- v62: is the structure still working on something (upgrading, producing, or
+--- holding the upgrade in its queue)? Then an ordered upgrade is not yet refused.
+function Cascade.UpgradeRunning(unit, targetBp)
+    if unit == nil then
+        return false
+    end
+
+    local ok, running = pcall(function()
+        if unit.UnitBeingBuilt ~= nil and not unit.UnitBeingBuilt.Dead then
+            return true
+        end
+        if IsEngineFunction(unit.IsUnitState) and unit:IsUnitState("Upgrading") then
+            return true
+        end
+        for _, command in pairs(unit:GetCommandQueue() or {}) do
+            local blueprintId = command.blueprintId or command.BlueprintId
+            if type(blueprintId) == "string" and type(targetBp) == "string"
+                and string.lower(blueprintId) == string.lower(targetBp)
+            then
+                return true
+            end
+        end
+        return false
+    end)
+    return ok and running == true
+end
+
 function Cascade.ParentBp(blueprintId)
     if type(blueprintId) ~= "string" then
         return false
@@ -5944,7 +6018,10 @@ function Cascade.ParentBp(blueprintId)
     local bp = LookupBlueprintTable(blueprintId)
     local general = bp and bp.General
     local parent = general and (general.UpgradesFrom or general.UpgradesFromBase)
-    if type(parent) ~= "string" or string.len(parent) == 0 or parent == "none" then
+    -- FAF's T1 factories name themselves as UpgradesFromBase.
+    if type(parent) ~= "string" or string.len(parent) == 0 or parent == "none"
+        or string.lower(parent) == string.lower(blueprintId)
+    then
         return false
     end
 
@@ -6059,8 +6136,13 @@ function Cascade.RungCandidates(currentBp, requestedBp)
     -- chain was collected from the request downwards; nearest first is the
     -- reverse of that.
     local candidates = {}
+    if Cascade.WrongVariant(currentBp, requestedBp) then
+        return candidates
+    end
     for index = table.getn(chain), 1, -1 do
-        table.insert(candidates, chain[index])
+        if not BlueprintUpgradesFrom(currentBp, chain[index]) then
+            table.insert(candidates, chain[index])
+        end
     end
     return candidates
 end
@@ -6076,7 +6158,14 @@ function Cascade.ChooseRung(structure, currentBp, requestedBp, tried)
     -- the only data naming the next tier of a mex chain, so it is a candidate -
     -- but only a step the chain really takes from here, and only after every rung
     -- the chain itself offers.
+    -- v62: a T1 factory points forward at its HQ, so the pointer is followed only
+    -- when it leads to what the domain lost.
     local forward = Cascade.UpgradesToBp(currentBp)
+    if forward and Cascade.HasCategory(requestedBp, "FACTORY")
+        and not Cascade.LeadsTo(forward, requestedBp)
+    then
+        forward = false
+    end
     if forward then
         local parent = Cascade.ParentBp(forward)
         if not parent or string.lower(parent) ~= string.lower(currentBp) then
@@ -6365,6 +6454,20 @@ function Cascade.UpgradeAllowed(structure, fromBp, target)
         return false, "already"
     end
 
+    -- v62: a support factory is restricted until the army owns the matching HQ.
+    -- The chain says "legal", the engine would drop the order silently and the
+    -- rung would be written off - so wait for the HQ instead.
+    if Cascade.HasCategory(target, "SUPPORTFACTORY")
+        and IsEngineFunction(structure and structure.CanBuild)
+    then
+        local ok, canBuild = pcall(function()
+            return structure:CanBuild(target)
+        end)
+        if ok and not canBuild then
+            return false, "headquarters"
+        end
+    end
+
     -- v59: an upgrade never crosses a faction. game_28266928.log had a Cybran
     -- record asked to become a Seraphim blueprint (urb0102 -> zrb9502) and the
     -- engine refused it six times; the pair came from a mobile unit adopted onto
@@ -6538,10 +6641,21 @@ function Cascade.Process(domain, job, rec)
         -- open (a lower tier is easy prey). This cell keeps ONE order: the same
         -- job drops back to its build phase with the tiers already allowed, so
         -- no second rebuild is queued on a cell where one building stands.
-        if job.TierUpBp and (rec == false or rec.Dead) then
+        if job.TierUpBp and (not rec or rec.Dead) then
+            -- v62: a finished upgrade replaces the unit. What stands on the cell
+            -- is taken over at once, without waiting for a free engineer.
+            local successor = Cascade.LiveStructureAtCell(domain, job.Pos)
+            if successor then
+                job.Target = successor
+                job.AdoptedTick = JobsTickCounter
+                return true
+            end
             job.TierPhase = false
             job.TierUpAttempts = 0
             job.TierUpRetryTick = 0
+            job.TierTried = false
+            job.TierStepBp = false
+            job.TierAwaitingBp = false
             job.Target = false
             job.FoundedProgress = false
             job.WorkStartedTick = false
@@ -6585,6 +6699,32 @@ function Cascade.Process(domain, job, rec)
             job.TierUpRetryTick = 0
             job.TierAwaitingBp = false
             return false
+        end
+
+        -- v62: the old unit is not "being built" while it upgrades itself (nor
+        -- while it still produces). Judging that as a refusal marked the right
+        -- rung as tried and sent the factory to the HQ rung instead.
+        if rec and job.TierAwaitingBp
+            and Cascade.UpgradeRunning(rec.Unit, job.TierAwaitingBp)
+        then
+            job.TierUpAttempts = 0
+            job.TierAwaitingTick = JobsTickCounter
+            return false
+        end
+
+        if rec and not rec.BeingBuilt
+            and Cascade.WrongVariant(rec.Bp, job.TierUpBp)
+        then
+            LOG(string.format(
+                "Supreme Commander Domain E4: job %s closed - %s at (%.1f, %.1f) is another factory variant than the lost %s",
+                tostring(job.Key),
+                tostring(rec.Bp),
+                job.Pos[1],
+                job.Pos[3],
+                tostring(job.TierUpBp)
+            ))
+            FinishJob(domain, job, "another factory variant stands here", true)
+            return true
         end
 
         -- v56: did the engine take the rung we ordered? A refused upgrade throws

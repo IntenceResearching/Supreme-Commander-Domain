@@ -17,11 +17,12 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+RELEASES = ROOT / "releases"
 
 #: (префикс имени архива, папка внутри архива, исходники мода, сколько хранить)
 ARCHIVES = (
-    ("Supreme-Commander-Domain-E4-v", "faf-base-domains", ROOT, 10),
-    ("Desync-Probe-v", "desync-probe", ROOT / "desync-probe", 10),
+    ("Supreme-Commander-Domain-E4-v", "faf-base-domains", ROOT, 3),
+    ("Desync-Probe-v", "desync-probe", ROOT / "desync-probe", 3),
 )
 
 
@@ -36,7 +37,7 @@ def sha256(path):
 def archives():
     for prefix, folder, source, keep in ARCHIVES:
         found = []
-        for path in ROOT.glob(prefix + "*.zip"):
+        for path in RELEASES.glob(prefix + "*.zip"):
             match = re.search(r"v(\d+)\.zip$", path.name)
             if match:
                 found.append((int(match.group(1)), path))
@@ -69,16 +70,16 @@ class ReleaseArchiveTests(unittest.TestCase):
 
     def test_sha256sums_lists_every_archive_and_matches(self):
         listed = {}
-        for line in (ROOT / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+        for line in (RELEASES / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             digest, name = line.split()
             listed[name] = digest
 
-        present = sorted(path.name for path in ROOT.glob("*.zip"))
+        present = sorted(path.name for path in RELEASES.glob("*.zip"))
         self.assertEqual(sorted(listed), present, "SHA256SUMS.txt must list exactly the archives present")
         for name, digest in listed.items():
-            self.assertEqual(sha256(ROOT / name), digest, name)
+            self.assertEqual(sha256(RELEASES / name), digest, name)
 
     def test_keeps_only_the_configured_number_of_archives(self):
         for prefix, _folder, _source, keep, found in archives():
@@ -87,8 +88,8 @@ class ReleaseArchiveTests(unittest.TestCase):
     def test_current_archive_ships_only_mod_files(self):
         """В архиве текущей сборки только то, что грузит движок: mod_info.lua, hook/, lua/.
 
-        Документация (README, PLAN, JOBS, VAULT, E2-TEST, RECONNAISSANCE,
-        DESYNC) живёт в репозитории: в папке мода ей делать нечего. Правило
+        Документация (README, AGENTS, CHANGELOG, docs/)
+        живёт в репозитории: в папке мода ей делать нечего. Правило
         введено в v40; архивы v30…v39 ещё возили доки и лежат в дереве только
         как история сборок, поэтому проверяется самая свежая сборка каждого мода.
         """

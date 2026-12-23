@@ -6,13 +6,13 @@
 * корень репозитория — игровой мод **Supreme Commander Domain**;
 * `desync-probe/` — пассивный диагностический мод **Desync Probe** (без опций).
 
-Архивы — артефакт для тестов и SHA-контроля (в Vault мод загружается папкой),
+Архивы и суммы лежат в `releases/`. Это артефакт для тестов и SHA-контроля (в Vault мод загружается папкой),
 поэтому сборка детерминированная: фиксированная дата записей и отсортированный
 порядок файлов дают один и тот же SHA-256 при одном и том же содержимом.
 
     python3 tools/build_release.py               # собрать оба архива, обновить SHA256SUMS.txt
     python3 tools/build_release.py --check       # ничего не писать, проверить SHA256SUMS.txt
-    python3 tools/build_release.py --keep 10     # сколько последних архивов каждого мода хранить
+    python3 tools/build_release.py --keep 3      # сколько последних архивов каждого мода хранить
 """
 
 import argparse
@@ -24,10 +24,11 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SUMS = ROOT / "SHA256SUMS.txt"
+RELEASES = ROOT / "releases"
+SUMS = RELEASES / "SHA256SUMS.txt"
 
 # В архив мода попадают ТОЛЬКО файлы мода: mod_info.lua + hook/ + lua/.
-# Документация (README, PLAN, JOBS, VAULT, E2-TEST, RECONNAISSANCE, DESYNC)
+# Документация (README, AGENTS, CHANGELOG, docs/)
 # остаётся в репозитории и в папку мода не ставится: это не часть мода.
 
 MAIN_PATTERN = "Supreme-Commander-Domain-E4-v{version}.zip"
@@ -65,7 +66,7 @@ def collect(mod_dir, folders, extra_files=()):
 
 def build(mod_dir, archive_name, archive_root, folders, extra_files):
     entries = collect(mod_dir, folders, extra_files)
-    archive = ROOT / archive_name
+    archive = RELEASES / archive_name
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as handle:
         for path, name in entries:
             info = zipfile.ZipInfo("{}/{}".format(archive_root, name), date_time=FIXED_DATE)
@@ -86,7 +87,7 @@ def sha256(path):
 def known(pattern, keep):
     """Последние `keep` архивов одного мода, старые — на удаление."""
     found = []
-    for path in ROOT.glob(pattern.format(version="*")):
+    for path in RELEASES.glob(pattern.format(version="*")):
         match = re.search(r"v(\d+)\.zip$", path.name)
         if match:
             found.append((int(match.group(1)), path))
@@ -96,7 +97,7 @@ def known(pattern, keep):
 
 def main(argv):
     parser = argparse.ArgumentParser(description="Сборка архивов двух модов и SHA256SUMS.txt")
-    parser.add_argument("--keep", type=int, default=10, help="сколько последних архивов каждого мода держать")
+    parser.add_argument("--keep", type=int, default=3, help="сколько последних архивов каждого мода держать")
     parser.add_argument("--check", action="store_true", help="только проверить SHA256SUMS.txt")
     args = parser.parse_args(argv)
 
@@ -107,7 +108,7 @@ def main(argv):
     if args.check:
         expected = {}
         for pattern, version in ((MAIN_PATTERN, main_version), (PROBE_PATTERN, probe_version)):
-            archive = ROOT / pattern.format(version=version)
+            archive = RELEASES / pattern.format(version=version)
             if not archive.is_file():
                 print("нет архива: {}".format(archive.name), file=sys.stderr)
                 return 1
@@ -151,7 +152,7 @@ def main(argv):
             path.unlink()
             removed.append(path.name)
 
-    archives = sorted(path for path in ROOT.glob("*.zip"))
+    archives = sorted(path for path in RELEASES.glob("*.zip"))
     lines = ["{}  {}".format(sha256(path), path.name) for path in archives]
     SUMS.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
