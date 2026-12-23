@@ -3429,7 +3429,7 @@ end
 --
 -- E5: owner-approved demolition (Ctrl+K self-destruct, or reclaim of a live
 -- structure by its own army) must never be rebuilt. The intent is recorded the
--- moment FAF starts the self-destruct countdown (hook/lua/SimCallbacks.lua calls
+-- player asks for self-destruct, timed or instant (hook/lua/SimCallbacks.lua calls
 -- MarkOwnerSelfDestruct before FAF's ToggleSelfDestruct) or the moment a reclaim
 -- completes on a tracked structure (Unit:AddUnitCallback "OnReclaimed"), and it
 -- is consumed when the structure disappears from the snapshot.
@@ -3805,6 +3805,11 @@ function Approval.Validate(unit)
     end)
     if pendingOk and not pending then
         Approval.Entries[key] = nil
+        local position = Approval.PositionOf(unit)
+        local cell = position and Approval.Positions[PositionKey(position)]
+        if cell and cell.EntityId == key then
+            Approval.DropPosition(position)
+        end
     end
 end
 
@@ -3823,7 +3828,8 @@ end
 --- (lua/selfdestruct.lua).
 ---@param units Unit[]
 ---@return number marked, number cleared
-function MarkOwnerSelfDestruct(units)
+---@param instant boolean|nil  -- FAF's noDelay: unit:Kill() with no countdown thread
+function MarkOwnerSelfDestruct(units, instant)
     if type(units) ~= "table" then
         return 0, 0
     end
@@ -3840,7 +3846,7 @@ function MarkOwnerSelfDestruct(units)
             local pendingOk, pending = pcall(function()
                 return unit.SelfDestructThread
             end)
-            if pendingOk and pending then
+            if pendingOk and pending and not instant then
                 -- This click toggles an already running countdown off.
                 if Approval.Clear(unit) then
                     cleared = cleared + 1
@@ -3852,7 +3858,7 @@ function MarkOwnerSelfDestruct(units)
                     Approval.ClearedPass = Approval.ClearedPass or {}
                     Approval.ClearedPass[tostring(key)] = JobsTickCounter
                 end
-            elseif (Approval.ClearedPass or {})[tostring(key)] ~= JobsTickCounter
+            elseif (instant or (Approval.ClearedPass or {})[tostring(key)] ~= JobsTickCounter)
                 and Approval.Record(unit, "self-destruct")
             then
                 marked = marked + 1
@@ -3872,49 +3878,95 @@ function MarkOwnerSelfDestruct(units)
     return marked, cleared
 end
 
---- v53/v54: keeps the owner's self-destruct intent observable whatever other mods
---- do with the SimCallbacks table.
----
---- game_28266541.log: three self-destruct orders (148, 14 and 224 units) and not a
---- single recorded intent, although the wrapper was installed at hook time. A
---- second mod (platoonsquadgenerator) hooks the same /lua/simcallbacks.lua right
---- after us, so the entry can be replaced under our feet. Re-asserting the wrapper
---- from the Sim side on every scan pass closes that hole.
----
---- The dispatcher itself (DoCallback) is a *local* of FAF's simcallbacks.lua and
---- hidden behind strict globals: game_28266675.log died on "access to nonexistent
---- global variable DoCallback" in every roster slice. Only the global Callbacks
---- table is reachable from here, and it is read through pcall for the same reason.
-function Approval.EnsureSelfDestructObserver()
-    local ok, callbacks = pcall(function()
-        return Callbacks
-    end)
-    if not ok or type(callbacks) ~= "table" then
-        return false
+function Approval.NoteCallback(name, unit)
+    Approval.CallbackLogs = Approval.CallbackLogs or {}
+    local count = Approval.CallbackLogs[name] or 0
+    if count >= Approval.LogLimit then
+        return
     end
+    Approval.CallbackLogs[name] = count + 1
+    LOG(string.format("Supreme Commander Domain E5: %s recorded the owner's demolition of unit %s",
+        name, tostring(Approval.Key(unit))))
+end
 
-    local current = callbacks.ToggleSelfDestruct
-    if not IsEngineFunction(current) then
-        if not Approval.MissingCallbackLogged then
-            Approval.MissingCallbackLogged = true
-            LOG("Supreme Commander Domain E5: FAF has no ToggleSelfDestruct callback;"
-                .. " owner self-destructs of domain structures cannot be tracked")
+function Approval.IsOwnerReclaiming(unit)
+    local key = Approval.Key(unit)
+    local entry = key and Approval.Entries[key]
+    return entry ~= nil and entry ~= false and entry.Reason == "owner reclaim"
+end
+
+-- v63: the contract with Platoon Squad Generator. PSG publishes one global
+-- table, PSGFactoryBridge; this mod only reads it. rawget: FAF raises on an
+-- unknown global, and PSG creates the table after this file has loaded.
+function Approval.BridgeProblem(reason)
+    if not Approval.BridgeProblemLogged then
+        Approval.BridgeProblemLogged = true
+        LOG("Supreme Commander Domain PSG: bridge ignored - " .. tostring(reason))
+    end
+end
+
+function Approval.Bridge()
+    local found = false
+    local ok, failure = pcall(function()
+        local bridge = rawget(_G, "PSGFactoryBridge")
+        if bridge == nil then
+            return
         end
+        if bridge.version ~= 1 or not IsEngineFunction(bridge.Owns)
+            or not IsEngineFunction(bridge.Notify)
+        then
+            error("unsupported bridge version " .. tostring(bridge.version))
+        end
+        found = bridge
+    end)
+    if not ok then
+        Approval.BridgeProblem(failure)
         return false
     end
-    if current == Approval.ObserverWrapper then
-        return true
+    if found and not Approval.BridgeSeen then
+        Approval.BridgeSeen = true
+        LOG("Supreme Commander Domain PSG: bridge=found version=1")
     end
+    return found
+end
 
-    local previous = current
-    local function observer(data, units)
-        pcall(MarkOwnerSelfDestruct, units)
-        return previous(data, units)
+--- inGroup, queue for the factory on this cell; false, false without PSG.
+function Approval.BridgeOwns(army, position)
+    local bridge = Approval.Bridge()
+    if not bridge then
+        return false, false
     end
+    local ok, inGroup, queue = pcall(bridge.Owns, army, position[1], position[3])
+    if not ok then
+        Approval.BridgeProblem("Owns failed: " .. tostring(inGroup))
+        return false, false
+    end
+    return inGroup == true, queue == true
+end
 
-    callbacks.ToggleSelfDestruct = observer
-    Approval.ObserverWrapper = observer
-    return true
+function Approval.BridgeNotify(event, domain, position, unit)
+    local bridge = Approval.Bridge()
+    if not bridge then
+        return
+    end
+    local ok, failure = pcall(bridge.Notify, event, domain.Owner, position[1], position[3], unit)
+    if not ok then
+        Approval.BridgeProblem("Notify failed: " .. tostring(failure))
+        return
+    end
+    Approval.BridgeLogs = (Approval.BridgeLogs or 0) + 1
+    if Approval.BridgeLogs <= 40 then
+        LOG(string.format("Supreme Commander Domain PSG: event=%s army %d domain %d at (%.1f, %.1f)",
+            event, domain.Owner, domain.Id, position[1], position[3]))
+    end
+end
+
+--- Ends the request PSG was told about; at most one final event per job.
+function Approval.BridgeClose(domain, job, event, unit)
+    if job.BridgeOpen then
+        job.BridgeOpen = false
+        Approval.BridgeNotify(event, domain, job.Pos, unit)
+    end
 end
 
 -- Installs the reclaim veto once per tracked structure. FAF calls
@@ -3940,6 +3992,7 @@ function Approval.EnsureReclaimVeto(unit)
             end)
             if armyOk and sameArmy then
                 Approval.Record(claimedUnit, "owner reclaim")
+                Approval.NoteCallback("OnReclaimed", claimedUnit)
             end
         end, "OnReclaimed")
     end)
@@ -3965,6 +4018,7 @@ function Approval.EnsureDeathVeto(unit)
         unit:AddUnitCallback(function(deadUnit)
             if ScanMemory.IsSelfDestructing(deadUnit) then
                 Approval.Record(deadUnit, "self-destruct")
+                Approval.NoteCallback("OnKilled", deadUnit)
             end
         end, "OnKilled")
     end)
@@ -4134,6 +4188,14 @@ function Approval.RestoreQueue(domain, job, target)
         return target:GetBlueprint()
     end)
     if not readOk or not BlueprintIsFactory(blueprint) then
+        return false
+    end
+
+    local _, psgQueue = Approval.BridgeOwns(domain.Owner, job.Pos)
+    if psgQueue then
+        LOG(string.format(
+            "Supreme Commander Domain PSG: queue left to PSG (army %d domain %d at (%.1f, %.1f))",
+            domain.Owner, domain.Id, job.Pos[1], job.Pos[3]))
         return false
     end
 
@@ -4308,17 +4370,31 @@ function Approval.CaptureOrders(domain, rec)
     local key = PositionKey(rec.Pos)
     local previous = Approval.OrderEntries[key]
 
+    -- v63: a new building (it already has a default rally) must not overwrite
+    -- what the lost one was told before the open request has restored it.
+    if previous ~= nil and previous.Unit ~= unit
+        and DomainJobs(domain)["rebuild:" .. key] ~= nil
+    then
+        return false
+    end
+
     -- A command queue read per structure per pass was measurable in the scan
     -- budget (test_performance_scaling), and standing orders do not change every
     -- five seconds, so the queue is sampled once a minute; between samples the
     -- last sample of THIS unit is reused. A different unit on the same cell (a
     -- rebuilt foundation) never inherits the sample - what it inherits is the
     -- restore below.
-    local sampleDue = Approval.OrderScanPass == nil
-        or JobsTickCounter - Approval.OrderScanPass >= 12
+    local due = unit.__supremeDomainOrderDue
     local orders = {}
-    if sampleDue then
-        Approval.OrderScanPass = JobsTickCounter
+    if due == nil or JobsTickCounter >= due then
+        -- The first repeat is spread by EntityId so a whole base does not fall
+        -- due in the same pass.
+        local delay = 12
+        if due == nil then
+            local id = Approval.Key(unit) or 0
+            delay = 1 + id - 12 * math.floor(id / 12)
+        end
+        unit.__supremeDomainOrderDue = JobsTickCounter + delay
         orders = Approval.ReadStandingOrders(unit)
     elseif previous ~= nil and previous.Unit == unit then
         orders = previous.Orders or {}
@@ -4403,6 +4479,15 @@ function Approval.RestoreOrders(domain, job, target)
         end
     end
 
+    -- v63: in a PSG group the Guard order is PSG's to give; the rally stays ours.
+    local psgFactory = false
+    local bpOk, blueprint = pcall(function()
+        return target:GetBlueprint()
+    end)
+    if bpOk and BlueprintIsFactory(blueprint) then
+        psgFactory = Approval.BridgeOwns(domain.Owner, job.Pos)
+    end
+
     local orders = entry.Orders or {}
     for index = 1, table.getn(orders) do
         local order = orders[index]
@@ -4413,6 +4498,10 @@ function Approval.RestoreOrders(domain, job, target)
             name = "IssuePatrol"
         elseif order.Kind == "Attack" then
             name = "IssueAttack"
+        elseif order.Kind == "Guard" and psgFactory then
+            LOG(string.format(
+                "Supreme Commander Domain PSG: guard order left to PSG (army %d domain %d at (%.1f, %.1f))",
+                domain.Owner, domain.Id, job.Pos[1], job.Pos[3]))
         elseif order.Kind == "Guard" then
             name = "IssueGuard"
         end
@@ -4758,6 +4847,11 @@ local function CreateJob(domain, key, kind, position, blueprintId, target, ancho
         return jobs[key]
     end
 
+    -- v63: never repair what the owner is reclaiming right now.
+    if kind == "repair" and target and Approval.IsOwnerReclaiming(target) then
+        return false
+    end
+
     if kind == "rebuild" then
         local rebuilds = 0
         for _, existing in pairs(jobs) do
@@ -4833,6 +4927,12 @@ local function CreateJob(domain, key, kind, position, blueprintId, target, ancho
         job.Pos[3],
         job.Anchor and " [manual anchor]" or ""
     ))
+
+    -- An adopted unfinished structure (target given) was never lost.
+    if kind == "rebuild" and not target and Cascade.HasCategory(blueprintId, "FACTORY") then
+        job.BridgeOpen = true
+        Approval.BridgeNotify("rebuild", domain, job.Pos)
+    end
 
     return job
 end
@@ -5602,13 +5702,14 @@ local function FinishJob(domain, job, reason, closed)
             domain.RebuildDroughtStartTick = JobsTickCounter
         end
 
+        local finished = false
         if not closed then
             -- v55: whichever path closes the request, the building that took the
             -- cell inherits what the lost one was told to do - production queue
             -- (E6), rally point and standing orders, assisting engineers. Every
             -- restore consumes its entry, so a path that already restored is a
             -- no-op here.
-            local finished = job.Target
+            finished = job.Target
             if finished == false or finished == nil then
                 finished = Cascade.LiveStructureAtCell(domain, job.Pos)
             end
@@ -5618,6 +5719,14 @@ local function FinishJob(domain, job, reason, closed)
                 Approval.RestoreAssists(domain, job, finished)
             end
         end
+
+        local event = "released"
+        if finished then
+            event = "restored"
+        elseif reason == "owner demolition" or reason == "upgrade cancelled by the player" then
+            event = "cancelled"
+        end
+        Approval.BridgeClose(domain, job, event, finished or nil)
     end
 
     if closed then
@@ -5749,6 +5858,7 @@ local function RotateBlockedRebuildToBacklog(domain, blockedJob)
     local jobs = DomainJobs(domain)
     jobs[blockedJob.Key] = nil
     ForgetModBuild(blockedJob.Pos)
+    Approval.BridgeClose(domain, blockedJob, "released")
 
     table.insert(pending, {
         Key = blockedJob.Key,
@@ -6010,6 +6120,65 @@ function Cascade.UpgradeRunning(unit, targetBp)
     return ok and running == true
 end
 
+--- v63: is the upgrade to `targetBp` actually under construction? Production of
+--- an ordinary unit does not count, a paused upgrade does.
+function Cascade.IsUpgrading(unit, targetBp)
+    local ok, running = pcall(function()
+        local built = unit.UnitBeingBuilt
+        if built ~= nil and not built.Dead then
+            local id = built.UnitId or (built.Blueprint and built.Blueprint.BlueprintId)
+            if type(id) == "string" and string.lower(id) == string.lower(targetBp) then
+                return true
+            end
+        end
+        return IsEngineFunction(unit.IsUnitState) and unit:IsUnitState("Upgrading")
+    end)
+    return ok and running == true
+end
+
+function Cascade.IsQueued(unit, targetBp)
+    local ok, queued = pcall(function()
+        for _, command in pairs(unit:GetCommandQueue() or {}) do
+            local id = command.blueprintId or command.BlueprintId
+            if type(id) == "string" and string.lower(id) == string.lower(targetBp) then
+                return true
+            end
+        end
+        return false
+    end)
+    return ok and queued == true
+end
+
+--- false: nothing to report; "wait": the upgrade just stopped; "cancelled": it
+--- ran, and the same building has stood without it for two passes. An upgrade
+--- that never started is the engine's refusal and keeps the old handling.
+function Cascade.UpgradeState(job, rec)
+    local awaited = job.TierAwaitingBp
+    if awaited and Cascade.IsUpgrading(rec.Unit, awaited) then
+        job.TierRunning = { Unit = rec.Unit, Bp = awaited, From = rec.Bp, Idle = 0 }
+        return false
+    end
+
+    local running = job.TierRunning
+    if not running then
+        return false
+    end
+    if running.Unit ~= rec.Unit or running.From ~= rec.Bp then
+        job.TierRunning = false
+        return false
+    end
+    if Cascade.IsUpgrading(rec.Unit, running.Bp) or Cascade.IsQueued(rec.Unit, running.Bp) then
+        running.Idle = 0
+        return false
+    end
+
+    running.Idle = running.Idle + 1
+    if running.Idle >= 2 then
+        return "cancelled"
+    end
+    return "wait"
+end
+
 function Cascade.ParentBp(blueprintId)
     if type(blueprintId) ~= "string" then
         return false
@@ -6250,9 +6419,10 @@ function Cascade.FactoryBusy(rec, upgradeBp)
             return true
         end
 
+        -- v63: Guard, Patrol and the like carry no blueprint - not production.
         local blueprintId = command.blueprintId or command.BlueprintId
-        if upgradeBp == nil or type(blueprintId) ~= "string"
-            or string.lower(blueprintId) ~= string.lower(upgradeBp)
+        if type(blueprintId) == "string"
+            and (upgradeBp == nil or string.lower(blueprintId) ~= string.lower(upgradeBp))
         then
             return true
         end
@@ -6680,6 +6850,20 @@ function Cascade.Process(domain, job, rec)
                 Approval.RestoreAssists(domain, job, job.Target)
             end
             FinishJob(domain, job, "restored to the asked-for building", false)
+            return true
+        end
+
+        -- v63: the player stopped the upgrade - leave the building as it is,
+        -- forget what the lost one was told to do, and never push it again.
+        local upgrade = rec and Cascade.UpgradeState(job, rec)
+        if upgrade == "wait" then
+            return false
+        elseif upgrade == "cancelled" then
+            Approval.ForgetQueue(job.Pos)
+            Approval.ForgetOrders(job.Pos)
+            Approval.ForgetAssists(job.Pos)
+            ScanMemory.DropPendingRebuild(domain, job.Pos)
+            FinishJob(domain, job, "upgrade cancelled by the player", true)
             return true
         end
 
@@ -8004,6 +8188,9 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
             -- goes too.
             local forgotCell = ScanMemory.ForgetCell(domain, pKey)
             JobsMetrics.OwnerDemolitions = JobsMetrics.OwnerDemolitions + 1
+            if closedJobs == 0 and rec.IsFactory then
+                Approval.BridgeNotify("cancelled", domain, position)
+            end
             if demolitionReason == "owner reclaim" then
                 JobsMetrics.OwnerDemolitionsReclaim = JobsMetrics.OwnerDemolitionsReclaim + 1
             else
@@ -8373,6 +8560,7 @@ local function ProcessDomainJobsCycle(domain)
     -- Owner reclaims are detected from the reclaimer side before the snapshot is
     -- taken, so a structure that dies between two scans is already marked.
     Approval.ScanOwnerReclaims(domain.Owner)
+    ScanMemory.CloseReclaimedRepairs(domain)
 
     local structures = CollectOwnerStructures(domain.Owner)
     local candidates = CollectDomainStructureCandidates(domain, structures)
@@ -8495,7 +8683,7 @@ end
 -- The per-pass plan shared by every slice of one scan pass.
 local function BeginRosterCycle()
     JobsTickCounter = JobsTickCounter + 1
-    Approval.EnsureSelfDestructObserver()
+    Approval.Bridge()
     Approval.Prune()
     Approval.PrunePositions()
     Approval.PruneCancelled()
@@ -8561,7 +8749,7 @@ function JobsTick()
     -- by one-shot callers such as Create).
     local opened = MemoOpen()
     JobsTickCounter = JobsTickCounter + 1
-    Approval.EnsureSelfDestructObserver()
+    Approval.Bridge()
     Approval.Prune()
     Approval.PrunePositions()
     Approval.PruneCancelled()
@@ -8706,6 +8894,7 @@ function ReleaseDomainJobs(domain)
         domain.Jobs[key] = nil
         if job.Kind == "rebuild" then
             ForgetModBuild(job.Pos)
+            Approval.BridgeClose(domain, job, "released")
         end
     end
     domain.JobWorkersCount = 0
@@ -8733,6 +8922,21 @@ function ScanMemory.NoteCrossDomainSkip(domain, rec, position, claimedBy)
         domain.Id,
         claimedBy
     ))
+end
+
+function ScanMemory.CloseReclaimedRepairs(domain)
+    local doomed = {}
+    for _, job in pairs(DomainJobs(domain)) do
+        if job.Kind == "repair" and job.Target and Approval.IsOwnerReclaiming(job.Target) then
+            table.insert(doomed, job)
+        end
+    end
+    table.sort(doomed, function(a, b)
+        return a.Key < b.Key
+    end)
+    for index = 1, table.getn(doomed) do
+        FinishJob(domain, doomed[index], "owner is reclaiming it", true)
+    end
 end
 
 function ScanMemory.CloseRebuildAt(domain, key)

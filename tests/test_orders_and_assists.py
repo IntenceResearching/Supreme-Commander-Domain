@@ -161,6 +161,25 @@ class OrdersAndAssistsTests(unittest.TestCase):
             assert(patrolCalls[1].Position[1] == 25 and patrolCalls[1].Position[3] == 25)
         """)
 
+    def test_the_second_building_of_a_pass_keeps_its_patrol(self):
+        """v63: one shared sampling clock read only the first building a minute."""
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            local first = makeOrdered({ 14, 0, 14 }, {})
+            local second = makeOrdered({ 22, 0, 22 }, { Queue = { { type = "Patrol", x = 25, y = 0, z = 25 } } })
+            ArmyBrains[1].Structures = { first, second }
+            ArmyBrains[1].Engineers = { makeJobEngineer({ 12, 0, 12 }) }
+            RosterTick()
+            second.Dead = true
+            ArmyBrains[1].Structures = { first }
+            RosterTick()
+            RosterTick()
+            local new = makeOrdered({ 22, 0, 22 }, {})
+            ArmyBrains[1].Structures = { first, new }
+            for _ = 1, 4 do RosterTick() end
+            assert(table.getn(patrolCalls) == 1, "patrols: " .. table.getn(patrolCalls))
+        """)
+
     def test_a_demolished_building_takes_its_markers_with_it(self):
         """E5: a deliberate demolition must not come back, orders included."""
         lua = self.runtime()

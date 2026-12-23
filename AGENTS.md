@@ -44,7 +44,7 @@ Sim-файл большой: ищите по именам функций, а н�
 - `ScanStructuresForDomain` — что в домене стоит, повреждено или пропало;
 - `ProcessJob`, `AssignJobWorker`, `IssueJobOrder` — жизнь задачи;
 - `ResolveBuildableBlueprint`, таблица `Cascade` — какой blueprint строить и как улучшать;
-- таблица `Approval` — снос владельцем, очереди заводов, приказы и ассисты;
+- таблица `Approval` — снос владельцем, очереди заводов, приказы, ассисты и мост к PSG;
 - `RosterTick`, `RosterTickSlice` — такт.
 
 Комментарии в коде ссылаются на `JOBS.md` и `VAULT.md`: это `docs/design/JOBS.md` и
