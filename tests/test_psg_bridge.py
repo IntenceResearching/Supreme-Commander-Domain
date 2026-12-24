@@ -208,6 +208,47 @@ class CancelledUpgradeTests(Base):
             assert(JobCount(1) == 0 and Events() == "rebuild,cancelled", Events())
         """)
 
+    # A pass as the game runs it: ten slices, half a second each. The order goes
+    # out in slice 0; what the engine and the player do next is told per slice.
+    SLICED = r"""
+        engineer = Lose("uab0302", { uab0102 = true })
+        unit = real(Stand("uab0202", engineer, { uab0302 = true }), "uab0202")
+        function Sliced(passes, after)
+            for _ = 1, passes do
+                unit.Built = false
+                engineer.Idle = true
+                engineer.Queue = {}
+                for slice = 0, 9 do
+                    RosterTickSlice(slice)
+                    if after then after(slice) end
+                end
+            end
+        end
+    """
+
+    def test_an_upgrade_stopped_within_one_pass_is_a_cancel(self):
+        lua = self.runtime()
+        lua.execute(self.SLICED + r"""
+            local ordered = 0
+            Sliced(25, function()
+                if Ordered() == "" then return end
+                ordered = ordered + 1
+                if ordered == 1 then unit.UnitBeingBuilt = { Dead = false, UnitId = "uab0302" } end
+                if ordered == 3 then unit.UnitBeingBuilt = nil end      -- the player stops it after a second
+            end)
+            assert(Ordered() == "uab0302", "ordered again: " .. Ordered())
+            assert(JobCount(1) == 0, "the request is still open")
+            assert(Events() == "rebuild,cancelled", Events())
+        """)
+
+    def test_an_upgrade_that_never_started_is_not_a_cancel(self):
+        lua = self.runtime()
+        lua.execute(self.SLICED + r"""
+            Sliced(25)
+            assert(Ordered() == "uab0302", Ordered())
+            assert(JobCount(1) == 1 and Events() == "rebuild", Events())
+        """)
+
     def test_a_paused_or_finished_upgrade_is_not_a_cancel(self):
         self.run_after_setup(r"""
             -- paused: the construction is still there

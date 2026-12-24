@@ -6161,6 +6161,26 @@ function Cascade.IsQueued(unit, targetBp)
     return ok and queued == true
 end
 
+--- v63: a pass sees a job every 5 s, so an upgrade the player stopped sooner
+--- looked like the engine's refusal. Runs every slice (0.5 s) and only notes that
+--- the ordered upgrade did start; Cascade.UpgradeState decides what it means.
+--- Engine reads happen only for a job whose order has not been seen running yet.
+function Cascade.WatchUpgrades()
+    for _, domain in pairs(Domains) do
+        for _, job in pairs(DomainJobs(domain)) do
+            local awaited, unit = job.TierAwaitingBp, job.Target
+            local running = job.TierRunning
+            if awaited and unit
+                and not (running and running.Unit == unit and running.Bp == awaited)
+                and IsEntity(unit) and not unit.Dead
+                and Cascade.IsUpgrading(unit, awaited)
+            then
+                job.TierRunning = { Unit = unit, Bp = awaited, From = job.TierAwaitingFrom, Idle = 0 }
+            end
+        end
+    end
+end
+
 --- false: nothing to report; "wait": the upgrade just stopped; "cancelled": it
 --- ran, and the same building has stood without it for two passes. An upgrade
 --- that never started is the engine's refusal and keeps the old handling.
@@ -8716,6 +8736,8 @@ function RosterTickSlice(sliceIndex)
         RosterCycle.Memo = NewMemo()
         Moves.Prune()
     end
+
+    Cascade.WatchUpgrades()
 
     -- The pass memo is owned by the cycle, so blueprints, categories, engineer
     -- lists and the structure snapshot are read once for the whole pass.
