@@ -14,12 +14,17 @@ HOOK = (Path(__file__).resolve().parents[1] / "hook/lua/SimCallbacks.lua").read_
 FAF = r"""
 local Callbacks = {}
 Callbacks.ToggleSelfDestruct = function(data, units)
+    local togglingOff = false
     for _, unit in pairs(units) do
         if data.noDelay then
             unit.Dead = true
         elseif unit.SelfDestructThread then
             unit.SelfDestructThread = false
-        else
+            togglingOff = true
+        end
+    end
+    if not data.noDelay and not togglingOff then
+        for _, unit in pairs(units) do
             unit.SelfDestructThread = true
         end
     end
@@ -73,6 +78,12 @@ class OwnerDemolitionTests(unittest.TestCase):
     def test_a_mark_on_a_surviving_unit_expires_with_its_cell(self):
         # FAF may ignore part of the selection (FullShare with an ACU in it).
         self.assertEqual(self.rebuilt("prototype.MarkOwnerSelfDestruct({ tower }, true) RosterTick() Lose()"), 1)
+
+    def test_a_press_that_cancels_a_countdown_marks_nothing_else(self):
+        # FAF: one running countdown in the selection turns the press into a cancel.
+        self.assertEqual(self.rebuilt(
+            "local other = makeStructure({ 21, 0, 21 }, {}) other.SelfDestructThread = {} "
+            "Toggle({ owner = 1 }, { other, tower }) Lose()"), 1)
 
     def test_a_building_under_reclaim_is_not_repaired(self):
         lua = self.runtime()

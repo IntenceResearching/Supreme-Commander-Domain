@@ -192,7 +192,7 @@ makeJobEngineer = function(position, opts)
         Position = position,
         Idle = true,
         States = {},
-        EntityId = nextEngineerId,
+        EntityId = tostring(nextEngineerId),
         Blueprint = { BlueprintId = "ueb0101", TechCategory = 1 },
     }
     function unit:GetCommandQueue() return self.Queue end
@@ -220,7 +220,7 @@ makeStructure = function(position, opts)
         Kind = "structure",
         Position = position,
         Dead = opts.Dead or false,
-        EntityId = nextStructureId,
+        EntityId = tostring(nextStructureId),
         Blueprint = { BlueprintId = opts.Bp or "ueb9901" },
         Health = opts.Hp or 100,
         MaxHealth = opts.MaxHp or 100,

@@ -3501,11 +3501,12 @@ function Approval.Key(unit)
     local readOk, id = pcall(function()
         return unit.EntityId
     end)
-    if not readOk or type(id) ~= "number" then
+    if not readOk then
         return false
     end
-
-    return id
+    -- FAF returns the entity id as a decimal string ("158"); tables here are
+    -- keyed by the number.
+    return tonumber(id) or false
 end
 
 function Approval.Record(unit, reason)
@@ -3835,6 +3836,16 @@ function MarkOwnerSelfDestruct(units, instant)
     end
 
 
+    -- FAF: while one selected unit is counting down, the press only cancels and
+    -- starts no other countdown (lua/selfdestruct.lua).
+    local cancels = false
+    for index = 1, table.getn(units) do
+        local readOk, running = pcall(function()
+            return units[index].SelfDestructThread
+        end)
+        cancels = cancels or (readOk and running and not instant)
+    end
+
     local marked, cleared = 0, 0
     for index = 1, table.getn(units) do
         local unit = units[index]
@@ -3858,7 +3869,8 @@ function MarkOwnerSelfDestruct(units, instant)
                     Approval.ClearedPass = Approval.ClearedPass or {}
                     Approval.ClearedPass[tostring(key)] = JobsTickCounter
                 end
-            elseif (instant or (Approval.ClearedPass or {})[tostring(key)] ~= JobsTickCounter)
+            elseif not cancels
+                and (instant or (Approval.ClearedPass or {})[tostring(key)] ~= JobsTickCounter)
                 and Approval.Record(unit, "self-destruct")
             then
                 marked = marked + 1
@@ -6345,7 +6357,7 @@ function Cascade.ChooseRung(structure, currentBp, requestedBp, tried)
     end
 
     local function untried(candidate)
-        return not (tried ~= nil and tried[candidate])
+        return not (tried and tried[candidate])
     end
 
     -- The engine is the oracle: the first rung it says yes to wins. This is how a
@@ -7828,8 +7840,8 @@ ReadStructureSnapshot = function(unit, knownPosition)
     local idRead, entityId = pcall(function()
         return unit.EntityId
     end)
-    if idRead and type(entityId) == "number" then
-        snapshot.EntityId = entityId
+    if idRead then
+        snapshot.EntityId = tonumber(entityId) or false
     end
 
     local bpRead, blueprint = pcall(function()
