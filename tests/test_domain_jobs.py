@@ -229,6 +229,11 @@ makeStructure = function(position, opts)
         ShieldRatio = opts.ShieldRatio,
         ShieldOn = opts.ShieldOn,
     }
+    -- v64: the parking ring reads the real dome size from the blueprint; FAF's
+    -- ShieldSize is the diameter of the bubble (lua/shield.lua: radius = Size/2).
+    if opts.ShieldSize then
+        unit.Blueprint.Defense = { Shield = { ShieldSize = opts.ShieldSize } }
+    end
     -- v38: shield generators carry FAF's MyShield and answer GetShieldRatio /
     -- ShieldIsOn exactly like the engine's lua/sim/Unit.lua does.
     if opts.Shield then

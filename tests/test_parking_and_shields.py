@@ -201,7 +201,14 @@ class ParkingAndShieldTests(unittest.TestCase):
             assert(math.sqrt(dx * dx + dz * dz) < 20, "the freed engineer parks on its shield ring")
         """)
 
-    def test_shield_recharge_waits_while_anything_is_broken(self):
+    def test_shield_recharge_takes_only_engineers_that_real_work_does_not_need(self):
+        """v64: the dome job exists even mid-repair, but real damage always
+        wins the worker - shield recharges sort after every real repair.
+
+        The old version waited for total silence before creating the job, and
+        a long repair or a pending upgrade could silence the domain for so
+        long that a damaged shield was never assisted at all.
+        """
         lua = self.runtime()
         lua.execute(BIG_RECT + r"""
             local shield = makeStructure({ 30, 0, 30 }, { Shield = true, ShieldRatio = 0.5 })
@@ -214,22 +221,87 @@ class ParkingAndShieldTests(unittest.TestCase):
 
             RosterTick()
 
-            assert(jobMetrics().ShieldRecharges == nil, "real damage comes first")
+            -- The dome gets its job at once, no silence required...
+            assert(jobMetrics().ShieldRecharges == 1, "a damaged dome gets a job at once")
             local jobs = GetJobsSnapshot().Domains["1"].Jobs
-            assert(table.getn(jobs) == 1)
-            assert(jobs[1].Shield == false, "only the repair job exists")
-            assert(repairCalls[1].Target == damaged)
+            assert(table.getn(jobs) == 2, "repair and shield jobs coexist")
+            -- ...but the only engineer goes to the real damage.
+            assert(repairCalls[1].Target == damaged, "real damage comes first")
+            for _, call in pairs(repairCalls) do
+                assert(call.Target ~= shield, "the dome waits for a leftover engineer")
+            end
 
-            -- Once the building is whole again the dome gets its turn: the
-            -- repair job closes in this pass, the dome job appears on the next.
+            -- Whole again: the repair closes and the freed engineer tops the
+            -- dome up - the job was waiting, not recreated.
             damaged.Health = 100
             RosterTick()
             engineer.Queue = {}
             engineer.Idle = true
             RosterTick()
 
-            assert(jobMetrics().ShieldRecharges == 1)
             assert(repairCalls[table.getn(repairCalls)].Target == shield)
+            assert(jobMetrics().ShieldRecharges == 1, "the dome job was not recreated")
+        """)
+
+    def test_shield_ratio_is_read_from_the_shield_entity(self):
+        """v64: FAF keeps the bubble health on MyShield; the engine's
+        GetShieldRatio is only a fallback. A build without that getter must
+        still assist its domes - that missing getter was one plausible cause of
+        the field report "engineers never helped a damaged shield"."""
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            local shield = makeStructure({ 30, 0, 30 }, { Shield = true, ShieldRatio = 1 })
+            shield.GetShieldRatio = nil              -- the engine getter is gone
+            shield.MyShield.GetHealth = function() return 40 end
+            shield.MyShield.GetMaxHealth = function() return 100 end
+            local engineer = makeJobEngineer({ 28, 0, 28 })
+            ArmyBrains[1].Structures = { shield }
+            ArmyBrains[1].Engineers = { engineer }
+
+            RosterTick()
+
+            assert(jobMetrics().ShieldRecharges == 1,
+                "a dome at 40% is topped up from the shield entity's health")
+            assert(repairCalls[1].Target == shield, "the repair order goes to the generator")
+        """)
+
+    def test_the_parking_ring_sits_half_way_along_the_dome_radius(self):
+        """v64: the ring follows the real ShieldSize instead of a fixed 12 m.
+
+        FAF's ShieldSize is the bubble diameter, the parking boundary belongs
+        half-way along the radius, i.e. at a quarter of ShieldSize - so the
+        staff stands under the dome rather than far from its border."""
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            -- ShieldSize 60: bubble radius 30, half-radius ring at 15.
+            local shield = makeStructure({ 30, 0, 30 },
+                { Shield = true, ShieldRatio = 1, ShieldSize = 60 })
+            ArmyBrains[1].Structures = { shield }
+
+            local engineers = {}
+            for index = 1, 6 do
+                table.insert(engineers, makeJobEngineer({ 30 + index, 0, 31 }))
+            end
+            ArmyBrains[1].Engineers = engineers
+            local function validator(selection)
+                return selection
+            end
+            for _, engineer in pairs(engineers) do
+                AssignSelectionToDomain({ Position = { 30, 0, 31 } }, { engineer }, validator)
+            end
+
+            RosterTick()
+            RosterTick()
+
+            local members = GetParkingSnapshot().Domains["1"].Members
+            assert(table.getn(members) == 6)
+            for _, member in pairs(members) do
+                local dx = member.Spot[1] - 30
+                local dz = member.Spot[3] - 30
+                local dist = math.sqrt(dx * dx + dz * dz)
+                assert(math.abs(dist - 15) < 0.01,
+                    "on the half-radius ring (15), got " .. tostring(dist))
+            end
         """)
 
     def test_a_switched_off_shield_is_not_recharged(self):

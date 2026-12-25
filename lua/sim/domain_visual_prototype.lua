@@ -1861,8 +1861,9 @@ local Park = {
                            -- misses a job that appears while it walks
     ClumpSq = 25,          -- 5 m: two engineers closer than this are shoulder to
                            -- shoulder and one of them may step to its own slot
-    RingRadius = 12,       -- first parking ring around a shield generator (12 m)
-    RingStep = 7,          -- next rings grow by this, so slots never collide
+    RingRadius = 12,       -- fallback ring when the dome size is unknown (12 m)
+    RingStep = 7,          -- rings step this far apart, so slots never collide
+    MinSpotRadius = 5,     -- innermost allowed ring: never inside the generator
     RingSlots = 6,         -- slots per ring: 12 m apart on the first ring
     CentreRadius = 10,     -- the domain centre is a ring as well, not a single dot
     CentreStep = 7,
@@ -2943,10 +2944,13 @@ end
 -- v38: where idle engineers stand. Standing on the building that was just
 -- repaired keeps them in the line of fire and bunches the whole staff on one
 -- spot, so a member without a job parks under a shield generator of its domain -
--- spread over all of them - or in the domain centre when there is no shield.
--- A domain with nothing broken also puts its idle engineers on the domes
--- themselves: repairing a shield generator recharges the shield (FAF shield
--- assist), which is exactly the free-time job that was missing.
+-- spread over all of them, on a ring half-way along the dome radius (v64) - or
+-- in the domain centre when there is no shield.
+-- The domes themselves are the free-time job: repairing a shield generator
+-- recharges the shield (FAF shield assist). v64: that job is created even
+-- while other work remains and only ever receives engineers that no real job
+-- needs - the old "wait for total silence" gate could starve a damaged shield
+-- for the whole game.
 -- ============================================================================
 --- A structure with an active shield: FAF's Unit.lua sets MyShield for every
 --- unit whose blueprint carries a shield, and removes it when the shield dies.
@@ -2963,16 +2967,35 @@ function Park.IsShield(unit)
 end
 
 --- Shield strength 0..1, or false when the engine cannot tell.
+--- v64: the bubble entity itself is the truth - FAF's lua/shield.lua keeps the
+--- shield health on MyShield and only mirrors it into the engine's
+--- GetShieldRatio. Reading the entity first means a game build without that
+--- engine getter can no longer report "cannot tell" forever, which left every
+--- damaged dome unassisted (field report: engineers never helped a shield).
 function Park.Ratio(unit)
     if unit == nil then
         return false
     end
 
     local ok, ratio = pcall(function()
-        if not IsEngineFunction(unit.GetShieldRatio) then
-            return false
+        local shield = unit.MyShield
+        if shield and shield ~= true then
+            local readMax, maxHealth = pcall(function()
+                return shield:GetMaxHealth()
+            end)
+            if readMax and IsFiniteNumber(maxHealth) and maxHealth > 0 then
+                local readHp, health = pcall(function()
+                    return shield:GetHealth()
+                end)
+                if readHp and IsFiniteNumber(health) then
+                    return health / maxHealth
+                end
+            end
         end
-        return unit:GetShieldRatio()
+        if IsEngineFunction(unit.GetShieldRatio) then
+            return unit:GetShieldRatio()
+        end
+        return false
     end)
     if not ok or not IsFiniteNumber(ratio) or ratio < 0 then
         return false
@@ -2997,6 +3020,32 @@ function Park.IsUp(unit)
     return ok and up == true
 end
 
+--- Where the outer parking ring of a shield sits: half-way along the dome
+--- radius, so the staff stands under the shield instead of hugging the
+--- generator or crowding the centre (v64 field report: "they stood far from
+--- the shield's borders"). FAF's blueprint ShieldSize is the diameter -
+--- lua/shield.lua computes `radius = 0.5 * Size` - so half the radius is a
+--- quarter of ShieldSize. An unknown size keeps the historical 12 m ring.
+local function ShieldRingBase(unit)
+    local ok, size = pcall(function()
+        if not IsEngineFunction(unit.GetBlueprint) then
+            return false
+        end
+        local blueprint = unit:GetBlueprint()
+        local shieldBp = blueprint and blueprint.Defense and blueprint.Defense.Shield
+        return shieldBp and shieldBp.ShieldSize
+    end)
+
+    if ok and IsFiniteNumber(size) and size > 0 then
+        local base = size * 0.25
+        if base >= Park.MinSpotRadius + 1 then
+            return base
+        end
+    end
+
+    return Park.RingRadius
+end
+
 --- Shield generators of a domain (alive, not under construction), cached for the
 --- pass. Order is deterministic so parking slots never shuffle by hash order.
 function Park.Shields(domain)
@@ -3015,7 +3064,11 @@ function Park.Shields(domain)
             if rec and not rec.BeingBuilt and IsEntity(unit) and not unit.Dead
                 and Park.IsShield(unit)
             then
-                table.insert(list, { Unit = unit, Pos = rec.Pos })
+                table.insert(list, {
+                    Unit = unit,
+                    Pos = rec.Pos,
+                    RingBase = ShieldRingBase(unit),
+                })
             end
         end
         table.sort(list, function(a, b)
@@ -3085,26 +3138,39 @@ function Park.Ranks(domain)
     return ranks
 end
 
---- One parking slot on a ring around `center`: slot 0..RingSlots-1 sit on the
---- first ring, the next slots open the next ring out, so two engineers never
---- share a coordinate and neighbours keep ~12 m between them. `seed` turns the
---- whole ring (a different shield, a different centre) so neighbouring sites do
---- not line up. A slot that would fall outside the domain walks in towards the
---- site and finally lands on it: a fortress wall inside the zone is normal, a
---- parking spot in the mud outside it is not.
-function Park.RingSpot(domain, center, slot, seed)
+--- One parking slot on a ring around `center`. v64: the rings fill from the
+--- outer boundary inwards - ring 0 sits at `base`, half-way along the dome
+--- radius, and deeper rings step towards the generator, so the outer boundary
+--- of the whole parking area never crosses into the far half of the dome.
+--- Slots 0..RingSlots-1 take the first ring, the next slots open the next
+--- ring in. `seed` turns the whole ring (a different shield, a different
+--- centre) so neighbouring sites do not line up. A slot that would fall
+--- outside the domain walks in towards the site and finally lands on it: a
+--- fortress wall inside the zone is normal, a parking spot in the mud
+--- outside it is not.
+function Park.RingSpot(domain, center, slot, seed, base)
     if not center then
         return false
     end
+    base = base or Park.RingRadius
 
     local slots = Park.RingSlots
     local ring = math.floor(slot / slots)
     if ring >= Park.MaxRing then
-        ring = Park.MaxRing - 1        -- beyond this slots share the outer ring
+        ring = Park.MaxRing - 1        -- beyond this slots share the innermost ring
     end
     local angle = math.mod(slot, slots) * (2 * math.pi / slots)
         + math.mod(seed or 0, 7) * 0.7
-    local radius = Park.RingRadius + ring * Park.RingStep
+
+    local floor = base - (Park.MaxRing - 1) * Park.RingStep
+    if floor < Park.MinSpotRadius then
+        floor = Park.MinSpotRadius
+    end
+    local span = base - floor
+    local radius = base
+    if span >= 1 then
+        radius = base - span * (ring / (Park.MaxRing - 1))
+    end
     local cosA = math.cos(angle)
     local sinA = math.sin(angle)
 
@@ -3128,8 +3194,9 @@ end
 
 --- The safe spot of one member: a slot on the ring of a shield generator (the
 --- roster is dealt round-robin over the shields, so 15 engineers spread over all
---- of them instead of stacking on one) or a slot on the ring of the domain
---- centre when there is no shield. Nieces neither point is ever shared.
+--- of them instead of stacking on one; the ring sits half-way along the dome
+--- radius, v64) or a slot on the ring of the domain centre when there is no
+--- shield. Nieces neither point is ever shared.
 function Park.Spot(domain, unit)
     local center = GetDomainCenter(domain)
     if not center then
@@ -3168,7 +3235,7 @@ function Park.Spot(domain, unit)
     local slot = math.floor((rank - 1) / count)
     local shield = shields[which]
 
-    return Park.RingSpot(domain, shield.Pos, slot, shield.Unit.EntityId or 0)
+    return Park.RingSpot(domain, shield.Pos, slot, shield.Unit.EntityId or 0, shield.RingBase)
 end
 
 function Park.SpotFor(domain, unit)
@@ -8022,10 +8089,12 @@ function ScanMemory.CreateShieldJobs(domain, seen)
         return 0
     end
 
-    for _ in pairs(DomainJobs(domain)) do
-        return 0   -- real work first: shields wait while anything is broken
-    end
-
+    -- v64: the dome job is created even while other work exists. The old
+    -- "wait while anything is broken" gate starved a shield behind a long
+    -- repair or a pending upgrade that never closed (field report: a damaged
+    -- shield was never assisted). Real priority moved into the job cycle:
+    -- shield recharges sort after every real repair and only ever receive
+    -- engineers that no real job needs.
     local domes = {}
     for unit, rec in pairs(seen) do
         if not rec.BeingBuilt and Park.IsShield(unit) then
@@ -8049,19 +8118,25 @@ function ScanMemory.CreateShieldJobs(domain, seen)
     local created = 0
     for index = 1, table.getn(domes) do
         local entry = domes[index]
-        local dome = CreateJob(
-            domain,
-            "shield:" .. tostring(entry.Unit.EntityId or PositionKey(entry.Rec.Pos)),
-            "repair",
-            entry.Rec.Pos,
-            entry.Rec.Bp,
-            entry.Unit,
-            false
-        )
-        if dome then
-            dome.ShieldRecharge = true
-            JobsMetrics.ShieldRecharges = (JobsMetrics.ShieldRecharges or 0) + 1
-            created = created + 1
+        -- v64: the gate that used to keep this function out of a busy domain
+        -- also kept it out while its own job existed. Count a dome only when
+        -- the key is really new, or every scan would inflate the metric.
+        local key = "shield:" .. tostring(entry.Unit.EntityId or PositionKey(entry.Rec.Pos))
+        if DomainJobs(domain)[key] == nil then
+            local dome = CreateJob(
+                domain,
+                key,
+                "repair",
+                entry.Rec.Pos,
+                entry.Rec.Bp,
+                entry.Unit,
+                false
+            )
+            if dome then
+                dome.ShieldRecharge = true
+                JobsMetrics.ShieldRecharges = (JobsMetrics.ShieldRecharges or 0) + 1
+                created = created + 1
+            end
         end
     end
 
@@ -8687,6 +8762,11 @@ local function ProcessDomainJobsCycle(domain)
         end
     end
     local function jobLess(a, b)
+        -- v64: shield recharges are free-time work: they sort after every real
+        -- repair, so a dome never takes the last engineer from real damage.
+        if (a.ShieldRecharge == true) ~= (b.ShieldRecharge == true) then
+            return b.ShieldRecharge == true
+        end
         if a.Pos[1] ~= b.Pos[1] then
             return a.Pos[1] < b.Pos[1]
         end
