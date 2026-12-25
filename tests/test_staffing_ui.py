@@ -1421,6 +1421,9 @@ class StaffingUiTests(unittest.TestCase):
             window.OnClose()
             assert(rowsGroup.hidden == true)
             assert(window.Bottom.Get() == top + 210)
+            -- v67: the next click is the title-only state, the one after expands.
+            window.OnClose()
+            assert(window.Bottom.Get() == top + 40)
             window.OnClose()
             assert(rowsGroup.hidden == false)
             assert(window.Bottom.Get() == top + 340)
@@ -1831,10 +1834,65 @@ class StaffingUiTests(unittest.TestCase):
             assert(Texts[2].visible == false, "the jobs line is hidden while folded")
             assert(Groups[3].hidden == true)
 
+            prototype.TogglePanelCollapsed()   -- title only (v67)
+            assert(window.Width() == 180, "title-only width, got " .. tostring(window.Width()))
+            assert(Groups[3].hidden == true)
+
             prototype.TogglePanelCollapsed()   -- unfold again
             assert(window.Width() >= 486, "the list gets its column back")
             assert(Texts[1].visible == true and Texts[2].visible == true)
             assert(Groups[3].hidden == false)
+        """)
+
+    def test_close_button_cycles_full_buttons_title_only(self):
+        """v67: the close button walks three states. Full (list + buttons),
+        folded (buttons only, the v45-v66 fold), title only (the window is just
+        its title bar, so the name, pin and close stay and everything else goes).
+        A fourth click brings the full panel back at its own size.
+        """
+        lua = self.runtime("CreateButtons = CreateButtons, TogglePanelCollapsed = TogglePanelCollapsed")
+        lua.execute(r"""
+            prototype.CreateButtons({})
+            local window = Windows[1]
+            local top = window.Top()
+            local rowsGroup = Groups[3]
+
+            -- 1. full
+            assert(window.Bottom.Get() == top + 340, "full height")
+            assert(window.Width() == 600, "full width")
+            assert(rowsGroup.hidden == false)
+            for index = 1, table.getn(Buttons) do
+                assert(Buttons[index].visible == true, "full: buttons shown")
+            end
+
+            -- 2. folded: buttons only, the same as before v67
+            window.OnClose()
+            assert(window.Bottom.Get() == top + 210, "folded height")
+            assert(window.Width() == 176, "folded width")
+            assert(rowsGroup.hidden == true)
+            for index = 1, table.getn(Buttons) do
+                assert(Buttons[index].visible == true, "folded: buttons still shown")
+            end
+
+            -- 3. title only: name, pin and close; no list, no summary, no buttons
+            window.OnClose()
+            assert(window.Bottom.Get() == top + 40, "title-only height, got "
+                .. tostring(window.Bottom.Get() - top))
+            assert(window.Width() == 180, "title-only width, got " .. tostring(window.Width()))
+            assert(rowsGroup.hidden == true)
+            assert(Texts[1].visible == false and Texts[2].visible == false)
+            for index = 1, table.getn(Buttons) do
+                assert(Buttons[index].visible == false, "title only: buttons hidden")
+            end
+
+            -- 4. back to full, at the size it was before
+            window.OnClose()
+            assert(window.Bottom.Get() == top + 340, "full height restored")
+            assert(window.Width() == 600, "full width restored")
+            assert(rowsGroup.hidden == false)
+            for index = 1, table.getn(Buttons) do
+                assert(Buttons[index].visible == true, "full again: buttons shown")
+            end
         """)
 
     def test_folded_panel_keeps_every_button_inside_the_client_area(self):

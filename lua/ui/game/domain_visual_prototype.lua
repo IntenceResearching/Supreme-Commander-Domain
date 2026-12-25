@@ -225,6 +225,10 @@ local PanelJobsLine = false
 local PanelRows = {}
 local PanelActions = {}
 local PanelCollapsed = false
+-- v67: the close button walks three states: expanded (list + buttons), folded
+-- (buttons only, PanelCollapsed) and title only (PanelTitleOnly, which is also
+-- PanelCollapsed, so every list/summary guard keeps working unchanged).
+local PanelTitleOnly = false
 local PanelExpandedHeight = false
 -- v35: the list scrolls, so a base with fifteen or thirty domains is a list the
 -- player can read instead of a wall of "+N below" with no way to reach the rest.
@@ -327,6 +331,13 @@ local PanelCollapsedHeight = PanelWindowChrome + PanelLayout.Padding * 2
     + (PanelLayout.ButtonCount - 1) * PanelLayout.ButtonGap
 local PanelMinimumHeight = PanelCollapsedHeight
 local PanelMinimumWidth = PanelCollapsedWidth + PanelLayout.ListGap + PanelLayout.ListMinWidth
+
+-- v67 title only: the window is just its title bar (name, pin, close). The
+-- height is the chrome alone; the width fits the name with the pin and close
+-- buttons beside it. The width is an estimate of the stock title bar, so it is
+-- one constant to tune if the frame ever draws the title wider.
+local PanelTitleOnlyWidth = 180
+local PanelTitleOnlyHeight = PanelWindowChrome
 
 -- v21 view modes: which domains are drawn in the world at all. v28 adds the
 -- two "own" modes, so one button now walks five states in this order:
@@ -2295,14 +2306,38 @@ local function ApplyCollapsedState()
         Tooltip.Hide()
     end
 
+    -- v67: the action buttons go with the title-only state; in the other two
+    -- states they are shown as before.
+    for _, button in ipairs({ DrawButton, StaffButton, DeleteButton, ViewButton, ActivityButton }) do
+        if button then
+            pcall(function()
+                if PanelTitleOnly then
+                    button:Hide()
+                else
+                    button:Show()
+                end
+            end)
+        end
+    end
+
     local expandedHeight = PanelExpandedHeight or (PanelDefaultBottom - PanelDefaultTop)
     local width = PanelExpandedWidth or PanelMinimumWidth
-    if PanelCollapsed then
+    local height = expandedHeight
+    local minWidth, minHeight = PanelCollapsedWidth, PanelCollapsedHeight
+    if PanelTitleOnly then
+        width = PanelTitleOnlyWidth
+        height = PanelTitleOnlyHeight
+        minWidth, minHeight = PanelTitleOnlyWidth, PanelTitleOnlyHeight
+    elseif PanelCollapsed then
         width = PanelCollapsedWidth
-        Panel.Bottom:Set(Panel.Top() + PanelCollapsedHeight)
-    else
-        Panel.Bottom:Set(Panel.Top() + expandedHeight)
+        height = PanelCollapsedHeight
     end
+    pcall(function()
+        if type(Panel.SetMinimumResize) == "function" then
+            Panel:SetMinimumResize(minWidth, minHeight)
+        end
+    end)
+    Panel.Bottom:Set(Panel.Top() + height)
 
     -- The width follows the state, so a folded panel does not sit on the map as
     -- an empty box the width of the list.
@@ -2319,6 +2354,7 @@ local function TogglePanelCollapsed()
         return
     end
 
+    -- v67: expanded -> folded (buttons) -> title only -> expanded.
     if not PanelCollapsed then
         PanelExpandedHeight = math.max(Panel.Height(), PanelMinimumHeight)
         local widthOk, width = pcall(function()
@@ -2330,7 +2366,11 @@ local function TogglePanelCollapsed()
             PanelExpandedWidth = PanelMinimumWidth
         end
         PanelCollapsed = true
+        PanelTitleOnly = false
+    elseif not PanelTitleOnly then
+        PanelTitleOnly = true
     else
+        PanelTitleOnly = false
         PanelCollapsed = false
     end
 
@@ -3344,6 +3384,7 @@ local function CreatePanelWindow(parent)
     -- and the buttons are what the panel is for. The close button still folds it
     -- back to the column, so a player who wants the map clear is one click away.
     PanelCollapsed = false
+    PanelTitleOnly = false
 
     Panel.OnClose = function(self)
         -- The stock close button used to be able to raise straight into the
@@ -3691,6 +3732,7 @@ function OnUIDestroyed()
     -- window disposes of them; the references only have to be released.
     ResetPanelState()
     PanelCollapsed = false
+    PanelTitleOnly = false
     PanelExpandedHeight = false
     DomainState = {}
     JobsSummaryArgs = false
