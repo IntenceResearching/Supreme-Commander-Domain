@@ -680,18 +680,29 @@ function Moves.OnlyOwn(unit)
     return table.getn(queue) == 1 and Moves.IsTracked(queue[1], record)
 end
 
---- v69: does this unit carry an order the mod did not issue? Every order the mod
---- gives is tracked: a parking walk through Moves (token) or a job order through
---- JobByUnit (token). Any other queued command on a plain member is the player's.
+--- v69: does this unit carry an order the mod did not issue? The mod's own
+--- orders are tracked by token: a walk through Moves.ByUnit, a job order through
+--- JobByUnit. A job whose token is still pending (delayed engine token) cannot be
+--- told apart yet, so it is never treated as a player's order.
 function Moves.HasPlayerOrder(unit)
     local queue = Moves.ReadQueue(unit)
     if not queue or table.getn(queue) == 0 then
         return false
     end
 
-    local record = Moves.ByUnit[unit]
+    local walk = Moves.ByUnit[unit]
+    local job = JobByUnit[unit]
+    local jobRec = job and job.Workers and job.Workers[unit] or nil
+    if jobRec ~= nil and (jobRec.Token == nil or jobRec.Token == PendingQueueToken) then
+        return false
+    end
+
     for index = 1, table.getn(queue) do
-        if not (record and Moves.IsTracked(queue[index], record)) then
+        local command = queue[index]
+        local token = type(command) == "table" and command._c_object or nil
+        local isWalk = walk ~= nil and token ~= nil and token == walk.Token
+        local isJob = jobRec ~= nil and token ~= nil and token == jobRec.Token
+        if not isWalk and not isJob then
             return true
         end
     end
@@ -893,24 +904,34 @@ local function PruneStaleMembersFor(domain)
     return changed
 end
 
---- v69: a player's order takes a plain member off the domain's duty, whatever the
---- order is (build, repair, assist, move, path...). The domain stops counting it
---- and drops its parking walk, so nothing of the mod overrides the order. An
---- automatic member is released for good: when the order is done and the engineer
---- is idle again, auto-recruit may take it back. An explicit member keeps its place
---- in ExplicitMembers, so it becomes staff again once it is idle after the order.
+--- v69: a player's order makes the engineer leave the domain as if it had died
+--- for the domain: it leaves the staff, its job (if any) is freed for normal
+--- staffing, and its parking walk is dropped. The order itself is never touched.
+--- If the engineer later becomes idle, it is just a free engineer again.
 local function ReleasePlayerOrderedMembers(domain)
     local changed = false
     for _, unit in ipairs(SortedUnitKeys(domain.Members)) do
-        if JobByUnit[unit] == nil and Moves.HasPlayerOrder(unit) then
-            if domain.ExplicitMembers[unit] ~= true then
-                domain.Members[unit] = nil
-                if EngineerDomainByUnit[unit] == domain.Id then
-                    EngineerDomainByUnit[unit] = nil
+        if Moves.HasPlayerOrder(unit) then
+            local job = JobByUnit[unit]
+            if job and job.Workers and job.Workers[unit] ~= nil then
+                job.Workers[unit] = nil
+                if job.WorkerCount and job.WorkerCount > 0 then
+                    job.WorkerCount = job.WorkerCount - 1
                 end
-                changed = true
+                if domain.JobWorkersCount > 0 then
+                    domain.JobWorkersCount = domain.JobWorkersCount - 1
+                end
             end
+            JobByUnit[unit] = nil
+
             Moves.Cancel(domain.Id, unit)
+            domain.Members[unit] = nil
+            domain.ExplicitMembers[unit] = nil
+            domain.AutoExcluded[unit] = nil
+            if EngineerDomainByUnit[unit] == domain.Id then
+                EngineerDomainByUnit[unit] = nil
+            end
+            changed = true
         end
     end
     return changed
