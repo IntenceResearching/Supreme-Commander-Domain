@@ -93,6 +93,40 @@ class EngineerReachTests(unittest.TestCase):
         )
 
 
+class PlayerOrderReleaseTests(unittest.TestCase):
+    """v69: a player's order releases a member the mod put on the domain."""
+
+    def runtime(self):
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(MOCKS)
+        lua.execute(SIM_SOURCE)
+        return lua
+
+    def test_a_player_build_order_releases_a_recruited_engineer(self):
+        lua = self.runtime()
+        lua.execute(
+            "worldUnits = { makeEngineer({ EntityId = 7, Tech = 1, Position = { 80, 0, 20 } }) }\n"
+            + ZONE + "\n"
+            "assert(latestStaffCount(1) == 1, 'recruited first')\n"
+            "local unit = worldUnits[1]\n"
+            "unit.Idle = false\n"
+            "unit.Queue = { { _c_object = {}, commandType = 5, x = 50, y = 0, z = 50 } }\n"
+        )
+        lua.execute("RosterTick()\n")
+        assert lua.eval("latestStaffCount(1)") == 0, "player order must release the member"
+
+    def test_the_mods_own_walk_to_the_domain_is_not_a_player_order(self):
+        lua = self.runtime()
+        lua.execute(
+            "worldUnits = { makeEngineer({ EntityId = 7, Tech = 1, Position = { 80, 0, 20 } }) }\n"
+            + ZONE + "\n"
+            "assert(latestStaffCount(1) == 1, 'recruited first')\n"
+            "assert(#worldUnits[1].Queue == 1, 'the mod issued one tracked walk')\n"
+        )
+        lua.execute("RosterTick()\n")
+        assert lua.eval("latestStaffCount(1)") == 1, "the mod's own walk must not release the member"
+
+
 class DeterministicWalkTests(unittest.TestCase):
     """pairs() visits unit-keyed tables in memory-address order, which differs
     between the machines of one game. A first-match walk over such a table

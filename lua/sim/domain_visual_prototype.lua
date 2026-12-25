@@ -7,6 +7,7 @@ local SimUtils = import("/lua/SimUtils.lua")
 
 local Domains = {}
 local EngineerDomainByUnit = {}
+local JobByUnit = {}         -- unit -> job record (single job per unit)
 -- v46: the move bookkeeping is a namespace, not a pile of locals: the Sim
 -- chunk sits on Lua 5.0's 200-local ceiling and every helper here was one.
 local Moves = { ByUnit = {} }
@@ -679,6 +680,24 @@ function Moves.OnlyOwn(unit)
     return table.getn(queue) == 1 and Moves.IsTracked(queue[1], record)
 end
 
+--- v69: does this unit carry an order the mod did not issue? Every order the mod
+--- gives is tracked: a parking walk through Moves (token) or a job order through
+--- JobByUnit (token). Any other queued command on a plain member is the player's.
+function Moves.HasPlayerOrder(unit)
+    local queue = Moves.ReadQueue(unit)
+    if not queue or table.getn(queue) == 0 then
+        return false
+    end
+
+    local record = Moves.ByUnit[unit]
+    for index = 1, table.getn(queue) do
+        if not (record and Moves.IsTracked(queue[index], record)) then
+            return true
+        end
+    end
+    return false
+end
+
 function Moves.Cancel(domainId, unit)
     local record = Moves.ByUnit[unit]
     if not record or record.DomainId ~= domainId then
@@ -871,6 +890,29 @@ local function PruneStaleMembersFor(domain)
         end
     end
 
+    return changed
+end
+
+--- v69: a player's order takes a plain member off the domain's duty, whatever the
+--- order is (build, repair, assist, move, path...). The domain stops counting it
+--- and drops its parking walk, so nothing of the mod overrides the order. An
+--- automatic member is released for good: when the order is done and the engineer
+--- is idle again, auto-recruit may take it back. An explicit member keeps its place
+--- in ExplicitMembers, so it becomes staff again once it is idle after the order.
+local function ReleasePlayerOrderedMembers(domain)
+    local changed = false
+    for _, unit in ipairs(SortedUnitKeys(domain.Members)) do
+        if JobByUnit[unit] == nil and Moves.HasPlayerOrder(unit) then
+            if domain.ExplicitMembers[unit] ~= true then
+                domain.Members[unit] = nil
+                if EngineerDomainByUnit[unit] == domain.Id then
+                    EngineerDomainByUnit[unit] = nil
+                end
+                changed = true
+            end
+            Moves.Cancel(domain.Id, unit)
+        end
+    end
     return changed
 end
 
@@ -2308,6 +2350,11 @@ function RosterTick()
     -- calls RosterTickSlice instead so the same work is spread over 50 ticks.
     local opened = MemoOpen()
     PruneStaleMembers()
+    for _, domain in pairs(Domains) do
+        if ReleasePlayerOrderedMembers(domain) then
+            PublishStaff(domain)
+        end
+    end
     Moves.Prune()
     AutoRecruitTick()
     -- Job work piggybacks on the roster cadence: no per-tick engine traffic.
@@ -2887,7 +2934,6 @@ local JobsTickCounter = 0
 local JobsDirty = false      -- a lifecycle change wants a Sync publish
 local ModBuildJournal = {}   -- position key -> { BlueprintId, State, DomainId, Worker, Tick }
 local JournalOrder = {}      -- FIFO order of journal keys (bounded by ModJournalCap)
-local JobByUnit = {}         -- unit -> job record (single job per unit)
 local PendingHomeMoves = {}  -- released workers waiting for their centre walk
 
 local JobsMetrics = {
@@ -8988,6 +9034,9 @@ function RosterTickSlice(sliceIndex)
                 -- One domain can never block the other domains of the pass.
                 local ok, err = pcall(function()
                     if PruneStaleMembersFor(domain) then
+                        PublishStaff(domain)
+                    end
+                    if ReleasePlayerOrderedMembers(domain) then
                         PublishStaff(domain)
                     end
                     AutoRecruitForDomain(domain)
