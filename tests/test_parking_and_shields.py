@@ -322,6 +322,42 @@ class ParkingAndShieldTests(unittest.TestCase):
             assert(table.getn(repairCalls) == 0)
         """)
 
+    def test_a_cold_domain_with_assigned_staff_recharges_its_shield(self):
+        """v64 user correction: cold never auto-hires, but explicitly assigned
+        engineers work the domain - and that includes topping up a dome.
+
+        CanWorkDomain is `Active OR explicit staff`, so the same gate that
+        lets a hand-picked engineer resume repairs and rebuilds in a cold
+        domain also lets shield recharge jobs through. Without staff the
+        dome is left alone, like every other request."""
+        lua = self.runtime()
+        lua.execute(r"""
+            Create({ Polygon = {
+                { 10, 0, 10 }, { 50, 0, 10 }, { 50, 0, 50 }, { 10, 0, 50 },
+            } })
+            local shield = makeStructure({ 30, 0, 30 }, { Shield = true, ShieldRatio = 0.5 })
+            local engineer = makeJobEngineer({ 28, 0, 28 })
+            ArmyBrains[1].Structures = { shield }
+            ArmyBrains[1].Engineers = { engineer }
+
+            -- Cold and unstaffed: the dome waits with everything else.
+            RosterTick()
+            assert(jobMetrics().ShieldRecharges == nil,
+                "a cold domain without staff leaves its dome alone")
+
+            -- One engineer assigned by hand: the domain works, dome included.
+            local function validator(selection)
+                return selection
+            end
+            AssignSelectionToDomain({ Position = { 30, 0, 30 } }, { engineer }, validator)
+            RosterTick()
+
+            assert(jobMetrics().ShieldRecharges == 1,
+                "assigned staff restores the shield work, dome included")
+            assert(repairCalls[1].Target == shield,
+                "the repair order goes to the generator")
+        """)
+
     def test_without_shields_the_centre_ring_is_the_parking_lot(self):
         lua = self.runtime()
         lua.execute(BIG_RECT + r"""
