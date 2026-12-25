@@ -196,8 +196,7 @@ local ColdBracketWhiten = 0.80
 local ColdHighlightWhiten = 0.90
 local OutlineDimFactor = 0.20      -- multiplier applied to the army colour
 local HighlightMix = 0.55          -- mix towards white when hovered
-local PulsePeriodSeconds = 2.4     -- one midpoint -> corner -> midpoint cycle
-local CometHalfFraction = 0.12     -- half-length of the travelling bright band, in edge fraction
+local PulsePeriodSeconds = 2.4     -- one centre -> corner -> centre cycle (v65)
 local DetailFullLimit = 12         -- up to this many domains: brackets + ticks
 local DetailBracketLimit = 40      -- up to this many: brackets only, then outline
 local AnimateEveryFrames = 2       -- pulsing is throttled, not per-frame work
@@ -706,7 +705,9 @@ function StaffLabels.Update(label, visual, state)
     local staff = state and state.Staff or visual.StaffCount or 0
     local helpers = state and state.Helpers or 0
     local count = staff + helpers
-    if visual.Hidden or (visual.Cold and count == 0) then
+    -- v65: the numbers are always visible - a cold zone shows them too (the
+    -- player asked for this twice). Only the Assist sign is a hot-zone thing.
+    if visual.Hidden then
         StaffLabels.SetHidden(label, true)
         return
     end
@@ -1160,16 +1161,17 @@ local function DrawDomainDecoration(worldView, polygon, center, colors, detail, 
             end
         end
 
-        -- v64: a hot zone gets two travelling bands per edge, one toward each
-        -- corner. They start at the edge midpoint and meet at the corner together
-        -- with the adjacent edge's bands (the phase is an edge fraction, so the
-        -- long and short edges stay synchronised no matter their length).
+        -- v65: a hot zone grows two bright lines per edge, one toward each
+        -- corner. Every line is anchored at the edge midpoint and its head runs
+        -- out to the corner; the phase is an edge fraction, so the long and
+        -- short sides reach their corners in the same instant. The stub below
+        -- is only the shape's birth state - AnimateVisuals drives it.
         if not visual.Cold then
             for _, dir in pairs({ -1, 1 }) do
                 local comet = CreateLine(
                     worldView,
                     PointAlong(fromPoint, toPoint, 0.5),
-                    PointAlong(fromPoint, toPoint, 0.5 + dir * CometHalfFraction),
+                    PointAlong(fromPoint, toPoint, 0.5 + dir * 0.01),
                     colors.Pulse,
                     weight.Bracket * 1.1
                 )
@@ -2708,13 +2710,13 @@ local function AnimateVisuals(delta)
         return
     end
 
-    -- v64: a hot zone shows a pulse that runs along the boundary. From the midpoint
-    -- of every edge two bright bands sweep to the corners and arrive together, so
-    -- the long and short edges meet at the corner at the same instant. The phase is
-    -- an edge fraction (0 = edge middle, 1 = corner), which keeps every edge
+    -- v65: the pulse is a line born at the midpoint of every edge that grows
+    -- to the corner and, having reached it, is born again at the centre: the
+    -- head runs a plain one-way cycle (0 = centre, 1 = corner), so the line
+    -- never slides back - v64's version travelled both ways and read as a
+    -- shuttle. The phase is an edge fraction, which keeps all four edges
     -- synchronised regardless of length. A cold zone stays a still frame.
-    local phase = AnimationClock * 6.2831853 / PulsePeriodSeconds
-    local p = 0.5 - 0.5 * math.cos(phase)
+    local cycle = math.mod(AnimationClock / PulsePeriodSeconds, 1)
     for _, visual in pairs(Visuals) do
         if not visual.Hidden and not visual.Cold then
             local comets = visual.Comets
@@ -2724,21 +2726,25 @@ local function AnimateVisuals(delta)
                     local A = visual.Polygon[comet.a]
                     local B = visual.Polygon[comet.b]
                     if A and B then
-                        local c = 0.5 + comet.dir * 0.5 * p
-                        local lo = c - CometHalfFraction
-                        local hi = c + CometHalfFraction
-                        if lo < 0 then lo = 0 end
-                        if hi > 1 then hi = 1 end
-                        if lo < hi then
-                            local ok, err = pcall(function()
-                                comet.shape.Position1 = PointAlong(A, B, lo)
-                                comet.shape.Position2 = PointAlong(A, B, hi)
-                                comet.shape.Color = color
-                            end)
-                            if not ok and not visual.PulseWarned then
-                                visual.PulseWarned = true
-                                WARN("Supreme Commander Domain E2: pulse update failed: " .. tostring(err))
-                            end
+                        -- The tail never leaves the centre; only the head runs
+                        -- out. The floor keeps a real segment on screen at the
+                        -- moment of birth.
+                        local reach = 0.5 * cycle
+                        if reach < 0.004 then
+                            reach = 0.004
+                        end
+                        local lo, hi = 0.5, 0.5 + reach
+                        if comet.dir < 0 then
+                            lo, hi = 0.5 - reach, 0.5
+                        end
+                        local ok, err = pcall(function()
+                            comet.shape.Position1 = PointAlong(A, B, lo)
+                            comet.shape.Position2 = PointAlong(A, B, hi)
+                            comet.shape.Color = color
+                        end)
+                        if not ok and not visual.PulseWarned then
+                            visual.PulseWarned = true
+                            WARN("Supreme Commander Domain E2: pulse update failed: " .. tostring(err))
                         end
                     end
                 end

@@ -843,30 +843,58 @@ class StaffingUiTests(unittest.TestCase):
             assert(Shapes[1].Color ~= beforeOutline, "outline brightens on hover")
             assert(Shapes[5].Color ~= beforeBracket, "brackets brighten on hover")
 
-            -- v64: the pulse travels along the border. The bright bands sweep
-            -- from the edge midpoint to the corners, while the thin outline and
-            -- the brackets keep their thickness.
+            -- v65: the pulse line grows from the edge midpoint to the corner
+            -- and is born again at the centre - one end stays pinned to the
+            -- midpoint, only the head runs out. The outline and the brackets
+            -- keep their thickness.
             prototype.CreateButtons({})
             local cometShape
             for _, shape in pairs(Shapes) do
                 if shape.Thickness > bracketThickness * 1.05 then cometShape = shape end
             end
-            assert(cometShape ~= nil, "a hot zone draws pulse bands")
-            -- The first ticks place the band on the edge; watch it travel after.
+            assert(cometShape ~= nil, "a hot zone draws pulse lines")
             prototype.AnimateVisuals(0.05)
             prototype.AnimateVisuals(0.9)
-            assert(cometShape.Position1 ~= nil, "the band is placed on the edge")
+            assert(cometShape.Position1 ~= nil, "the line is placed on the edge")
+
+            local midpoints = {
+                {15, 10}, {20, 15}, {15, 20}, {10, 15},
+            }
+            local function isMidpoint(x, z)
+                for _, mid in pairs(midpoints) do
+                    if math.abs(x - mid[1]) < 0.01 and math.abs(z - mid[2]) < 0.01 then
+                        return true
+                    end
+                end
+                return false
+            end
+            local anchorX, anchorZ = cometShape.Position1[1], cometShape.Position1[3]
+            assert(isMidpoint(anchorX, anchorZ), "the line starts at the edge centre")
+
             local outlineBeforePulse = Shapes[1].Thickness
             local bracketBeforePulse = Shapes[5].Thickness
-            local startX, startZ = cometShape.Position1[1], cometShape.Position1[3]
-            local pulseSeen = false
+            local headMoved, maxReach, minReach = false, 0, 99
             for step = 1, 24 do
                 prototype.AnimateVisuals(0.37)
-                if cometShape.Position1[1] ~= startX or cometShape.Position1[3] ~= startZ then
-                    pulseSeen = true
+                local p1, p2 = cometShape.Position1, cometShape.Position2
+                -- Exactly one end is pinned to the midpoint; the other is the head.
+                local ax, az, hx, hz
+                if math.abs(p1[1] - anchorX) < 0.01 and math.abs(p1[3] - anchorZ) < 0.01 then
+                    ax, az, hx, hz = p1[1], p1[3], p2[1], p2[3]
+                elseif math.abs(p2[1] - anchorX) < 0.01 and math.abs(p2[3] - anchorZ) < 0.01 then
+                    ax, az, hx, hz = p2[1], p2[3], p1[1], p1[3]
+                else
+                    assert(false, "the tail never leaves the edge centre")
                 end
+                local reach = math.sqrt((hx - ax) ^ 2 + (hz - az) ^ 2)
+                assert(reach <= 5.01, "the head never runs past the corner")
+                if reach > 0.01 then headMoved = true end
+                if reach > maxReach then maxReach = reach end
+                if reach < minReach then minReach = reach end
             end
-            assert(pulseSeen, "the pulse band travels along the edge")
+            assert(headMoved, "the head runs out from the centre")
+            assert(maxReach >= 4.5, "the head reaches the corner before restarting")
+            assert(minReach < 0.5, "the line is reborn at the centre")
             assert(Shapes[1].Thickness == outlineBeforePulse, "outline does not pulse")
             assert(Shapes[5].Thickness == bracketBeforePulse, "brackets do not breathe")
         """)
@@ -934,7 +962,10 @@ class StaffingUiTests(unittest.TestCase):
             end
 
             upsert(false, 0)
-            assert(label() == nil, "an empty cold zone shows no numbers")
+            local coldCount, coldTarget = label()
+            assert(coldCount ~= nil, "the numbers are always visible, cold zone included")
+            assert(coldCount.text == "0/" and coldTarget.text == "3",
+                "an empty cold zone still shows its numbers")
             upsert(true, 3)
             local count, target = label()
             assert(count.text == "3/" and target.text == "3")
