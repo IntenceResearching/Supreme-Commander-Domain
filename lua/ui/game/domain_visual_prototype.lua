@@ -196,8 +196,8 @@ local ColdBracketWhiten = 0.80
 local ColdHighlightWhiten = 0.90
 local OutlineDimFactor = 0.20      -- multiplier applied to the army colour
 local HighlightMix = 0.55          -- mix towards white when hovered
-local PulseAmplitude = 0.28        -- bracket thickness wobble
-local PulsePeriodSeconds = 2.6
+local PulsePeriodSeconds = 2.4     -- one midpoint -> corner -> midpoint cycle
+local CometHalfFraction = 0.12     -- half-length of the travelling bright band, in edge fraction
 local DetailFullLimit = 12         -- up to this many domains: brackets + ticks
 local DetailBracketLimit = 40      -- up to this many: brackets only, then outline
 local AnimateEveryFrames = 2       -- pulsing is throttled, not per-frame work
@@ -754,6 +754,14 @@ local function DestroyVisual(id)
         end
     end
 
+    for _, comet in pairs(visual.Comets or {}) do
+        if comet and comet.shape then
+            pcall(function()
+                comet.shape:Destroy()
+            end)
+        end
+    end
+
     if visual.Marker then
         pcall(function()
             visual.Marker:Destroy()
@@ -881,6 +889,9 @@ local function SetVisualHidden(visual, hidden)
     for _, shape in pairs(visual.Brackets or {}) do
         SetControlHidden(shape, hidden)
     end
+    for _, comet in pairs(visual.Comets or {}) do
+        SetControlHidden(comet.shape, hidden)
+    end
     SetControlHidden(visual.Marker, hidden)
 end
 
@@ -904,6 +915,14 @@ local function PaintVisual(visual)
     for _, shape in pairs(visual.Brackets or {}) do
         pcall(function()
             shape.Color = bracketColor
+        end)
+    end
+
+    -- v64: the travelling bands brighten with the rest of the frame.
+    local cometColor = highlighted and "ffffffff" or colors.Pulse
+    for _, comet in pairs(visual.Comets or {}) do
+        pcall(function()
+            comet.shape.Color = cometColor
         end)
     end
 end
@@ -1029,6 +1048,7 @@ local function GetVisualColors(ownerColor, active)
         Outline = MixColor(hex, OutlineDimFactor, false),
         Bracket = hex,
         Highlight = MixColor(hex, HighlightMix, true),
+        Pulse = MixColor(hex, 0.6, true),
     }
 end
 
@@ -1139,6 +1159,23 @@ local function DrawDomainDecoration(worldView, polygon, center, colors, detail, 
                 table.insert(visual.Brackets, tick)
             end
         end
+
+        -- v64: a hot zone gets two travelling bands per edge, one toward each
+        -- corner. They start at the edge midpoint and meet at the corner together
+        -- with the adjacent edge's bands (the phase is an edge fraction, so the
+        -- long and short edges stay synchronised no matter their length).
+        if not visual.Cold then
+            for _, dir in pairs({ -1, 1 }) do
+                local comet = CreateLine(
+                    worldView,
+                    PointAlong(fromPoint, toPoint, 0.5),
+                    PointAlong(fromPoint, toPoint, 0.5 + dir * CometHalfFraction),
+                    colors.Pulse,
+                    weight.Bracket * 1.1
+                )
+                table.insert(visual.Comets, { shape = comet, a = index, b = nextIndex, dir = dir })
+            end
+        end
     end
 end
 
@@ -1161,6 +1198,7 @@ local function CreateVisual(domain)
     local visual = {
         Shapes = {},        -- thin perimeter lines
         Brackets = {},      -- thick corner brackets and edge ticks
+        Comets = {},        -- v64: bright bands that sweep the perimeter of a hot zone
         Marker = false,
         Labels = {},
         StaffTarget = IsFiniteNumber(domain.StaffTarget) and domain.StaffTarget or 3,
@@ -2629,9 +2667,9 @@ ApplyVisualVisibility = function(cursorPosition)
     end
 end
 
--- Decoration pulse: the bracket thickness breathes around its base value so a
--- live zone reads differently from a static picture. Throttled to every other
--- frame, and skipped entirely while nothing is drawn.
+-- Decoration pulse: a bright band travels along the boundary of a hot zone,
+-- from every edge midpoint to both corners at once (v64). Throttled to every
+-- other frame, and skipped entirely while nothing is drawn.
 local function AnimateVisuals(delta)
     if not IsFiniteNumber(delta) or delta <= 0 then
         delta = 0.016
@@ -2669,22 +2707,41 @@ local function AnimateVisuals(delta)
     if math.mod(AnimationFrame, AnimateEveryFrames) ~= 0 then
         return
     end
-    if ViewMode == "none" then
-        return
-    end
 
-    local pulse = 1 + PulseAmplitude * math.sin(AnimationClock * 6.2831853 / PulsePeriodSeconds)
+    -- v64: a hot zone shows a pulse that runs along the boundary. From the midpoint
+    -- of every edge two bright bands sweep to the corners and arrive together, so
+    -- the long and short edges meet at the corner at the same instant. The phase is
+    -- an edge fraction (0 = edge middle, 1 = corner), which keeps every edge
+    -- synchronised regardless of length. A cold zone stays a still frame.
+    local phase = AnimationClock * 6.2831853 / PulsePeriodSeconds
+    local p = 0.5 - 0.5 * math.cos(phase)
     for _, visual in pairs(Visuals) do
-        if not visual.Hidden then
-            -- v64: only a hot zone breathes; a cold one is a still frame.
-            local scale = visual.Cold and 1 or pulse
-            if visual.Highlighted then
-                scale = scale * 1.25
-            end
-            for _, shape in pairs(visual.Brackets or {}) do
-                pcall(function()
-                    shape.Thickness = shape.BaseThickness * scale
-                end)
+        if not visual.Hidden and not visual.Cold then
+            local comets = visual.Comets
+            if comets then
+                local color = visual.Highlighted and "ffffffff" or visual.Colors.Pulse
+                for _, comet in pairs(comets) do
+                    local A = visual.Polygon[comet.a]
+                    local B = visual.Polygon[comet.b]
+                    if A and B then
+                        local c = 0.5 + comet.dir * 0.5 * p
+                        local lo = c - CometHalfFraction
+                        local hi = c + CometHalfFraction
+                        if lo < 0 then lo = 0 end
+                        if hi > 1 then hi = 1 end
+                        if lo < hi then
+                            local ok, err = pcall(function()
+                                comet.shape.Position1 = PointAlong(A, B, lo)
+                                comet.shape.Position2 = PointAlong(A, B, hi)
+                                comet.shape.Color = color
+                            end)
+                            if not ok and not visual.PulseWarned then
+                                visual.PulseWarned = true
+                                WARN("Supreme Commander Domain E2: pulse update failed: " .. tostring(err))
+                            end
+                        end
+                    end
+                end
             end
         end
     end
