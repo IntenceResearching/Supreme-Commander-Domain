@@ -1,6 +1,6 @@
 name = "Supreme Commander Domain"
-uid = "supreme_commander_domain_63"
-version = 63
+uid = "supreme_commander_domain_64"
+version = 64
 copyright = "Copyright © 2026 MacJoystick. Distributed under the FAF vault license; hooked FAF/GPG game files remain under their original copyrights."
 description = "Mark an area and its domain uses your engineers to repair, rebuild and upgrade the base inside it. AI disclosure: the code, tests and documentation were produced with substantial AI assistance; MacJoystick defines the gameplay rules and tests in game. Attribution: original work by MacJoystick; engineer-staff ideas informed by public Coop AI notes; hooked FAF/GPG game files keep their original copyrights. FAF vault license. Not affiliated with GPG or FAF."
 author = "MacJoystick"

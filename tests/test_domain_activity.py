@@ -133,6 +133,69 @@ class DomainActivityTests(unittest.TestCase):
             assert(table.getn(buildCalls) == 1, "one order, not two")
         """)
 
+    TWO_ZONES = RECT + r"""
+        Create({ Active = true, Polygon = { {60,0,60}, {80,0,60}, {80,0,80}, {60,0,80} } })
+        function Damaged() return makeStructure({ 70, 0, 70 }, { Hp = 40, MaxHealth = 100 }) end
+    """
+
+    def test_a_pinned_engineer_is_not_borrowed_by_another_domain(self):
+        lua = self.runtime()
+        lua.execute(self.TWO_ZONES + r"""
+            local engineer = makeJobEngineer({ 5, 0, 5 })
+            ArmyBrains[1].Engineers = { engineer }
+            AssignSelectionToDomain({ Position = { 15, 0, 15 } }, { engineer }, validator)
+            ArmyBrains[1].Structures = { Damaged() }
+            RosterTick()                      -- still walking home
+            engineer.Queue = {}; engineer.Idle = true
+            RosterTick()                      -- arrived, nothing to do there
+            assert(table.getn(repairCalls) == 0, "the hot neighbour must not take him")
+        """)
+
+    def test_assigning_by_hand_takes_the_engineer_off_the_other_job(self):
+        lua = self.runtime()
+        lua.execute(self.TWO_ZONES + r"""
+            local engineer = makeJobEngineer({ 62, 0, 62 })
+            ArmyBrains[1].Engineers = { engineer }
+            ArmyBrains[1].Structures = { Damaged() }
+            RosterTick(); RosterTick()
+            assert(table.getn(repairCalls) == 1, "he works for the hot domain")
+            AssignSelectionToDomain({ Position = { 15, 0, 15 } }, { engineer }, validator)
+            assert(GetJobsSnapshot().Domains["2"].JobWorkers == 0, "the old job let him go")
+            assert(table.getn(engineer.Queue) == 1, "and he is walking to his new zone")
+            RosterTick()
+            assert(table.getn(repairCalls) == 1, "not taken back")
+        """)
+
+    def test_the_snapshot_counts_helpers_off_the_roster(self):
+        lua = self.runtime()
+        lua.execute(self.TWO_ZONES + r"""
+            local engineer = makeJobEngineer({ 62, 0, 62 })
+            ArmyBrains[1].Engineers = { engineer }
+            ArmyBrains[1].Structures = { Damaged() }
+            RosterTick(); RosterTick()
+            local zone = GetJobsSnapshot().Domains["2"]
+            assert(zone.JobWorkers == 1)
+            assert(zone.Helpers == 0, "a hired engineer is not a helper")
+        """)
+
+    def test_a_free_engineer_on_top_of_the_roster_is_a_helper(self):
+        lua = self.runtime()
+        lua.execute(RECT + r"""
+            local mine = makeJobEngineer({ 12, 0, 12 })
+            local free = makeJobEngineer({ 40, 0, 40 })
+            ArmyBrains[1].Engineers = { mine }
+            AssignSelectionToDomain({ Position = { 15, 0, 15 } }, { mine }, validator)
+            ArmyBrains[1].Engineers = { mine, free }
+            ArmyBrains[1].Structures = {
+                makeStructure({ 15, 0, 15 }, { Hp = 40, MaxHealth = 100 }),
+                makeStructure({ 25, 0, 25 }, { Hp = 40, MaxHealth = 100 }),
+            }
+            RosterTick(); RosterTick()
+            local zone = GetJobsSnapshot().Domains["1"]
+            assert(zone.JobWorkers == 2, tostring(zone.JobWorkers))
+            assert(zone.Helpers == 1, tostring(zone.Helpers))
+        """)
+
     def test_change_activity_turns_a_cold_domain_hot(self):
         lua = self.runtime()
         lua.execute(RECT + r"""

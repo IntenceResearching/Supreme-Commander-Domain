@@ -52,11 +52,11 @@ Locale.Strings = {
         auto = "auto",
 
         -- v42 hover help: one entry per control the cursor can rest on.
-        tipDraw = "Drag a rectangle on the map to mark a new zone. A new zone starts cold: its frame is paler and it only remembers what gets destroyed - press Change Activity and click it to make it hire and rebuild.",
+        tipDraw = "Drag a rectangle on the map to mark a new zone. A new zone starts cold: a thin pale frame and no Assist sign; it only remembers what gets destroyed - press Change Activity and click it to make it hire and rebuild.",
         tipAppoint = "Select engineers first, then press this and click a zone: they join its staff and the zone starts working. Clicking an appointed engineer inside the zone again releases it.",
         tipRemove = "Click a zone to delete it. Its engineers are released, nothing inside is demolished and the map itself is never touched.",
         tipView = "Cycles what is drawn on the map: every zone, none, only the zone under the cursor, only your own zones, only your own zone under the cursor.",
-        tipActivity = "Click a zone to switch it cold or hot. A cold zone only remembers destroyed buildings and waits; a hot zone hires engineers, repairs damage and rebuilds on its own.",
+        tipActivity = "Click a zone to switch it cold or hot. A cold zone only remembers destroyed buildings and waits; a hot zone (heavy frame, Assist sign) hires engineers, repairs damage and rebuilds on its own. Numbers: engineers at work / auto-recruit target, yellow while helpers are in.",
         tipLanguage = "By default the panel is in the language the game itself is set to. Press once to pin the other language, press again to follow the game again; the choice is remembered for the next game.",
         tipSummaryTitle = "Zone totals",
         tipSummaryBody = "Zones listed, engineers on staff, repair and rebuild jobs, unbuilt structures, and how many rows are scrolled out of sight.",
@@ -96,11 +96,11 @@ Locale.Strings = {
         auto = "авто",
 
         -- v42: подсказки при наведении.
-        tipDraw = "Растяните прямоугольник на карте — появится новый домен. Новый домен холодный: рамка светлее, и он только запоминает разрушенное. Нажмите «Активность» и кликните по нему, чтобы он начал нанимать и восстанавливать.",
+        tipDraw = "Растяните прямоугольник на карте — появится новый домен. Новый домен холодный: тонкая бледная рамка без знака Ассиста, он только запоминает разрушенное. Нажмите «Активность» и кликните по нему, чтобы он начал нанимать и восстанавливать.",
         tipAppoint = "Сначала выделите инженеров, затем нажмите эту кнопку и кликните по домену: они войдут в его штат, и домен начнёт работать. Повторный клик по назначенному инженеру внутри домена освобождает его.",
         tipRemove = "Кликните по домену, чтобы удалить его. Инженеры освобождаются, постройки внутри не сносятся, карта не меняется.",
         tipView = "Переключает, что рисуется на карте: все домены, ни одного, только домен под курсором, только свои, только свой под курсором.",
-        tipActivity = "Кликните по домену, чтобы сделать его холодным или горячим. Холодный только помнит разрушенное и ждёт; горячий сам нанимает инженеров, чинит и восстанавливает.",
+        tipActivity = "Кликните по домену, чтобы сделать его холодным или горячим. Холодный только помнит разрушенное и ждёт; горячий (жирная рамка, знак Ассиста) сам нанимает инженеров, чинит и восстанавливает. Цифры: инженеров в деле / максимум автонабора; жёлтые, пока помогают временные.",
         tipLanguage = "По умолчанию панель на том же языке, что и вся игра. Одно нажатие фиксирует другой язык, второе — снова следовать за игрой; выбор запоминается до следующей игры.",
         tipSummaryTitle = "Итого по доменам",
         tipSummaryBody = "Сколько доменов в списке, сколько инженеров в штате, задачи ремонта и восстановления, недостроенные здания и сколько строк прокручено за пределы окна.",

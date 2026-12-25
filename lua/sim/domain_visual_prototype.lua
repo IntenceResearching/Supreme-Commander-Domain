@@ -548,6 +548,7 @@ local function PublishUpsert(domain)
             Owner = domain.Owner,
             Polygon = polygon,
             StaffCount = CountMembers(domain),
+            StaffTarget = AutoRecruitTarget,
             Active = domain.Active and true or false,
         },
     })
@@ -2381,6 +2382,13 @@ function AssignSelected(data, selection, secureUnits)
                     end
                     if previousId then
                         Moves.Cancel(previousId, unit)
+                    end
+
+                    local leaveOk, leave = pcall(function()
+                        return LeaveJobsElsewhere
+                    end)
+                    if leaveOk and type(leave) == "function" then
+                        leave(unit, domain)
                     end
 
                     domain.Members[unit] = true
@@ -5338,6 +5346,14 @@ local function IsUnitAllowedForAutomaticJob(domain, unit)
         return IsEngineerOrSubcommander(unit)
     end
 
+    -- v64: an engineer the player pinned to another domain is never borrowed,
+    -- not even while that domain is cold and has nothing for him to do.
+    local homeId = EngineerDomainByUnit[unit]
+    local home = homeId and Domains[homeId]
+    if home and home.ExplicitMembers[unit] == true then
+        return false
+    end
+
     return IsPureFieldEngineer(unit)
 end
 
@@ -5692,6 +5708,30 @@ ReleaseJobWorker = function(domain, job, unit, moveHome)
             DomainId = homeDomainId,
             Attempts = 0,
         })
+    end
+end
+
+--- v64: a manual assignment overrides whatever the engineer does for another
+--- domain: that job releases him (only its own order is cleared). Global, because
+--- AssignSelected is defined above the job engine.
+function LeaveJobsElsewhere(unit, domain)
+    for index = table.getn(PendingHomeMoves), 1, -1 do
+        if PendingHomeMoves[index].Unit == unit then
+            table.remove(PendingHomeMoves, index)
+        end
+    end
+
+    local job = JobByUnit[unit]
+    if job == nil then
+        return
+    end
+    JobsDirty = true    -- a helper may be joining the roster
+    for _, other in pairs(Domains) do
+        if other ~= domain and DomainJobs(other)[job.Key] == job then
+            ReleaseJobWorker(other, job, unit, false)
+            MemoForgetFreeState(unit)
+            return
+        end
     end
 end
 
@@ -8553,8 +8593,20 @@ local function BuildJobsSnapshot()
                 Pos = { job.Pos[1], job.Pos[2], job.Pos[3] },
             })
         end
+        -- v64: workers that are not on the roster - temporary helpers.
+        local helpers, counted = 0, {}
+        for _, job in pairs(DomainJobs(domain)) do
+            for unit in pairs(job.Workers) do
+                if not counted[unit] and not domain.Members[unit] then
+                    counted[unit] = true
+                    helpers = helpers + 1
+                end
+            end
+        end
+
         snapshot.Domains[tostring(id)] = {
             Id = id,
+            Helpers = helpers,
             JobWorkers = domain.JobWorkersCount,
             JobWorkerCap = GetDomainWorkerOfferCap(domain),
             UnrebuiltStructures = CountUnrebuiltStructures(domain),

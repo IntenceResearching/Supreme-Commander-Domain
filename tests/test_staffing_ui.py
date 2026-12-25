@@ -123,6 +123,7 @@ local function makeGroup(parent)
         Bottom = makeLazyVar(0),
         DisableHitTest = function(self) self.hitTestDisabled = true end,
         EnableHitTest = function(self) self.hitTestDisabled = false end,
+        SetNeedsFrameUpdate = function(self, value) self.needsFrameUpdate = value end,
         Destroy = function(self) self.destroyed = true end,
         Hide = function(self) self.hidden = true end,
         Show = function(self) self.hidden = false end,
@@ -356,6 +357,8 @@ LayoutHelpers = {
     AtLeftBottomIn = function(control, parent, x, y) control.x = x; control.y = y end,
     AtLeftTopIn = function(control, parent, x, y) control.x = x; control.y = y end,
     DepthOverParent = function(...) end,
+    RightOf = function(control, parent, padding) control.rightOf = parent end,
+    ScaleNumber = function(number) return number end,
 }
 WorldViewManager = { IsInputLocked = function() return false end, GetWorldViews = function() return {} end }
 CommandMeshResources = { Guard = { "guard-mesh", "guard-texture" } }
@@ -693,8 +696,8 @@ class StaffingUiTests(unittest.TestCase):
             local polygonA = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
             local polygonB = { {40,0,40}, {50,0,40}, {50,0,50}, {40,0,50} }
             prototype.ProcessSync({
-                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 3 } },
-                { Action = "upsert", Domain = { Id = 2, Owner = 1, Polygon = polygonB, StaffCount = 0 } },
+                { Action = "upsert", Domain = { Active = true, Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 3 } },
+                { Action = "upsert", Domain = { Active = true, Id = 2, Owner = 1, Polygon = polygonB, StaffCount = 0 } },
             })
 
             assert(table.getn(Shapes) == perDomain * 2)
@@ -776,7 +779,7 @@ class StaffingUiTests(unittest.TestCase):
             viewButton.OnClick()   -- cursor
             local polygonC = { {70,0,70}, {80,0,70}, {80,0,80}, {70,0,80} }
             prototype.ProcessSync({
-                { Action = "upsert", Domain = { Id = 3, Owner = 1, Polygon = polygonC, StaffCount = 0 } },
+                { Action = "upsert", Domain = { Active = true, Id = 3, Owner = 1, Polygon = polygonC, StaffCount = 0 } },
             })
             assert(allHidden(perDomain * 2 + 1, perDomain * 3) == true,
                 "a new domain does not flash in while cursor mode is active")
@@ -795,7 +798,7 @@ class StaffingUiTests(unittest.TestCase):
             end
             local polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
             prototype.ProcessSync({
-                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 1 } },
+                { Action = "upsert", Domain = { Active = true, Id = 1, Owner = 1, Polygon = polygon, StaffCount = 1 } },
             })
 
             -- Owner colour comes from the army table, which the mock leaves
@@ -806,8 +809,8 @@ class StaffingUiTests(unittest.TestCase):
             -- emission order: 4 outline edges, 8 corner brackets, 4 edge ticks.
             local counts = {}
             local function classOf(thickness)
-                if thickness <= 0.2 then return "outline" end
-                if thickness < 0.35 then return "tick" end
+                if thickness <= 0.25 then return "outline" end
+                if thickness < 0.45 then return "tick" end
                 return "bracket"
             end
             for _, shape in pairs(Shapes) do
@@ -848,6 +851,82 @@ class StaffingUiTests(unittest.TestCase):
                 if Shapes[5].Thickness ~= beforePulse then pulseSeen = true end
             end
             assert(pulseSeen, "bracket thickness breathes")
+        """)
+
+
+    def test_only_a_hot_zone_has_the_assist_sign_and_the_heavy_frame(self):
+        lua = self.runtime("ProcessSync = ProcessSync")
+        lua.execute(r"""
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            GetArmiesTable = function()
+                return { armiesTable = { [1] = { color = "3f8fd6" } } }
+            end
+            local polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
+            local function upsert(active)
+                prototype.ProcessSync({ { Action = "upsert", Domain = {
+                    Id = 1, Owner = 1, Polygon = polygon, StaffCount = 0, Active = active } } })
+            end
+            upsert(false)
+            assert(table.getn(Meshes) == 0, "a cold zone has no Assist sign")
+            local cold = Shapes[1]
+            upsert(true)
+            assert(table.getn(Meshes) == 1, "a hot zone has one")
+            local hot = Shapes[17]
+            assert(hot.Thickness > 2 * cold.Thickness, "a hot frame is much heavier")
+            assert(hot.Color ~= cold.Color)
+        """)
+
+    def test_staff_label_counts_helpers_and_turns_the_target_yellow(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "AnimateVisuals = AnimateVisuals"
+        )
+        lua.execute(r"""
+            local view = {
+                Project = function(self, position) return { x = 100, y = 50 } end,
+                Left = function() return 0 end, Top = function() return 0 end,
+                Width = function() return 800 end, Height = function() return 600 end,
+            }
+            WorldViewManager.GetWorldViews = function() return { Main = view } end
+            prototype.CreateButtons({})
+            local driven = false
+            for _, group in pairs(Groups) do driven = driven or group.needsFrameUpdate == true end
+            assert(driven, "without it the engine never calls OnFrame")
+
+            local polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
+            local function upsert(active, staff)
+                prototype.ProcessSync({ { Action = "upsert", Domain = { Id = 1, Owner = 1,
+                    Polygon = polygon, StaffCount = staff, StaffTarget = 3, Active = active } } })
+                prototype.AnimateVisuals(0.1)
+            end
+            local function label()
+                local count, target
+                for _, text in pairs(Texts) do
+                    if text.font == "Arial Bold" then
+                        if string.find(text.text, "/", 1, true) then count = text
+                        elseif text.text ~= "" then target = text end
+                    end
+                end
+                return count, target
+            end
+            local function helpers(n)
+                prototype.ProcessSync({ { Action = "jobs",
+                    Domains = { ["1"] = { Id = 1, Helpers = n, Jobs = {} } } } })
+                prototype.AnimateVisuals(0.1)
+            end
+
+            upsert(false, 0)
+            assert(label() == nil, "an empty cold zone shows no numbers")
+            upsert(true, 3)
+            local count, target = label()
+            assert(count.text == "3/" and target.text == "3")
+            assert(target.color == "ffffffff")
+            assert(count.parent.hidden == false and count.size == 18)
+            helpers(4)
+            assert(count.text == "7/" and target.text == "3", count.text)
+            assert(target.color == "ffffdc00", "helpers turn the target yellow")
+            helpers(0)
+            assert(count.text == "3/" and target.color == "ffffffff")
         """)
 
     def test_cold_domain_is_drawn_whiter_than_the_owner_colour(self):
@@ -979,8 +1058,8 @@ class StaffingUiTests(unittest.TestCase):
             local polygonA = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
             local polygonB = { {40,0,40}, {50,0,40}, {50,0,50}, {40,0,50} }
             prototype.ProcessSync({
-                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 2 } },
-                { Action = "upsert", Domain = { Id = 2, Owner = 2, Polygon = polygonB, StaffCount = 0 } },
+                { Action = "upsert", Domain = { Active = true, Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 2 } },
+                { Action = "upsert", Domain = { Active = true, Id = 2, Owner = 2, Polygon = polygonB, StaffCount = 0 } },
             })
 
             assert(table.getn(Shapes) == 32)
@@ -1068,11 +1147,11 @@ class StaffingUiTests(unittest.TestCase):
             end
 
             prototype.ProcessSync({
-                { Action = "upsert", Domain = { Id = 1, Owner = 1, StaffCount = 1,
+                { Action = "upsert", Domain = { Active = true, Id = 1, Owner = 1, StaffCount = 1,
                     Polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} } } },
-                { Action = "upsert", Domain = { Id = 2, Owner = 2, StaffCount = 0,
+                { Action = "upsert", Domain = { Active = true, Id = 2, Owner = 2, StaffCount = 0,
                     Polygon = { {40,0,40}, {60,0,40}, {60,0,60}, {40,0,60} } } },
-                { Action = "upsert", Domain = { Id = 3, Owner = 3, StaffCount = 0,
+                { Action = "upsert", Domain = { Active = true, Id = 3, Owner = 3, StaffCount = 0,
                     Polygon = { {70,0,70}, {90,0,70}, {90,0,90}, {70,0,90} } } },
             })
             prototype.CreateButtons({})
