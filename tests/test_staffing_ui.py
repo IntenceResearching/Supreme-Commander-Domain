@@ -843,58 +843,57 @@ class StaffingUiTests(unittest.TestCase):
             assert(Shapes[1].Color ~= beforeOutline, "outline brightens on hover")
             assert(Shapes[5].Color ~= beforeBracket, "brackets brighten on hover")
 
-            -- v65: the pulse line grows from the edge midpoint to the corner
-            -- and is born again at the centre - one end stays pinned to the
-            -- midpoint, only the head runs out. The outline and the brackets
-            -- keep their thickness.
+            -- v66: the pulse is a band born at the edge midpoint that runs out
+            -- to the corner and dissolves into it, then is born again at the
+            -- centre. The band swells as it runs and shrinks as it dissolves,
+            -- so the centre is dark once it has passed. The outline and the
+            -- brackets keep their thickness.
             prototype.CreateButtons({})
             local cometShape
             for _, shape in pairs(Shapes) do
                 if shape.Thickness > bracketThickness * 1.05 then cometShape = shape end
             end
-            assert(cometShape ~= nil, "a hot zone draws pulse lines")
+            assert(cometShape ~= nil, "a hot zone draws pulse bands")
             prototype.AnimateVisuals(0.05)
             prototype.AnimateVisuals(0.9)
-            assert(cometShape.Position1 ~= nil, "the line is placed on the edge")
+            assert(cometShape.Position1 ~= nil, "the band is placed on the edge")
 
             local midpoints = {
                 {15, 10}, {20, 15}, {15, 20}, {10, 15},
             }
-            local function isMidpoint(x, z)
+            local function distToMidpoint(x, z)
+                local best = 99
                 for _, mid in pairs(midpoints) do
-                    if math.abs(x - mid[1]) < 0.01 and math.abs(z - mid[2]) < 0.01 then
-                        return true
-                    end
+                    local d = math.sqrt((x - mid[1]) ^ 2 + (z - mid[2]) ^ 2)
+                    if d < best then best = d end
                 end
-                return false
+                return best
             end
-            local anchorX, anchorZ = cometShape.Position1[1], cometShape.Position1[3]
-            assert(isMidpoint(anchorX, anchorZ), "the line starts at the edge centre")
 
             local outlineBeforePulse = Shapes[1].Thickness
             local bracketBeforePulse = Shapes[5].Thickness
-            local headMoved, maxReach, minReach = false, 0, 99
-            for step = 1, 24 do
+            local minLen, maxLen = 99, 0
+            local minTravel, maxTravel = 99, 0
+            for step = 1, 48 do
                 prototype.AnimateVisuals(0.37)
                 local p1, p2 = cometShape.Position1, cometShape.Position2
-                -- Exactly one end is pinned to the midpoint; the other is the head.
-                local ax, az, hx, hz
-                if math.abs(p1[1] - anchorX) < 0.01 and math.abs(p1[3] - anchorZ) < 0.01 then
-                    ax, az, hx, hz = p1[1], p1[3], p2[1], p2[3]
-                elseif math.abs(p2[1] - anchorX) < 0.01 and math.abs(p2[3] - anchorZ) < 0.01 then
-                    ax, az, hx, hz = p2[1], p2[3], p1[1], p1[3]
-                else
-                    assert(false, "the tail never leaves the edge centre")
-                end
-                local reach = math.sqrt((hx - ax) ^ 2 + (hz - az) ^ 2)
-                assert(reach <= 5.01, "the head never runs past the corner")
-                if reach > 0.01 then headMoved = true end
-                if reach > maxReach then maxReach = reach end
-                if reach < minReach then minReach = reach end
+                local len = math.sqrt((p1[1] - p2[1]) ^ 2 + (p1[3] - p2[3]) ^ 2)
+                local cx, cz = (p1[1] + p2[1]) / 2, (p1[3] + p2[3]) / 2
+                local travel = distToMidpoint(cx, cz)
+                if len < minLen then minLen = len end
+                if len > maxLen then maxLen = len end
+                if travel < minTravel then minTravel = travel end
+                if travel > maxTravel then maxTravel = travel end
             end
-            assert(headMoved, "the head runs out from the centre")
-            assert(maxReach >= 4.5, "the head reaches the corner before restarting")
-            assert(minReach < 0.5, "the line is reborn at the centre")
+            -- The band is born at the centre (travel ~ 0) and runs out to the
+            -- corner (travel ~ half the edge = 5), leaving the centre dark.
+            assert(minTravel < 1, "the band is born at the edge centre")
+            assert(maxTravel > 4, "the band runs out to the corner")
+            -- It swells as it runs (a real length mid-run) and dissolves to a
+            -- point at the corner: a short travelling band, not a long line.
+            assert(maxLen > 1, "the band swells as it runs")
+            assert(maxLen < 3, "the band is a short pulse, not a line to the corner")
+            assert(minLen < 0.5, "the band dissolves to a point at the corner")
             assert(Shapes[1].Thickness == outlineBeforePulse, "outline does not pulse")
             assert(Shapes[5].Thickness == bracketBeforePulse, "brackets do not breathe")
         """)
