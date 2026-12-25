@@ -196,7 +196,8 @@ local ColdBracketWhiten = 0.80
 local ColdHighlightWhiten = 0.90
 local OutlineDimFactor = 0.20      -- multiplier applied to the army colour
 local HighlightMix = 0.55          -- mix towards white when hovered
-local PulsePeriodSeconds = 2.4     -- one centre -> corner -> centre cycle (v65)
+local PulsePeriodSeconds = 2.4     -- one centre -> corner -> centre cycle (v66)
+local PulseBandFraction = 0.2      -- max length of the travelling pulse band, in edge fraction
 local DetailFullLimit = 12         -- up to this many domains: brackets + ticks
 local DetailBracketLimit = 40      -- up to this many: brackets only, then outline
 local AnimateEveryFrames = 2       -- pulsing is throttled, not per-frame work
@@ -1161,11 +1162,12 @@ local function DrawDomainDecoration(worldView, polygon, center, colors, detail, 
             end
         end
 
-        -- v65: a hot zone grows two bright lines per edge, one toward each
-        -- corner. Every line is anchored at the edge midpoint and its head runs
-        -- out to the corner; the phase is an edge fraction, so the long and
-        -- short sides reach their corners in the same instant. The stub below
-        -- is only the shape's birth state - AnimateVisuals drives it.
+        -- v66: a hot zone runs two bright pulse bands per edge, one toward
+        -- each corner. Every band is born at the edge midpoint, runs out to
+        -- the corner and dissolves into it; the phase is an edge fraction, so
+        -- the long and short sides reach their corners in the same instant.
+        -- The stub below is only the shape's birth state - AnimateVisuals
+        -- drives it.
         if not visual.Cold then
             for _, dir in pairs({ -1, 1 }) do
                 local comet = CreateLine(
@@ -2710,13 +2712,15 @@ local function AnimateVisuals(delta)
         return
     end
 
-    -- v65: the pulse is a line born at the midpoint of every edge that grows
-    -- to the corner and, having reached it, is born again at the centre: the
-    -- head runs a plain one-way cycle (0 = centre, 1 = corner), so the line
-    -- never slides back - v64's version travelled both ways and read as a
-    -- shuttle. The phase is an edge fraction, which keeps all four edges
-    -- synchronised regardless of length. A cold zone stays a still frame.
+    -- v66: the pulse is a bright band born at the midpoint of every edge that
+    -- runs out to the corner and dissolves into it, then is born again at the
+    -- centre. Two bands per edge diverge from the centre, one toward each
+    -- corner; the band swells as it runs out and shrinks as it dissolves, so
+    -- the centre is dark once the bands have passed. The phase is an edge
+    -- fraction, which keeps all four edges synchronised regardless of length.
+    -- A cold zone stays a still frame.
     local cycle = math.mod(AnimationClock / PulsePeriodSeconds, 1)
+    local bandLength = PulseBandFraction * math.sin(3.14159265 * cycle)
     for _, visual in pairs(Visuals) do
         if not visual.Hidden and not visual.Cold then
             local comets = visual.Comets
@@ -2726,17 +2730,15 @@ local function AnimateVisuals(delta)
                     local A = visual.Polygon[comet.a]
                     local B = visual.Polygon[comet.b]
                     if A and B then
-                        -- The tail never leaves the centre; only the head runs
-                        -- out. The floor keeps a real segment on screen at the
-                        -- moment of birth.
-                        local reach = 0.5 * cycle
-                        if reach < 0.004 then
-                            reach = 0.004
-                        end
-                        local lo, hi = 0.5, 0.5 + reach
-                        if comet.dir < 0 then
-                            lo, hi = 0.5 - reach, 0.5
-                        end
+                        -- The head runs from the centre to the corner; the tail
+                        -- trails behind it by the band length, which is nothing
+                        -- at birth, swells to its maximum mid-run and shrinks
+                        -- to nothing at the corner, so the band dissolves into
+                        -- the corner instead of snapping back.
+                        local head = 0.5 + comet.dir * 0.5 * cycle
+                        local tail = head - comet.dir * bandLength
+                        local lo = math.min(tail, head)
+                        local hi = math.max(tail, head)
                         local ok, err = pcall(function()
                             comet.shape.Position1 = PointAlong(A, B, lo)
                             comet.shape.Position2 = PointAlong(A, B, hi)
