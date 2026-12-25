@@ -54,6 +54,13 @@ do
 
         -- v33 "Change Activity": the domain under the cursor flips between cold
         -- (records requests, never hires, waits) and hot (works as before).
+        -- v68: the engineer reach level of the player who sent it (1-4, 4 = whole map).
+        Callbacks.FafBaseDomainsE2Reach = function(data)
+            GuardedRun("reach", function()
+                prototype.SetReachLevel(data)
+            end)
+        end
+
         Callbacks.FafBaseDomainsE4Activity = function(data)
             GuardedRun("activity", function()
                 prototype.ToggleDomainActivityAt(data)

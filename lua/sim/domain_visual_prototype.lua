@@ -492,6 +492,66 @@ local function ReadRectangle(data)
     return polygon, math.abs(area)
 end
 
+--- Deterministic walk over a table keyed by units. pairs() visits such keys in
+--- memory-address order, which differs between the machines of one game: a
+--- first-match loop then picks a different unit on each side and the sims
+--- desync (game_238023 / game_376071, beat 12173). Every order-sensitive walk
+--- goes through this list, sorted by EntityId.
+local function SortedUnitKeys(map)
+    local keys = {}
+    if type(map) ~= "table" then
+        return keys
+    end
+    for key in pairs(map) do
+        table.insert(keys, key)
+    end
+    table.sort(keys, function(a, b)
+        local ia = tostring(type(a) == "table" and a.EntityId or a)
+        local ib = tostring(type(b) == "table" and b.EntityId or b)
+        return ia < ib
+    end)
+    return keys
+end
+
+--- v68 engineer reach. The player sets how far from a domain engineers may be
+--- newly taken (small / medium / large / whole map). The level is a margin in
+--- domain sizes: S is the longer side of the domain's bounding box and the reach
+--- is that box grown by k*S on every side, k = 1, 2, 4. Level 4 means no limit.
+--- The level belongs to the army that sent it, so it only touches that player's
+--- domains. Engineers already inside a domain are never released by it.
+local Reach = {
+    Ranges = { [1] = 1, [2] = 2, [3] = 4, [4] = false },
+    ByArmy = {},
+    DefaultLevel = 4,
+}
+
+function Reach.Allows(domain, position)
+    local level = Reach.ByArmy[domain.Owner] or Reach.DefaultLevel
+    local k = Reach.Ranges[level]
+    if not k then
+        return true
+    end
+    if type(position) ~= "table" or type(domain.Polygon) ~= "table" then
+        return false
+    end
+
+    local minX, maxX, minZ, maxZ = nil, nil, nil, nil
+    for index = 1, table.getn(domain.Polygon) do
+        local point = domain.Polygon[index]
+        if minX == nil or point[1] < minX then minX = point[1] end
+        if maxX == nil or point[1] > maxX then maxX = point[1] end
+        if minZ == nil or point[3] < minZ then minZ = point[3] end
+        if maxZ == nil or point[3] > maxZ then maxZ = point[3] end
+    end
+    if minX == nil then
+        return false
+    end
+
+    local margin = k * math.max(maxX - minX, maxZ - minZ)
+    return position[1] >= minX - margin and position[1] <= maxX + margin
+        and position[3] >= minZ - margin and position[3] <= maxZ + margin
+end
+
 local function CountMembers(domain)
     local count = 0
     for _ in pairs(domain.Members or {}) do
@@ -679,7 +739,8 @@ function Moves.Cancel(domainId, unit)
 end
 
 function Moves.Prune()
-    for unit, record in pairs(Moves.ByUnit) do
+    for _, unit in ipairs(SortedUnitKeys(Moves.ByUnit)) do
+        local record = Moves.ByUnit[unit]
         local ok, valid = pcall(function()
             return IsEntity(unit) and not unit.Dead and unit.Army == record.Owner
         end)
@@ -795,7 +856,7 @@ end
 local function PruneStaleMembersFor(domain)
     local changed = false
 
-    for unit in pairs(domain.Members) do
+    for _, unit in ipairs(SortedUnitKeys(domain.Members)) do
         local ok, valid = pcall(function()
             return IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
         end)
@@ -2064,6 +2125,9 @@ local function CheckAutoRecruitCandidate(unit, owner, domain, target)
     if not currentPosition then
         return false, "unit position is unavailable"
     end
+    if not Reach.Allows(domain, currentPosition) then
+        return false, "outside reach"
+    end
 
     local distSq = DistanceSquared2D(currentPosition, target)
     if IsPointInsidePolygon(currentPosition, domain.Polygon) then
@@ -2321,6 +2385,7 @@ function AssignSelected(data, selection, secureUnits)
     local alreadyInside = 0
     local moveSkipped = 0
     local delegated = 0
+    local outOfReach = 0
 
     -- Staff click on an unfinished structure delegates the build to the job
     -- engine (JOBS.md: a manual anchor overrides the architect filter);
@@ -2370,6 +2435,8 @@ function AssignSelected(data, selection, secureUnits)
                         released = released + 1
                         changedDomains[domain.Id] = domain
                     end
+                elseif not Reach.Allows(domain, ReadUnitPosition(unit)) then
+                    outOfReach = outOfReach + 1
                 else
                     local previousDomain = previousId and Domains[previousId]
                     if previousDomain then
@@ -2462,6 +2529,29 @@ function AssignSelected(data, selection, secureUnits)
         ignored,
         CountMembers(domain)
     ))
+    if outOfReach > 0 then
+        LOG(string.format(
+            "Supreme Commander Domain E3: %d selected engineer(s) left outside the reach of domain %d",
+            outOfReach,
+            domain.Id
+        ))
+    end
+end
+
+--- v68: the reach buttons send their level here (SimCallbacks). The army is the
+--- requesting one, so each player only changes his own reach.
+function SetReachLevel(data)
+    local owner = GetRequestingArmy()
+    local level = type(data) == "table" and tonumber(data.Level) or nil
+    if not owner or level == nil then
+        return
+    end
+    level = math.floor(level)
+    if level < 1 or level > 4 then
+        return
+    end
+    Reach.ByArmy[owner] = level
+    LOG(string.format("Supreme Commander Domain E3: army %d engineer reach set to level %d", owner, level))
 end
 
 function RemoveAtPosition(data)
@@ -2480,7 +2570,7 @@ function RemoveAtPosition(data)
         return
     end
 
-    for unit in pairs(domain.Members) do
+    for _, unit in ipairs(SortedUnitKeys(domain.Members)) do
         if EngineerDomainByUnit[unit] == domain.Id then
             EngineerDomainByUnit[unit] = nil
         end
@@ -2919,6 +3009,9 @@ local CompletedPositionCap = 512
 -- Lua 5.0's 32-upvalue ceiling (see VAULT.md, v24), so cheap helpers are
 -- grouped rather than closed over one by one.
 local ScanMemory = {}
+-- Same sorted walk for ScanStructuresForDomain: it already reaches ScanMemory,
+-- so the field keeps it under the Lua 5.0 upvalue limit (32).
+ScanMemory.Ordered = SortedUnitKeys
 
 function ScanMemory.MarkCompleted(domain, pKey)
     if type(domain.CompletedPositions) ~= "table" then
@@ -3060,7 +3153,8 @@ function Park.Shields(domain)
     local list = {}
     local structures = domain.Structures
     if type(structures) == "table" then
-        for unit, rec in pairs(structures) do
+        for _, unit in ipairs(SortedUnitKeys(structures)) do
+            local rec = structures[unit]
             if rec and not rec.BeingBuilt and IsEntity(unit) and not unit.Dead
                 and Park.IsShield(unit)
             then
@@ -3099,7 +3193,7 @@ function Park.Ranks(domain)
     end
 
     local raw = 0
-    for _ in pairs(members) do
+    for _, _ in ipairs(SortedUnitKeys(members)) do
         raw = raw + 1
     end
 
@@ -3112,7 +3206,7 @@ function Park.Ranks(domain)
     end
 
     local order = {}
-    for unit in pairs(members) do
+    for _, unit in ipairs(SortedUnitKeys(members)) do
         if IsEntity(unit) and not unit.Dead then
             table.insert(order, unit)
         end
@@ -4917,7 +5011,7 @@ local function EvictRepairJobForRebuild(domain)
 
     local victim = jobs[bestKey]
     local workers = {}
-    for unit in pairs(victim.Workers) do
+    for _, unit in ipairs(SortedUnitKeys(victim.Workers)) do
         table.insert(workers, unit)
     end
     for _, unit in pairs(workers) do
@@ -5448,6 +5542,7 @@ local function CollectJobCandidates(domain, job)
             and JobByUnit[unit] == nil
             and domain.AutoExcluded[unit] == nil
             and IsUnitAllowedForAutomaticJob(domain, unit)
+            and Reach.Allows(domain, ReadUnitPosition(unit))
         then
             local freeOk, freeReason = CheckFreeUnitState(unit, domain.Owner)
             if not freeOk then
@@ -5539,7 +5634,8 @@ local function TryPreemptRepairWorkerForRebuild(domain, rebuildJob)
     local choices = {}
     for _, existing in pairs(DomainJobs(domain)) do
         if existing.Kind == "repair" and existing.WorkerCount > 0 then
-            for unit, workerRec in pairs(existing.Workers) do
+            for _, unit in ipairs(SortedUnitKeys(existing.Workers)) do
+                local workerRec = existing.Workers[unit]
                 if IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
                     and not unit.PlatoonHandle
                     and not IsKnownAiManaged(unit, domain.Owner)
@@ -5804,7 +5900,7 @@ end
 
 local function FinishJob(domain, job, reason, closed)
     local workers = {}
-    for unit in pairs(job.Workers) do
+    for _, unit in ipairs(SortedUnitKeys(job.Workers)) do
         table.insert(workers, unit)
     end
     for _, unit in pairs(workers) do
@@ -5927,7 +6023,7 @@ local function AllWorkersStartedJob(job)
     end
 
     local anyChecked = false
-    for unit in pairs(job.Workers) do
+    for _, unit in ipairs(SortedUnitKeys(job.Workers)) do
         anyChecked = true
         if not WorkerHasStartedJob(job, unit) then
             return false
@@ -6011,7 +6107,8 @@ local function PruneJobWorkers(domain, job)
     local dropDead = {}
     local dropDetached = {}
 
-    for unit, workerRec in pairs(job.Workers) do
+    for _, unit in ipairs(SortedUnitKeys(job.Workers)) do
+        local workerRec = job.Workers[unit]
         local aliveRead, alive = pcall(function()
             return IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
         end)
@@ -6840,7 +6937,7 @@ function Cascade.TryPreemptTier(domain, job)
     -- behind the player's back: the placed building is finished, and the tier is
     -- reached by the upgrade chain afterwards.
     local currentTier = 0
-    for unit in pairs(job.Workers) do
+    for _, unit in ipairs(SortedUnitKeys(job.Workers)) do
         if IsEngineFunction(unit.IsUnitState) then
             local stateRead, started = pcall(function()
                 return unit:IsUnitState("Building") or unit:IsUnitState("Repairing")
@@ -6895,7 +6992,7 @@ function Cascade.TryPreemptTier(domain, job)
     end
 
     local release = {}
-    for unit in pairs(job.Workers) do
+    for _, unit in ipairs(SortedUnitKeys(job.Workers)) do
         table.insert(release, unit)
     end
     for index = 1, table.getn(release) do
@@ -7289,7 +7386,7 @@ local function ProcessJob(domain, job)
                         -- home (the parking manager picks them up) so the upgrade
                         -- can be given to whoever can actually place it.
                         local release = {}
-                        for unit in pairs(job.Workers) do
+                        for _, unit in ipairs(SortedUnitKeys(job.Workers)) do
                             table.insert(release, unit)
                         end
                         for index = 1, table.getn(release) do
@@ -7755,7 +7852,7 @@ end
 --- moment the domain is switched hot.
 local function ReleaseAutoMembers(domain)
     local members = {}
-    for unit in pairs(domain.Members) do
+    for _, unit in ipairs(SortedUnitKeys(domain.Members)) do
         if domain.ExplicitMembers[unit] ~= true then
             table.insert(members, unit)
         end
@@ -8253,7 +8350,8 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
     --    priority ahead of repairs, suppress peaceful in-place upgrades, and
     --    spill overflow into PendingRebuilds so nothing is lost on spikes.
     local vanishedList = {}
-    for unit, rec in pairs(domain.Structures) do
+    for _, unit in ipairs(ScanMemory.Ordered(domain.Structures)) do
+        local rec = domain.Structures[unit]
         if seen[unit] == nil and rec.Bp then
             local vanishedKey = PositionKey(rec.Pos)
             local knownBuild = (ModBuildJournal[vanishedKey] ~= nil)
@@ -8400,7 +8498,8 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
     --     can go from ordered -> completed between two 5s scans without ever
     --     appearing as BeingBuilt: attach ONLY brand-new matching structures
     --     on the exact cell so intact neighbour walls never steal rebuilds.
-    for unit, rec in pairs(seen) do
+    for _, unit in ipairs(ScanMemory.Ordered(seen)) do
+        local rec = seen[unit]
         if not rec.BeingBuilt then
             local fastRebuild = FindUnattachedRebuildForStructure(
                 domain,
@@ -8421,7 +8520,8 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
     --     classify via the architect-of-change journal, or adopt an owner
     --     unfinished structure ONLY when its initial builder died AND
     --     construction did not continue for 15 seconds (3 scans).
-    for unit, rec in pairs(seen) do
+    for _, unit in ipairs(ScanMemory.Ordered(seen)) do
+        local rec = seen[unit]
         if rec.BeingBuilt then
             local prevRec = domain.Structures[unit]
             local key = PositionKey(rec.Pos)
@@ -8552,7 +8652,8 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
     -- 3) REPAIR SECOND: damaged completed structures fill remaining slots
     --    (most heavily damaged first, deterministic coordinates on ties).
     local damagedList = {}
-    for unit, rec in pairs(seen) do
+    for _, unit in ipairs(ScanMemory.Ordered(seen)) do
+        local rec = seen[unit]
         if not rec.BeingBuilt and rec.Hp < RepairHealthThreshold then
             table.insert(damagedList, { Unit = unit, Rec = rec })
         end
@@ -8671,7 +8772,7 @@ local function BuildJobsSnapshot()
         -- v64: workers that are not on the roster - temporary helpers.
         local helpers, counted = 0, {}
         for _, job in pairs(DomainJobs(domain)) do
-            for unit in pairs(job.Workers) do
+            for _, unit in ipairs(SortedUnitKeys(job.Workers)) do
                 if not counted[unit] and not domain.Members[unit] then
                     counted[unit] = true
                     helpers = helpers + 1
@@ -9051,7 +9152,7 @@ function ReleaseDomainJobs(domain)
     for _, key in pairs(keys) do
         local job = domain.Jobs[key]
         local workers = {}
-        for unit in pairs(job.Workers) do
+        for _, unit in ipairs(SortedUnitKeys(job.Workers)) do
             table.insert(workers, unit)
         end
         for _, unit in pairs(workers) do
