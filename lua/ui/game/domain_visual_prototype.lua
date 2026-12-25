@@ -153,11 +153,11 @@ local DefaultStrings = {
     owner = "[%d] ",
     noScan = "no scan data yet",
     jobs = "jobs %d | done %d | rejects %d | errors %d",
-    tipDraw = "Drag a rectangle on the map to mark a new zone. A new zone starts cold: its frame is paler and it only remembers what gets destroyed - press Change Activity and click it to make it hire and rebuild.",
+    tipDraw = "Drag a rectangle on the map to mark a new zone. A new zone starts cold: a thin pale frame and no Assist sign; it only remembers what gets destroyed - press Change Activity and click it to make it hire and rebuild.",
     tipAppoint = "Select engineers first, then press this and click a zone: they join its staff and the zone starts working. Clicking an appointed engineer inside the zone again releases it.",
     tipRemove = "Click a zone to delete it. Its engineers are released, nothing inside is demolished and the map itself is never touched.",
     tipView = "Cycles what is drawn on the map: every zone, none, only the zone under the cursor, only your own zones, only your own zone under the cursor.",
-    tipActivity = "Click a zone to switch it cold or hot. A cold zone only remembers destroyed buildings and waits; a hot zone hires engineers, repairs damage and rebuilds on its own.",
+    tipActivity = "Click a zone to switch it cold or hot. A cold zone only remembers destroyed buildings and waits; a hot zone (heavy frame, Assist sign) hires engineers, repairs damage and rebuilds on its own. Numbers: engineers at work / auto-recruit target, yellow while helpers are in.",
     tipLanguage = "Switches the panel between English and Russian. The choice is remembered for the next game.",
     tipSummaryTitle = "Zone totals",
     tipSummaryBody = "Zones listed, engineers on staff, repair and rebuild jobs, unbuilt structures, and how many rows are scrolled out of sight.",
@@ -183,19 +183,21 @@ local PreviewThickness = 0.35
 -- Everything here is a screen-space LineShape (UI_DrawLine), so the look is
 -- detail-level driven: many domains fall back to a cheaper rendering instead of
 -- flooding the frame with draw calls.
-local OutlineThickness = 0.12      -- thin perimeter line
-local BracketThickness = 0.42      -- thick corner brackets
-local TickThickness = 0.26         -- small mid-edge ticks
+-- v64: hot and cold differ in weight as well as in colour.
+local Thickness = {
+    Hot = { Outline = 0.22, Bracket = 0.60, Tick = 0.36 },
+    Cold = { Outline = 0.08, Bracket = 0.26, Tick = 0.16 },
+}
 local BracketFraction = 0.22       -- bracket length as a share of the edge
 local TickLength = 2.4             -- tick length in metres (points inward)
 -- How far a cold domain's border is washed towards white.
-local ColdOutlineWhiten = 0.45
-local ColdBracketWhiten = 0.55
-local ColdHighlightWhiten = 0.65
-local OutlineDimFactor = 0.55      -- multiplier applied to the army colour
+local ColdOutlineWhiten = 0.75
+local ColdBracketWhiten = 0.80
+local ColdHighlightWhiten = 0.90
+local OutlineDimFactor = 0.20      -- multiplier applied to the army colour
 local HighlightMix = 0.55          -- mix towards white when hovered
-local PulseAmplitude = 0.28        -- bracket thickness wobble
-local PulsePeriodSeconds = 2.6
+local PulsePeriodSeconds = 2.4     -- one midpoint -> corner -> midpoint cycle
+local CometHalfFraction = 0.12     -- half-length of the travelling bright band, in edge fraction
 local DetailFullLimit = 12         -- up to this many domains: brackets + ticks
 local DetailBracketLimit = 40      -- up to this many: brackets only, then outline
 local AnimateEveryFrames = 2       -- pulsing is throttled, not per-frame work
@@ -647,6 +649,97 @@ local function GetOwnerColor(owner)
     return "ffffff"
 end
 
+-- v64: "n/f" under the centre of a zone - engineers it has at work (roster plus
+-- temporary helpers) against the auto-recruit target. f turns yellow while
+-- helpers are in. One label per world view, moved every frame.
+local StaffLabels = {
+    FontSize = 18,
+    Font = "Arial Bold",
+    Offset = 14,
+    Color = "ffffffff",
+    HelperColor = "ffffdc00",
+}
+
+function StaffLabels.Create(view)
+    local group = Group(view, "Supreme Commander Domain staff label")
+    group.Left:Set(0)
+    group.Top:Set(0)
+    LayoutHelpers.SetDimensions(group, 1, 1)
+    group:DisableHitTest()
+
+    local label = { View = view, Group = group, Hidden = true }
+    for _, name in pairs({ "Count", "Target" }) do
+        local text = UIUtil.CreateText(group, "", StaffLabels.FontSize, StaffLabels.Font, true)
+        text:DisableHitTest()
+        label[name] = text
+    end
+    LayoutHelpers.AtLeftTopIn(label.Count, group, 0, 0)
+    LayoutHelpers.RightOf(label.Target, label.Count, 0)
+    group:Hide()
+
+    return label
+end
+
+function StaffLabels.Destroy(visual)
+    for _, label in pairs(visual.Labels or {}) do
+        pcall(function()
+            label.Group:Destroy()
+        end)
+    end
+    visual.Labels = {}
+end
+
+function StaffLabels.SetHidden(label, hidden)
+    if label.Hidden == hidden then
+        return
+    end
+
+    label.Hidden = hidden
+    if hidden then
+        label.Group:Hide()
+    else
+        label.Group:Show()
+    end
+end
+
+function StaffLabels.Update(label, visual, state)
+    local staff = state and state.Staff or visual.StaffCount or 0
+    local helpers = state and state.Helpers or 0
+    local count = staff + helpers
+    if visual.Hidden or (visual.Cold and count == 0) then
+        StaffLabels.SetHidden(label, true)
+        return
+    end
+
+    local view = label.View
+    local point = view:Project(visual.Center)
+    if point.x < 0 or point.y < 0 or point.x > view.Width() or point.y > view.Height() then
+        StaffLabels.SetHidden(label, true)
+        return
+    end
+
+    StaffLabels.SetHidden(label, false)
+    local countText = string.format("%d/", count)
+    local targetText = string.format("%d", visual.StaffTarget)
+    local color = helpers > 0 and StaffLabels.HelperColor or StaffLabels.Color
+    if label.CountText ~= countText then
+        label.CountText = countText
+        label.Count:SetText(countText)
+    end
+    if label.TargetText ~= targetText then
+        label.TargetText = targetText
+        label.Target:SetText(targetText)
+    end
+    if label.TargetColor ~= color then
+        label.TargetColor = color
+        label.Target:SetColor(color)
+    end
+
+    local width = label.Count.Width() + label.Target.Width()
+    label.Group.Left:Set(view.Left() + point.x - width / 2)
+    label.Group.Top:Set(view.Top() + point.y + LayoutHelpers.ScaleNumber(StaffLabels.Offset))
+end
+
 local function DestroyVisual(id)
     local visual = Visuals[id]
     if not visual then
@@ -661,11 +754,21 @@ local function DestroyVisual(id)
         end
     end
 
+    for _, comet in pairs(visual.Comets or {}) do
+        if comet and comet.shape then
+            pcall(function()
+                comet.shape:Destroy()
+            end)
+        end
+    end
+
     if visual.Marker then
         pcall(function()
             visual.Marker:Destroy()
         end)
     end
+
+    StaffLabels.Destroy(visual)
 
     Visuals[id] = nil
 end
@@ -786,6 +889,9 @@ local function SetVisualHidden(visual, hidden)
     for _, shape in pairs(visual.Brackets or {}) do
         SetControlHidden(shape, hidden)
     end
+    for _, comet in pairs(visual.Comets or {}) do
+        SetControlHidden(comet.shape, hidden)
+    end
     SetControlHidden(visual.Marker, hidden)
 end
 
@@ -809,6 +915,14 @@ local function PaintVisual(visual)
     for _, shape in pairs(visual.Brackets or {}) do
         pcall(function()
             shape.Color = bracketColor
+        end)
+    end
+
+    -- v64: the travelling bands brighten with the rest of the frame.
+    local cometColor = highlighted and "ffffffff" or colors.Pulse
+    for _, comet in pairs(visual.Comets or {}) do
+        pcall(function()
+            comet.shape.Color = cometColor
         end)
     end
 end
@@ -837,7 +951,7 @@ local function CreateAssistMarker(position)
             MeshName = assist[1],
             TextureName = assist[2],
             ShaderName = "RallyPoint",
-            UniformScale = 0.10,
+            UniformScale = 0.22,
         })
         marker:SetLifetimeParameter(10)
         marker:SetStance(position)
@@ -934,6 +1048,7 @@ local function GetVisualColors(ownerColor, active)
         Outline = MixColor(hex, OutlineDimFactor, false),
         Bracket = hex,
         Highlight = MixColor(hex, HighlightMix, true),
+        Pulse = MixColor(hex, 0.6, true),
     }
 end
 
@@ -995,6 +1110,7 @@ end
 -- the part of the edge nearest the corner; the thin outline (drawn separately)
 -- keeps the whole zone readable from far away.
 local function DrawDomainDecoration(worldView, polygon, center, colors, detail, visual)
+    local weight = visual.Cold and Thickness.Cold or Thickness.Hot
     local count = table.getn(polygon)
     for index = 1, count do
         local nextIndex = index + 1
@@ -1010,8 +1126,9 @@ local function DrawDomainDecoration(worldView, polygon, center, colors, detail, 
             fromPoint,
             PointAlong(fromPoint, toPoint, BracketFraction),
             colors.Bracket,
-            BracketThickness
+            weight.Bracket
         )
+        startBracket.BaseThickness = weight.Bracket
         table.insert(visual.Brackets, startBracket)
 
         local endBracket = CreateLine(
@@ -1019,8 +1136,9 @@ local function DrawDomainDecoration(worldView, polygon, center, colors, detail, 
             PointAlong(toPoint, fromPoint, BracketFraction),
             toPoint,
             colors.Bracket,
-            BracketThickness
+            weight.Bracket
         )
+        endBracket.BaseThickness = weight.Bracket
         table.insert(visual.Brackets, endBracket)
 
         if detail == "full" then
@@ -1035,9 +1153,27 @@ local function DrawDomainDecoration(worldView, polygon, center, colors, detail, 
                     middle,
                     { middle[1] + toCenterX * scale, middle[2], middle[3] + toCenterZ * scale },
                     colors.Bracket,
-                    TickThickness
+                    weight.Tick
                 )
+                tick.BaseThickness = weight.Tick
                 table.insert(visual.Brackets, tick)
+            end
+        end
+
+        -- v64: a hot zone gets two travelling bands per edge, one toward each
+        -- corner. They start at the edge midpoint and meet at the corner together
+        -- with the adjacent edge's bands (the phase is an edge fraction, so the
+        -- long and short edges stay synchronised no matter their length).
+        if not visual.Cold then
+            for _, dir in pairs({ -1, 1 }) do
+                local comet = CreateLine(
+                    worldView,
+                    PointAlong(fromPoint, toPoint, 0.5),
+                    PointAlong(fromPoint, toPoint, 0.5 + dir * CometHalfFraction),
+                    colors.Pulse,
+                    weight.Bracket * 1.1
+                )
+                table.insert(visual.Comets, { shape = comet, a = index, b = nextIndex, dir = dir })
             end
         end
     end
@@ -1062,7 +1198,10 @@ local function CreateVisual(domain)
     local visual = {
         Shapes = {},        -- thin perimeter lines
         Brackets = {},      -- thick corner brackets and edge ticks
+        Comets = {},        -- v64: bright bands that sweep the perimeter of a hot zone
         Marker = false,
+        Labels = {},
+        StaffTarget = IsFiniteNumber(domain.StaffTarget) and domain.StaffTarget or 3,
         StaffCount = IsFiniteNumber(domain.StaffCount) and domain.StaffCount or 0,
         Owner = domain.Owner,
         OwnerColor = ownerColor,
@@ -1092,7 +1231,7 @@ local function CreateVisual(domain)
                     view,
                     visual.Polygon,
                     colors.Outline,
-                    OutlineThickness,
+                    (cold and Thickness.Cold or Thickness.Hot).Outline,
                     visual.Shapes
                 )
                 if detail ~= "outline" then
@@ -1110,10 +1249,21 @@ local function CreateVisual(domain)
             if not ok then
                 WARN("Supreme Commander Domain E2: could not draw polygon boundary: " .. tostring(errorMessage))
             end
+
+            local labelOk, label = pcall(StaffLabels.Create, view)
+            if labelOk then
+                table.insert(visual.Labels, label)
+            else
+                WARN("Supreme Commander Domain E2: could not create staff label: " .. tostring(label))
+            end
         end
     end
 
-    visual.Marker = CreateAssistMarker(center)
+    -- v64: the Assist sign means "this zone is hot"; a cold one has none.
+    visual.Center = center
+    if not cold then
+        visual.Marker = CreateAssistMarker(center)
+    end
 
     -- A domain that appears while "none"/"hover" is active must not flash on
     -- screen until the next re-apply.
@@ -1142,6 +1292,7 @@ local function EnsureDomainState(id)
             Id = id,
             Owner = false,
             Staff = 0,
+            Helpers = 0,
             Repair = 0,
             Rebuild = 0,
             Assist = 0,
@@ -1631,6 +1782,7 @@ local function ApplyJobsSnapshot(event)
                 if state then
                     state.Scanned = true
                     state.Workers = Counter(domain.JobWorkers)
+                    state.Helpers = Counter(domain.Helpers)
                     local cap = Counter(domain.JobWorkerCap)
                     if cap <= 0 then
                         -- Older snapshots could omit the cap; fall back to the
@@ -2515,9 +2667,9 @@ ApplyVisualVisibility = function(cursorPosition)
     end
 end
 
--- Decoration pulse: the bracket thickness breathes around its base value so a
--- live zone reads differently from a static picture. Throttled to every other
--- frame, and skipped entirely while nothing is drawn.
+-- Decoration pulse: a bright band travels along the boundary of a hot zone,
+-- from every edge midpoint to both corners at once (v64). Throttled to every
+-- other frame, and skipped entirely while nothing is drawn.
 local function AnimateVisuals(delta)
     if not IsFiniteNumber(delta) or delta <= 0 then
         delta = 0.016
@@ -2539,26 +2691,57 @@ local function AnimateVisuals(delta)
         RenderPanel()
     end
 
+    -- v64: labels follow the camera, so they move every frame.
+    for id, visual in pairs(Visuals) do
+        for _, label in pairs(visual.Labels or {}) do
+            local ok, err = pcall(StaffLabels.Update, label, visual, DomainState[id])
+            if not ok and not StaffLabels.Warned then
+                StaffLabels.Warned = true
+                WARN("Supreme Commander Domain E2: could not update staff label: " .. tostring(err))
+            end
+        end
+    end
+
     AnimationClock = AnimationClock + delta
     AnimationFrame = AnimationFrame + 1
     if math.mod(AnimationFrame, AnimateEveryFrames) ~= 0 then
         return
     end
-    if ViewMode == "none" then
-        return
-    end
 
-    local pulse = 1 + PulseAmplitude * math.sin(AnimationClock * 6.2831853 / PulsePeriodSeconds)
+    -- v64: a hot zone shows a pulse that runs along the boundary. From the midpoint
+    -- of every edge two bright bands sweep to the corners and arrive together, so
+    -- the long and short edges meet at the corner at the same instant. The phase is
+    -- an edge fraction (0 = edge middle, 1 = corner), which keeps every edge
+    -- synchronised regardless of length. A cold zone stays a still frame.
+    local phase = AnimationClock * 6.2831853 / PulsePeriodSeconds
+    local p = 0.5 - 0.5 * math.cos(phase)
     for _, visual in pairs(Visuals) do
-        if not visual.Hidden then
-            local thickness = BracketThickness * pulse
-            if visual.Highlighted then
-                thickness = thickness * 1.25
-            end
-            for _, shape in pairs(visual.Brackets or {}) do
-                pcall(function()
-                    shape.Thickness = thickness
-                end)
+        if not visual.Hidden and not visual.Cold then
+            local comets = visual.Comets
+            if comets then
+                local color = visual.Highlighted and "ffffffff" or visual.Colors.Pulse
+                for _, comet in pairs(comets) do
+                    local A = visual.Polygon[comet.a]
+                    local B = visual.Polygon[comet.b]
+                    if A and B then
+                        local c = 0.5 + comet.dir * 0.5 * p
+                        local lo = c - CometHalfFraction
+                        local hi = c + CometHalfFraction
+                        if lo < 0 then lo = 0 end
+                        if hi > 1 then hi = 1 end
+                        if lo < hi then
+                            local ok, err = pcall(function()
+                                comet.shape.Position1 = PointAlong(A, B, lo)
+                                comet.shape.Position2 = PointAlong(A, B, hi)
+                                comet.shape.Color = color
+                            end)
+                            if not ok and not visual.PulseWarned then
+                                visual.PulseWarned = true
+                                WARN("Supreme Commander Domain E2: pulse update failed: " .. tostring(err))
+                            end
+                        end
+                    end
+                end
             end
         end
     end
@@ -3328,10 +3511,18 @@ local function CreateDecorationDriver(parent)
     local frameOk, driver = pcall(function()
         local control = Group(parent, "Supreme Commander Domain decoration driver")
         LayoutHelpers.SetDimensions(control, 1, 1)
+        LayoutHelpers.AtLeftTopIn(control, parent)
         control:DisableHitTest()
         control.OnFrame = function(self, delta)
-            AnimateVisuals(delta)
+            -- One warning, not one per frame.
+            local ok, err = pcall(AnimateVisuals, delta)
+            if not ok and not StaffLabels.FrameWarned then
+                StaffLabels.FrameWarned = true
+                WARN("Supreme Commander Domain E2: frame update failed: " .. tostring(err))
+            end
         end
+        -- v64: without this the engine never calls OnFrame.
+        control:SetNeedsFrameUpdate(true)
         return control
     end)
     if frameOk then

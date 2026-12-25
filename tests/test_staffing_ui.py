@@ -123,6 +123,7 @@ local function makeGroup(parent)
         Bottom = makeLazyVar(0),
         DisableHitTest = function(self) self.hitTestDisabled = true end,
         EnableHitTest = function(self) self.hitTestDisabled = false end,
+        SetNeedsFrameUpdate = function(self, value) self.needsFrameUpdate = value end,
         Destroy = function(self) self.destroyed = true end,
         Hide = function(self) self.hidden = true end,
         Show = function(self) self.hidden = false end,
@@ -356,6 +357,8 @@ LayoutHelpers = {
     AtLeftBottomIn = function(control, parent, x, y) control.x = x; control.y = y end,
     AtLeftTopIn = function(control, parent, x, y) control.x = x; control.y = y end,
     DepthOverParent = function(...) end,
+    RightOf = function(control, parent, padding) control.rightOf = parent end,
+    ScaleNumber = function(number) return number end,
 }
 WorldViewManager = { IsInputLocked = function() return false end, GetWorldViews = function() return {} end }
 CommandMeshResources = { Guard = { "guard-mesh", "guard-texture" } }
@@ -674,8 +677,9 @@ class StaffingUiTests(unittest.TestCase):
         lua.execute(r"""
             WorldViewManager.GetWorldViews = function() return { Main = {} } end
             -- v22 decoration: 4 thin outline edges + 8 corner brackets + 4 edge
-            -- ticks per domain (detail level "full" up to 12 domains).
-            local perDomain = 16
+            -- ticks per domain (detail level "full" up to 12 domains); v64
+            -- gives a hot zone 8 more: the travelling pulse bands.
+            local perDomain = 24
             local function visibleCount()
                 local visible = 0
                 for _, shape in pairs(Shapes) do
@@ -693,8 +697,8 @@ class StaffingUiTests(unittest.TestCase):
             local polygonA = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
             local polygonB = { {40,0,40}, {50,0,40}, {50,0,50}, {40,0,50} }
             prototype.ProcessSync({
-                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 3 } },
-                { Action = "upsert", Domain = { Id = 2, Owner = 1, Polygon = polygonB, StaffCount = 0 } },
+                { Action = "upsert", Domain = { Active = true, Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 3 } },
+                { Action = "upsert", Domain = { Active = true, Id = 2, Owner = 1, Polygon = polygonB, StaffCount = 0 } },
             })
 
             assert(table.getn(Shapes) == perDomain * 2)
@@ -776,7 +780,7 @@ class StaffingUiTests(unittest.TestCase):
             viewButton.OnClick()   -- cursor
             local polygonC = { {70,0,70}, {80,0,70}, {80,0,80}, {70,0,80} }
             prototype.ProcessSync({
-                { Action = "upsert", Domain = { Id = 3, Owner = 1, Polygon = polygonC, StaffCount = 0 } },
+                { Action = "upsert", Domain = { Active = true, Id = 3, Owner = 1, Polygon = polygonC, StaffCount = 0 } },
             })
             assert(allHidden(perDomain * 2 + 1, perDomain * 3) == true,
                 "a new domain does not flash in while cursor mode is active")
@@ -795,20 +799,23 @@ class StaffingUiTests(unittest.TestCase):
             end
             local polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
             prototype.ProcessSync({
-                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 1 } },
+                { Action = "upsert", Domain = { Active = true, Id = 1, Owner = 1, Polygon = polygon, StaffCount = 1 } },
             })
 
             -- Owner colour comes from the army table, which the mock leaves
             -- empty, so the fallback white/white-grey family is expected here.
-            assert(table.getn(Shapes) == 16)
+            assert(table.getn(Shapes) == 24)
 
-            -- Count the three thickness classes instead of relying on the exact
-            -- emission order: 4 outline edges, 8 corner brackets, 4 edge ticks.
+            -- Count the four thickness classes instead of relying on the exact
+            -- emission order: 4 outline edges, 8 corner brackets, 4 edge ticks
+            -- and, since v64, 8 travelling pulse bands (bracket x1.1).
             local counts = {}
+            local bracketThickness = Shapes[5].Thickness
             local function classOf(thickness)
-                if thickness <= 0.2 then return "outline" end
-                if thickness < 0.35 then return "tick" end
-                return "bracket"
+                if thickness <= 0.25 then return "outline" end
+                if thickness < 0.45 then return "tick" end
+                if thickness <= bracketThickness * 1.05 then return "bracket" end
+                return "comet"
             end
             for _, shape in pairs(Shapes) do
                 local class = classOf(shape.Thickness)
@@ -817,6 +824,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(counts.outline == 4, "one thin line per edge")
             assert(counts.bracket == 8, "two thick corners per edge")
             assert(counts.tick == 4, "one small tick per edge")
+            assert(counts.comet == 8, "two pulse bands per edge")
 
             -- Brackets are dimmed outlines plus bright brackets, not one colour.
             assert(Shapes[1].Color ~= Shapes[5].Color,
@@ -831,23 +839,112 @@ class StaffingUiTests(unittest.TestCase):
             prototype.HandleWorldViewEvent(worldView, {
                 Type = "MouseMotion", MouseX = 15, MouseY = 15,
             })
-            assert(table.getn(Shapes) == 16, "hovering must not create new shapes")
+            assert(table.getn(Shapes) == 24, "hovering must not create new shapes")
             assert(Shapes[1].Color ~= beforeOutline, "outline brightens on hover")
             assert(Shapes[5].Color ~= beforeBracket, "brackets brighten on hover")
 
-            -- The pulse animates the brackets, never the thin outline.
+            -- v64: the pulse travels along the border. The bright bands sweep
+            -- from the edge midpoint to the corners, while the thin outline and
+            -- the brackets keep their thickness.
             prototype.CreateButtons({})
-            local beforePulse = Shapes[5].Thickness
-            local outlineBeforePulse = Shapes[1].Thickness
+            local cometShape
+            for _, shape in pairs(Shapes) do
+                if shape.Thickness > bracketThickness * 1.05 then cometShape = shape end
+            end
+            assert(cometShape ~= nil, "a hot zone draws pulse bands")
+            -- The first ticks place the band on the edge; watch it travel after.
             prototype.AnimateVisuals(0.05)
             prototype.AnimateVisuals(0.9)
-            assert(Shapes[1].Thickness == outlineBeforePulse, "outline does not pulse")
+            assert(cometShape.Position1 ~= nil, "the band is placed on the edge")
+            local outlineBeforePulse = Shapes[1].Thickness
+            local bracketBeforePulse = Shapes[5].Thickness
+            local startX, startZ = cometShape.Position1[1], cometShape.Position1[3]
             local pulseSeen = false
-            for step = 1, 12 do
+            for step = 1, 24 do
                 prototype.AnimateVisuals(0.37)
-                if Shapes[5].Thickness ~= beforePulse then pulseSeen = true end
+                if cometShape.Position1[1] ~= startX or cometShape.Position1[3] ~= startZ then
+                    pulseSeen = true
+                end
             end
-            assert(pulseSeen, "bracket thickness breathes")
+            assert(pulseSeen, "the pulse band travels along the edge")
+            assert(Shapes[1].Thickness == outlineBeforePulse, "outline does not pulse")
+            assert(Shapes[5].Thickness == bracketBeforePulse, "brackets do not breathe")
+        """)
+
+
+    def test_only_a_hot_zone_has_the_assist_sign_and_the_heavy_frame(self):
+        lua = self.runtime("ProcessSync = ProcessSync")
+        lua.execute(r"""
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            GetArmiesTable = function()
+                return { armiesTable = { [1] = { color = "3f8fd6" } } }
+            end
+            local polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
+            local function upsert(active)
+                prototype.ProcessSync({ { Action = "upsert", Domain = {
+                    Id = 1, Owner = 1, Polygon = polygon, StaffCount = 0, Active = active } } })
+            end
+            upsert(false)
+            assert(table.getn(Meshes) == 0, "a cold zone has no Assist sign")
+            local cold = Shapes[1]
+            upsert(true)
+            assert(table.getn(Meshes) == 1, "a hot zone has one")
+            local hot = Shapes[17]
+            assert(hot.Thickness > 2 * cold.Thickness, "a hot frame is much heavier")
+            assert(hot.Color ~= cold.Color)
+        """)
+
+    def test_staff_label_counts_helpers_and_turns_the_target_yellow(self):
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "AnimateVisuals = AnimateVisuals"
+        )
+        lua.execute(r"""
+            local view = {
+                Project = function(self, position) return { x = 100, y = 50 } end,
+                Left = function() return 0 end, Top = function() return 0 end,
+                Width = function() return 800 end, Height = function() return 600 end,
+            }
+            WorldViewManager.GetWorldViews = function() return { Main = view } end
+            prototype.CreateButtons({})
+            local driven = false
+            for _, group in pairs(Groups) do driven = driven or group.needsFrameUpdate == true end
+            assert(driven, "without it the engine never calls OnFrame")
+
+            local polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
+            local function upsert(active, staff)
+                prototype.ProcessSync({ { Action = "upsert", Domain = { Id = 1, Owner = 1,
+                    Polygon = polygon, StaffCount = staff, StaffTarget = 3, Active = active } } })
+                prototype.AnimateVisuals(0.1)
+            end
+            local function label()
+                local count, target
+                for _, text in pairs(Texts) do
+                    if text.font == "Arial Bold" then
+                        if string.find(text.text, "/", 1, true) then count = text
+                        elseif text.text ~= "" then target = text end
+                    end
+                end
+                return count, target
+            end
+            local function helpers(n)
+                prototype.ProcessSync({ { Action = "jobs",
+                    Domains = { ["1"] = { Id = 1, Helpers = n, Jobs = {} } } } })
+                prototype.AnimateVisuals(0.1)
+            end
+
+            upsert(false, 0)
+            assert(label() == nil, "an empty cold zone shows no numbers")
+            upsert(true, 3)
+            local count, target = label()
+            assert(count.text == "3/" and target.text == "3")
+            assert(target.color == "ffffffff")
+            assert(count.parent.hidden == false and count.size == 18)
+            helpers(4)
+            assert(count.text == "7/" and target.text == "3", count.text)
+            assert(target.color == "ffffdc00", "helpers turn the target yellow")
+            helpers(0)
+            assert(count.text == "3/" and target.color == "ffffffff")
         """)
 
     def test_cold_domain_is_drawn_whiter_than_the_owner_colour(self):
@@ -860,10 +957,12 @@ class StaffingUiTests(unittest.TestCase):
             local polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
 
             -- Every upsert recreates the decoration, so read the bracket of the
-            -- newest batch: 4 outlines first, then the first bracket.
+            -- newest batch: 4 outlines first, then the first bracket. The batch
+            -- size differs (a hot one also carries 8 pulse bands), so remember
+            -- where it starts instead of counting backwards.
+            local batchStart = 0
             local function bracketColor()
-                local base = table.getn(Shapes) - 16
-                return Shapes[base + 5].Color
+                return Shapes[batchStart + 5].Color
             end
             local function parse(hex)
                 return tonumber(string.sub(hex, 1, 2), 16),
@@ -873,12 +972,14 @@ class StaffingUiTests(unittest.TestCase):
 
             -- Hot (the default publish for an active domain): the owner colour
             -- itself draws the brackets, so the border reads "mine".
+            batchStart = table.getn(Shapes)
             prototype.ProcessSync({
                 { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 0, Active = true } },
             })
             local hotR, hotG, hotB = parse(bracketColor())
 
             -- Cold: same hue, washed towards white - "this zone only waits".
+            batchStart = table.getn(Shapes)
             prototype.ProcessSync({
                 { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 0, Active = false } },
             })
@@ -891,6 +992,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(coldHex ~= "ffffff", "washed towards white, not bleached")
 
             -- Switching back restores the exact owner colour.
+            batchStart = table.getn(Shapes)
             prototype.ProcessSync({
                 { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygon, StaffCount = 0, Active = true } },
             })
@@ -979,13 +1081,13 @@ class StaffingUiTests(unittest.TestCase):
             local polygonA = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
             local polygonB = { {40,0,40}, {50,0,40}, {50,0,50}, {40,0,50} }
             prototype.ProcessSync({
-                { Action = "upsert", Domain = { Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 2 } },
-                { Action = "upsert", Domain = { Id = 2, Owner = 2, Polygon = polygonB, StaffCount = 0 } },
+                { Action = "upsert", Domain = { Active = true, Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 2 } },
+                { Action = "upsert", Domain = { Active = true, Id = 2, Owner = 2, Polygon = polygonB, StaffCount = 0 } },
             })
 
-            assert(table.getn(Shapes) == 32)
-            assert(visibleIn(1, 16) == true, "the player's own domain is drawn")
-            assert(visibleIn(17, 32) == false, "an enemy domain is not drawn at all")
+            assert(table.getn(Shapes) == 48)
+            assert(visibleIn(1, 24) == true, "the player's own domain is drawn")
+            assert(visibleIn(25, 48) == false, "an enemy domain is not drawn at all")
             assert(Meshes[2].hidden == true, "and its beacon stays hidden")
 
             -- The cursor cannot reveal it either.
@@ -999,7 +1101,7 @@ class StaffingUiTests(unittest.TestCase):
             prototype.HandleWorldViewEvent(worldView, {
                 Type = "MouseMotion", MouseX = 45, MouseY = 45,
             })
-            assert(visibleIn(1, 32) == false,
+            assert(visibleIn(1, 48) == false,
                 "hovering an enemy domain must not reveal it")
 
             -- Sides swap (campaign cheat): the filter follows without new sync.
@@ -1007,8 +1109,8 @@ class StaffingUiTests(unittest.TestCase):
             GetFocusArmy = function() return 2 end
             prototype.AnimateVisuals(0.1)
             viewButton.OnClick()   -- all
-            assert(visibleIn(17, 32) == true, "the new side's own domain is drawn")
-            assert(visibleIn(1, 16) == false, "the former side's domain is now hidden")
+            assert(visibleIn(25, 48) == true, "the new side's own domain is drawn")
+            assert(visibleIn(1, 24) == false, "the former side's domain is now hidden")
         """)
 
     def test_allied_domains_stay_visible_and_unknown_relations_are_hidden(self):
@@ -1068,26 +1170,26 @@ class StaffingUiTests(unittest.TestCase):
             end
 
             prototype.ProcessSync({
-                { Action = "upsert", Domain = { Id = 1, Owner = 1, StaffCount = 1,
+                { Action = "upsert", Domain = { Active = true, Id = 1, Owner = 1, StaffCount = 1,
                     Polygon = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} } } },
-                { Action = "upsert", Domain = { Id = 2, Owner = 2, StaffCount = 0,
+                { Action = "upsert", Domain = { Active = true, Id = 2, Owner = 2, StaffCount = 0,
                     Polygon = { {40,0,40}, {60,0,40}, {60,0,60}, {40,0,60} } } },
-                { Action = "upsert", Domain = { Id = 3, Owner = 3, StaffCount = 0,
+                { Action = "upsert", Domain = { Active = true, Id = 3, Owner = 3, StaffCount = 0,
                     Polygon = { {70,0,70}, {90,0,70}, {90,0,90}, {70,0,90} } } },
             })
             prototype.CreateButtons({})
             local viewButton = Buttons[4]
 
             -- all: own + ally drawn, enemy not.
-            assert(visibleIn(1, 16) == 16)
-            assert(visibleIn(17, 32) == 16, "an ally zone is drawn like an own one")
-            assert(visibleIn(33, 48) == 0)
-            assert(Shapes[17].Color ~= Shapes[1].Color,
+            assert(visibleIn(1, 24) == 24)
+            assert(visibleIn(25, 48) == 24, "an ally zone is drawn like an own one")
+            assert(visibleIn(49, 72) == 0)
+            assert(Shapes[25].Color ~= Shapes[1].Color,
                 "an ally keeps its own army colour, not the player's")
 
             -- none: the ally zone disappears too.
             viewButton.OnClick()
-            assert(visibleIn(1, 16) == 0 and visibleIn(17, 32) == 0)
+            assert(visibleIn(1, 24) == 0 and visibleIn(25, 48) == 0)
 
             -- cursor: hovering the ally zone shows it, own one hides.
             viewButton.OnClick()
@@ -1097,16 +1199,16 @@ class StaffingUiTests(unittest.TestCase):
             prototype.HandleWorldViewEvent(worldView, {
                 Type = "MouseMotion", MouseX = 50, MouseY = 50,
             })
-            assert(visibleIn(1, 16) == 0)
-            assert(visibleIn(17, 32) == 16, "cursor mode reveals an ally zone")
-            assert(visibleIn(33, 48) == 0, "and still never an enemy one")
+            assert(visibleIn(1, 24) == 0)
+            assert(visibleIn(25, 48) == 24, "cursor mode reveals an ally zone")
+            assert(visibleIn(49, 72) == 0, "and still never an enemy one")
 
             -- own: the ally zone is filtered out, an own one stays.
             viewButton.OnClick()
             assert(viewButton.label.text == "View: own")
-            assert(visibleIn(1, 16) == 16)
-            assert(visibleIn(17, 32) == 0, "own mode hides an allied zone")
-            assert(visibleIn(33, 48) == 0)
+            assert(visibleIn(1, 24) == 24)
+            assert(visibleIn(25, 48) == 0, "own mode hides an allied zone")
+            assert(visibleIn(49, 72) == 0)
 
             -- own cursor: hovering the ally zone does not reveal it.
             viewButton.OnClick()
@@ -1114,30 +1216,30 @@ class StaffingUiTests(unittest.TestCase):
             prototype.HandleWorldViewEvent(worldView, {
                 Type = "MouseMotion", MouseX = 50, MouseY = 50,
             })
-            assert(visibleIn(1, 16) == 0, "the cursor is over the ally zone, not an own one")
-            assert(visibleIn(17, 32) == 0, "own cursor never reveals an ally zone")
+            assert(visibleIn(1, 24) == 0, "the cursor is over the ally zone, not an own one")
+            assert(visibleIn(25, 48) == 0, "own cursor never reveals an ally zone")
             prototype.HandleWorldViewEvent(worldView, {
                 Type = "MouseMotion", MouseX = 15, MouseY = 15,
             })
-            assert(visibleIn(1, 16) == 16, "own cursor shows the own zone under the mouse")
-            assert(visibleIn(17, 32) == 0)
+            assert(visibleIn(1, 24) == 24, "own cursor shows the own zone under the mouse")
+            assert(visibleIn(25, 48) == 0)
 
             -- back to all; the ally zone highlights like an own one.
             viewButton.OnClick()
             assert(viewButton.label.text == "View: all")
-            assert(visibleIn(17, 32) == 16)
-            local allyOutlineBefore = Shapes[17].Color
-            local allyBracketBefore = Shapes[21].Color
+            assert(visibleIn(25, 48) == 24)
+            local allyOutlineBefore = Shapes[25].Color
+            local allyBracketBefore = Shapes[29].Color
             prototype.HandleWorldViewEvent(worldView, {
                 Type = "MouseMotion", MouseX = 15, MouseY = 15,
             })
-            assert(Shapes[17].Color == allyOutlineBefore,
+            assert(Shapes[25].Color == allyOutlineBefore,
                 "moving onto an own zone resets the ally highlight")
             prototype.HandleWorldViewEvent(worldView, {
                 Type = "MouseMotion", MouseX = 50, MouseY = 50,
             })
-            assert(Shapes[17].Color ~= allyOutlineBefore, "ally outline brightens on hover")
-            assert(Shapes[21].Color ~= allyBracketBefore, "ally brackets brighten on hover")
+            assert(Shapes[25].Color ~= allyOutlineBefore, "ally outline brightens on hover")
+            assert(Shapes[29].Color ~= allyBracketBefore, "ally brackets brighten on hover")
 
             -- The ally beacon is shown exactly like the own one.
             assert(Meshes[1].hidden == false and Meshes[2].hidden == false)

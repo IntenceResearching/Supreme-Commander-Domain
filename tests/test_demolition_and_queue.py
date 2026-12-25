@@ -635,48 +635,6 @@ class DemolitionAndQueueTests(unittest.TestCase):
             assert(JobCount() == 0, "jobs: " .. tostring(JobCount()))
         """)
 
-    def test_the_self_destruct_wrapper_is_re_asserted_after_another_mod_replaces_it(self):
-        """v54: game_28266541.log had 3 self-destructs and not one recorded intent.
-
-        The wrapper sits on the global Callbacks table (FAF dispatches through it)
-        and is re-asserted on every scan pass, because a second mod hooking the same
-        /lua/simcallbacks.lua can replace it without a word. v53 put it on
-        DoCallback, which is a local of FAF's file - strict globals killed every
-        roster slice in game_28266675.log.
-        """
-        lua = self.runtime()
-        lua.execute(HELPERS + RECT + r"""
-            fafCalls = 0
-            Callbacks = {
-                ToggleSelfDestruct = function(data, units)
-                    fafCalls = fafCalls + 1
-                end,
-            }
-
-            tower = makeStructure({ 15, 0, 15 }, {})
-            ArmyBrains[1].Structures = { tower }
-            RosterTick()                     -- installs the wrapper
-
-            Callbacks.ToggleSelfDestruct({ owner = 1 }, { tower })
-            assert(fafCalls == 1, "FAF's own handling must still run")
-
-            -- Another mod replaced the entry after us.
-            Callbacks.ToggleSelfDestruct = function(data, units)
-                fafCalls = fafCalls + 1
-            end
-            RosterTick()                     -- our wrapper goes back on top
-            Callbacks.ToggleSelfDestruct({ owner = 1 }, { tower })
-            assert(fafCalls == 2)
-
-            tower.Dead = true
-            ArmyBrains[1].Structures = {}
-            RosterTick()
-
-            assert(jobMetrics().OwnerDemolitions >= 1,
-                "demolitions: " .. tostring(jobMetrics().OwnerDemolitions))
-            assert(table.getn(buildCalls) == 0)
-        """)
-
     def test_two_wrappers_cannot_turn_a_cancel_into_a_fresh_mark(self):
         """v54: a chained wrapper sees no countdown left and would re-mark the cell."""
         lua = self.runtime()
@@ -735,8 +693,6 @@ class DemolitionAndQueueTests(unittest.TestCase):
         # object itself is asked, and the dispatcher observer is re-asserted on
         # every pass (another mod hooks the same SimCallbacks file).
         self.assertIn("demolitionId = Approval.Key(rec.Unit)", source)
-        self.assertIn("Approval.EnsureSelfDestructObserver()", source)
-        self.assertIn("callbacks.ToggleSelfDestruct = observer", source)
         # v54: DoCallback is a local of FAF's simcallbacks.lua and strict globals
         # raise on reading it - game_28266675.log lost every roster slice to it.
         self.assertNotIn("local dispatcher = DoCallback", source)
@@ -746,9 +702,7 @@ class DemolitionAndQueueTests(unittest.TestCase):
         # roster slice - one such read wiped out every slice in game_28266675.log.
         code = "\n".join(line.split("--")[0] for line in source.splitlines())
         self.assertNotIn("DoCallback", code)
-        self.assertEqual(code.count("Callbacks"),
-                         code.count("return Callbacks"),
-                         "the global Callbacks table is only reachable through pcall")
+        self.assertNotIn("return Callbacks", code, "Callbacks is local to FAF's file")
         self.assertIn("demolitionReason = Approval.CheckPosition(position)", source)
         self.assertIn("ScanMemory.IsSelfDestructing(unit)", source)
         self.assertIn("ScanMemory.DropPendingRebuild(domain, position)", source)
@@ -759,12 +713,9 @@ class DemolitionAndQueueTests(unittest.TestCase):
 
         hook = (Path(__file__).resolve().parents[1]
                 / "hook/lua/SimCallbacks.lua").read_text()
-        # v54: the wrapper lives in the Sim module (re-asserted every pass); the
-        # hook only documents it. Two wrappers would double-mark a cancel.
-        self.assertNotIn("WrapSelfDestruct", hook)
-        self.assertIn("Approval.EnsureSelfDestructObserver", hook)
-        # v52: a missing FAF callback can no longer be silent.
-        self.assertIn("owner-approved demolition (E5)", hook)
+        # v63: FAF's `Callbacks` is local to SimCallbacks.lua, so only the hook
+        # can wrap it (see test_owner_demolition.py).
+        self.assertIn("Callbacks.ToggleSelfDestruct = function", hook)
 
 
 if __name__ == "__main__":

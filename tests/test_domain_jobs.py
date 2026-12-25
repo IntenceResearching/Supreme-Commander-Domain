@@ -192,7 +192,7 @@ makeJobEngineer = function(position, opts)
         Position = position,
         Idle = true,
         States = {},
-        EntityId = nextEngineerId,
+        EntityId = tostring(nextEngineerId),
         Blueprint = { BlueprintId = "ueb0101", TechCategory = 1 },
     }
     function unit:GetCommandQueue() return self.Queue end
@@ -220,7 +220,7 @@ makeStructure = function(position, opts)
         Kind = "structure",
         Position = position,
         Dead = opts.Dead or false,
-        EntityId = nextStructureId,
+        EntityId = tostring(nextStructureId),
         Blueprint = { BlueprintId = opts.Bp or "ueb9901" },
         Health = opts.Hp or 100,
         MaxHealth = opts.MaxHp or 100,
@@ -229,6 +229,11 @@ makeStructure = function(position, opts)
         ShieldRatio = opts.ShieldRatio,
         ShieldOn = opts.ShieldOn,
     }
+    -- v64: the parking ring reads the real dome size from the blueprint; FAF's
+    -- ShieldSize is the diameter of the bubble (lua/shield.lua: radius = Size/2).
+    if opts.ShieldSize then
+        unit.Blueprint.Defense = { Shield = { ShieldSize = opts.ShieldSize } }
+    end
     -- v38: shield generators carry FAF's MyShield and answer GetShieldRatio /
     -- ShieldIsOn exactly like the engine's lua/sim/Unit.lua does.
     if opts.Shield then

@@ -548,6 +548,7 @@ local function PublishUpsert(domain)
             Owner = domain.Owner,
             Polygon = polygon,
             StaffCount = CountMembers(domain),
+            StaffTarget = AutoRecruitTarget,
             Active = domain.Active and true or false,
         },
     })
@@ -1860,8 +1861,9 @@ local Park = {
                            -- misses a job that appears while it walks
     ClumpSq = 25,          -- 5 m: two engineers closer than this are shoulder to
                            -- shoulder and one of them may step to its own slot
-    RingRadius = 12,       -- first parking ring around a shield generator (12 m)
-    RingStep = 7,          -- next rings grow by this, so slots never collide
+    RingRadius = 12,       -- fallback ring when the dome size is unknown (12 m)
+    RingStep = 7,          -- rings step this far apart, so slots never collide
+    MinSpotRadius = 5,     -- innermost allowed ring: never inside the generator
     RingSlots = 6,         -- slots per ring: 12 m apart on the first ring
     CentreRadius = 10,     -- the domain centre is a ring as well, not a single dot
     CentreStep = 7,
@@ -2381,6 +2383,13 @@ function AssignSelected(data, selection, secureUnits)
                     end
                     if previousId then
                         Moves.Cancel(previousId, unit)
+                    end
+
+                    local leaveOk, leave = pcall(function()
+                        return LeaveJobsElsewhere
+                    end)
+                    if leaveOk and type(leave) == "function" then
+                        leave(unit, domain)
                     end
 
                     domain.Members[unit] = true
@@ -2935,10 +2944,13 @@ end
 -- v38: where idle engineers stand. Standing on the building that was just
 -- repaired keeps them in the line of fire and bunches the whole staff on one
 -- spot, so a member without a job parks under a shield generator of its domain -
--- spread over all of them - or in the domain centre when there is no shield.
--- A domain with nothing broken also puts its idle engineers on the domes
--- themselves: repairing a shield generator recharges the shield (FAF shield
--- assist), which is exactly the free-time job that was missing.
+-- spread over all of them, on a ring half-way along the dome radius (v64) - or
+-- in the domain centre when there is no shield.
+-- The domes themselves are the free-time job: repairing a shield generator
+-- recharges the shield (FAF shield assist). v64: that job is created even
+-- while other work remains and only ever receives engineers that no real job
+-- needs - the old "wait for total silence" gate could starve a damaged shield
+-- for the whole game.
 -- ============================================================================
 --- A structure with an active shield: FAF's Unit.lua sets MyShield for every
 --- unit whose blueprint carries a shield, and removes it when the shield dies.
@@ -2955,16 +2967,35 @@ function Park.IsShield(unit)
 end
 
 --- Shield strength 0..1, or false when the engine cannot tell.
+--- v64: the bubble entity itself is the truth - FAF's lua/shield.lua keeps the
+--- shield health on MyShield and only mirrors it into the engine's
+--- GetShieldRatio. Reading the entity first means a game build without that
+--- engine getter can no longer report "cannot tell" forever, which left every
+--- damaged dome unassisted (field report: engineers never helped a shield).
 function Park.Ratio(unit)
     if unit == nil then
         return false
     end
 
     local ok, ratio = pcall(function()
-        if not IsEngineFunction(unit.GetShieldRatio) then
-            return false
+        local shield = unit.MyShield
+        if shield and shield ~= true then
+            local readMax, maxHealth = pcall(function()
+                return shield:GetMaxHealth()
+            end)
+            if readMax and IsFiniteNumber(maxHealth) and maxHealth > 0 then
+                local readHp, health = pcall(function()
+                    return shield:GetHealth()
+                end)
+                if readHp and IsFiniteNumber(health) then
+                    return health / maxHealth
+                end
+            end
         end
-        return unit:GetShieldRatio()
+        if IsEngineFunction(unit.GetShieldRatio) then
+            return unit:GetShieldRatio()
+        end
+        return false
     end)
     if not ok or not IsFiniteNumber(ratio) or ratio < 0 then
         return false
@@ -2989,6 +3020,32 @@ function Park.IsUp(unit)
     return ok and up == true
 end
 
+--- Where the outer parking ring of a shield sits: half-way along the dome
+--- radius, so the staff stands under the shield instead of hugging the
+--- generator or crowding the centre (v64 field report: "they stood far from
+--- the shield's borders"). FAF's blueprint ShieldSize is the diameter -
+--- lua/shield.lua computes `radius = 0.5 * Size` - so half the radius is a
+--- quarter of ShieldSize. An unknown size keeps the historical 12 m ring.
+local function ShieldRingBase(unit)
+    local ok, size = pcall(function()
+        if not IsEngineFunction(unit.GetBlueprint) then
+            return false
+        end
+        local blueprint = unit:GetBlueprint()
+        local shieldBp = blueprint and blueprint.Defense and blueprint.Defense.Shield
+        return shieldBp and shieldBp.ShieldSize
+    end)
+
+    if ok and IsFiniteNumber(size) and size > 0 then
+        local base = size * 0.25
+        if base >= Park.MinSpotRadius + 1 then
+            return base
+        end
+    end
+
+    return Park.RingRadius
+end
+
 --- Shield generators of a domain (alive, not under construction), cached for the
 --- pass. Order is deterministic so parking slots never shuffle by hash order.
 function Park.Shields(domain)
@@ -3007,7 +3064,11 @@ function Park.Shields(domain)
             if rec and not rec.BeingBuilt and IsEntity(unit) and not unit.Dead
                 and Park.IsShield(unit)
             then
-                table.insert(list, { Unit = unit, Pos = rec.Pos })
+                table.insert(list, {
+                    Unit = unit,
+                    Pos = rec.Pos,
+                    RingBase = ShieldRingBase(unit),
+                })
             end
         end
         table.sort(list, function(a, b)
@@ -3077,26 +3138,39 @@ function Park.Ranks(domain)
     return ranks
 end
 
---- One parking slot on a ring around `center`: slot 0..RingSlots-1 sit on the
---- first ring, the next slots open the next ring out, so two engineers never
---- share a coordinate and neighbours keep ~12 m between them. `seed` turns the
---- whole ring (a different shield, a different centre) so neighbouring sites do
---- not line up. A slot that would fall outside the domain walks in towards the
---- site and finally lands on it: a fortress wall inside the zone is normal, a
---- parking spot in the mud outside it is not.
-function Park.RingSpot(domain, center, slot, seed)
+--- One parking slot on a ring around `center`. v64: the rings fill from the
+--- outer boundary inwards - ring 0 sits at `base`, half-way along the dome
+--- radius, and deeper rings step towards the generator, so the outer boundary
+--- of the whole parking area never crosses into the far half of the dome.
+--- Slots 0..RingSlots-1 take the first ring, the next slots open the next
+--- ring in. `seed` turns the whole ring (a different shield, a different
+--- centre) so neighbouring sites do not line up. A slot that would fall
+--- outside the domain walks in towards the site and finally lands on it: a
+--- fortress wall inside the zone is normal, a parking spot in the mud
+--- outside it is not.
+function Park.RingSpot(domain, center, slot, seed, base)
     if not center then
         return false
     end
+    base = base or Park.RingRadius
 
     local slots = Park.RingSlots
     local ring = math.floor(slot / slots)
     if ring >= Park.MaxRing then
-        ring = Park.MaxRing - 1        -- beyond this slots share the outer ring
+        ring = Park.MaxRing - 1        -- beyond this slots share the innermost ring
     end
     local angle = math.mod(slot, slots) * (2 * math.pi / slots)
         + math.mod(seed or 0, 7) * 0.7
-    local radius = Park.RingRadius + ring * Park.RingStep
+
+    local floor = base - (Park.MaxRing - 1) * Park.RingStep
+    if floor < Park.MinSpotRadius then
+        floor = Park.MinSpotRadius
+    end
+    local span = base - floor
+    local radius = base
+    if span >= 1 then
+        radius = base - span * (ring / (Park.MaxRing - 1))
+    end
     local cosA = math.cos(angle)
     local sinA = math.sin(angle)
 
@@ -3120,8 +3194,9 @@ end
 
 --- The safe spot of one member: a slot on the ring of a shield generator (the
 --- roster is dealt round-robin over the shields, so 15 engineers spread over all
---- of them instead of stacking on one) or a slot on the ring of the domain
---- centre when there is no shield. Nieces neither point is ever shared.
+--- of them instead of stacking on one; the ring sits half-way along the dome
+--- radius, v64) or a slot on the ring of the domain centre when there is no
+--- shield. Nieces neither point is ever shared.
 function Park.Spot(domain, unit)
     local center = GetDomainCenter(domain)
     if not center then
@@ -3160,7 +3235,7 @@ function Park.Spot(domain, unit)
     local slot = math.floor((rank - 1) / count)
     local shield = shields[which]
 
-    return Park.RingSpot(domain, shield.Pos, slot, shield.Unit.EntityId or 0)
+    return Park.RingSpot(domain, shield.Pos, slot, shield.Unit.EntityId or 0, shield.RingBase)
 end
 
 function Park.SpotFor(domain, unit)
@@ -3429,7 +3504,7 @@ end
 --
 -- E5: owner-approved demolition (Ctrl+K self-destruct, or reclaim of a live
 -- structure by its own army) must never be rebuilt. The intent is recorded the
--- moment FAF starts the self-destruct countdown (hook/lua/SimCallbacks.lua calls
+-- player asks for self-destruct, timed or instant (hook/lua/SimCallbacks.lua calls
 -- MarkOwnerSelfDestruct before FAF's ToggleSelfDestruct) or the moment a reclaim
 -- completes on a tracked structure (Unit:AddUnitCallback "OnReclaimed"), and it
 -- is consumed when the structure disappears from the snapshot.
@@ -3501,11 +3576,12 @@ function Approval.Key(unit)
     local readOk, id = pcall(function()
         return unit.EntityId
     end)
-    if not readOk or type(id) ~= "number" then
+    if not readOk then
         return false
     end
-
-    return id
+    -- FAF returns the entity id as a decimal string ("158"); tables here are
+    -- keyed by the number.
+    return tonumber(id) or false
 end
 
 function Approval.Record(unit, reason)
@@ -3805,6 +3881,11 @@ function Approval.Validate(unit)
     end)
     if pendingOk and not pending then
         Approval.Entries[key] = nil
+        local position = Approval.PositionOf(unit)
+        local cell = position and Approval.Positions[PositionKey(position)]
+        if cell and cell.EntityId == key then
+            Approval.DropPosition(position)
+        end
     end
 end
 
@@ -3823,11 +3904,22 @@ end
 --- (lua/selfdestruct.lua).
 ---@param units Unit[]
 ---@return number marked, number cleared
-function MarkOwnerSelfDestruct(units)
+---@param instant boolean|nil  -- FAF's noDelay: unit:Kill() with no countdown thread
+function MarkOwnerSelfDestruct(units, instant)
     if type(units) ~= "table" then
         return 0, 0
     end
 
+
+    -- FAF: while one selected unit is counting down, the press only cancels and
+    -- starts no other countdown (lua/selfdestruct.lua).
+    local cancels = false
+    for index = 1, table.getn(units) do
+        local readOk, running = pcall(function()
+            return units[index].SelfDestructThread
+        end)
+        cancels = cancels or (readOk and running and not instant)
+    end
 
     local marked, cleared = 0, 0
     for index = 1, table.getn(units) do
@@ -3840,7 +3932,7 @@ function MarkOwnerSelfDestruct(units)
             local pendingOk, pending = pcall(function()
                 return unit.SelfDestructThread
             end)
-            if pendingOk and pending then
+            if pendingOk and pending and not instant then
                 -- This click toggles an already running countdown off.
                 if Approval.Clear(unit) then
                     cleared = cleared + 1
@@ -3852,7 +3944,8 @@ function MarkOwnerSelfDestruct(units)
                     Approval.ClearedPass = Approval.ClearedPass or {}
                     Approval.ClearedPass[tostring(key)] = JobsTickCounter
                 end
-            elseif (Approval.ClearedPass or {})[tostring(key)] ~= JobsTickCounter
+            elseif not cancels
+                and (instant or (Approval.ClearedPass or {})[tostring(key)] ~= JobsTickCounter)
                 and Approval.Record(unit, "self-destruct")
             then
                 marked = marked + 1
@@ -3872,49 +3965,95 @@ function MarkOwnerSelfDestruct(units)
     return marked, cleared
 end
 
---- v53/v54: keeps the owner's self-destruct intent observable whatever other mods
---- do with the SimCallbacks table.
----
---- game_28266541.log: three self-destruct orders (148, 14 and 224 units) and not a
---- single recorded intent, although the wrapper was installed at hook time. A
---- second mod (platoonsquadgenerator) hooks the same /lua/simcallbacks.lua right
---- after us, so the entry can be replaced under our feet. Re-asserting the wrapper
---- from the Sim side on every scan pass closes that hole.
----
---- The dispatcher itself (DoCallback) is a *local* of FAF's simcallbacks.lua and
---- hidden behind strict globals: game_28266675.log died on "access to nonexistent
---- global variable DoCallback" in every roster slice. Only the global Callbacks
---- table is reachable from here, and it is read through pcall for the same reason.
-function Approval.EnsureSelfDestructObserver()
-    local ok, callbacks = pcall(function()
-        return Callbacks
-    end)
-    if not ok or type(callbacks) ~= "table" then
-        return false
+function Approval.NoteCallback(name, unit)
+    Approval.CallbackLogs = Approval.CallbackLogs or {}
+    local count = Approval.CallbackLogs[name] or 0
+    if count >= Approval.LogLimit then
+        return
     end
+    Approval.CallbackLogs[name] = count + 1
+    LOG(string.format("Supreme Commander Domain E5: %s recorded the owner's demolition of unit %s",
+        name, tostring(Approval.Key(unit))))
+end
 
-    local current = callbacks.ToggleSelfDestruct
-    if not IsEngineFunction(current) then
-        if not Approval.MissingCallbackLogged then
-            Approval.MissingCallbackLogged = true
-            LOG("Supreme Commander Domain E5: FAF has no ToggleSelfDestruct callback;"
-                .. " owner self-destructs of domain structures cannot be tracked")
+function Approval.IsOwnerReclaiming(unit)
+    local key = Approval.Key(unit)
+    local entry = key and Approval.Entries[key]
+    return entry ~= nil and entry ~= false and entry.Reason == "owner reclaim"
+end
+
+-- v63: the contract with Platoon Squad Generator. PSG publishes one global
+-- table, PSGFactoryBridge; this mod only reads it. rawget: FAF raises on an
+-- unknown global, and PSG creates the table after this file has loaded.
+function Approval.BridgeProblem(reason)
+    if not Approval.BridgeProblemLogged then
+        Approval.BridgeProblemLogged = true
+        LOG("Supreme Commander Domain PSG: bridge ignored - " .. tostring(reason))
+    end
+end
+
+function Approval.Bridge()
+    local found = false
+    local ok, failure = pcall(function()
+        local bridge = rawget(_G, "PSGFactoryBridge")
+        if bridge == nil then
+            return
         end
+        if bridge.version ~= 1 or not IsEngineFunction(bridge.Owns)
+            or not IsEngineFunction(bridge.Notify)
+        then
+            error("unsupported bridge version " .. tostring(bridge.version))
+        end
+        found = bridge
+    end)
+    if not ok then
+        Approval.BridgeProblem(failure)
         return false
     end
-    if current == Approval.ObserverWrapper then
-        return true
+    if found and not Approval.BridgeSeen then
+        Approval.BridgeSeen = true
+        LOG("Supreme Commander Domain PSG: bridge=found version=1")
     end
+    return found
+end
 
-    local previous = current
-    local function observer(data, units)
-        pcall(MarkOwnerSelfDestruct, units)
-        return previous(data, units)
+--- inGroup, queue for the factory on this cell; false, false without PSG.
+function Approval.BridgeOwns(army, position)
+    local bridge = Approval.Bridge()
+    if not bridge then
+        return false, false
     end
+    local ok, inGroup, queue = pcall(bridge.Owns, army, position[1], position[3])
+    if not ok then
+        Approval.BridgeProblem("Owns failed: " .. tostring(inGroup))
+        return false, false
+    end
+    return inGroup == true, queue == true
+end
 
-    callbacks.ToggleSelfDestruct = observer
-    Approval.ObserverWrapper = observer
-    return true
+function Approval.BridgeNotify(event, domain, position, unit)
+    local bridge = Approval.Bridge()
+    if not bridge then
+        return
+    end
+    local ok, failure = pcall(bridge.Notify, event, domain.Owner, position[1], position[3], unit)
+    if not ok then
+        Approval.BridgeProblem("Notify failed: " .. tostring(failure))
+        return
+    end
+    Approval.BridgeLogs = (Approval.BridgeLogs or 0) + 1
+    if Approval.BridgeLogs <= 40 then
+        LOG(string.format("Supreme Commander Domain PSG: event=%s army %d domain %d at (%.1f, %.1f)",
+            event, domain.Owner, domain.Id, position[1], position[3]))
+    end
+end
+
+--- Ends the request PSG was told about; at most one final event per job.
+function Approval.BridgeClose(domain, job, event, unit)
+    if job.BridgeOpen then
+        job.BridgeOpen = false
+        Approval.BridgeNotify(event, domain, job.Pos, unit)
+    end
 end
 
 -- Installs the reclaim veto once per tracked structure. FAF calls
@@ -3940,6 +4079,7 @@ function Approval.EnsureReclaimVeto(unit)
             end)
             if armyOk and sameArmy then
                 Approval.Record(claimedUnit, "owner reclaim")
+                Approval.NoteCallback("OnReclaimed", claimedUnit)
             end
         end, "OnReclaimed")
     end)
@@ -3965,6 +4105,7 @@ function Approval.EnsureDeathVeto(unit)
         unit:AddUnitCallback(function(deadUnit)
             if ScanMemory.IsSelfDestructing(deadUnit) then
                 Approval.Record(deadUnit, "self-destruct")
+                Approval.NoteCallback("OnKilled", deadUnit)
             end
         end, "OnKilled")
     end)
@@ -4134,6 +4275,14 @@ function Approval.RestoreQueue(domain, job, target)
         return target:GetBlueprint()
     end)
     if not readOk or not BlueprintIsFactory(blueprint) then
+        return false
+    end
+
+    local _, psgQueue = Approval.BridgeOwns(domain.Owner, job.Pos)
+    if psgQueue then
+        LOG(string.format(
+            "Supreme Commander Domain PSG: queue left to PSG (army %d domain %d at (%.1f, %.1f))",
+            domain.Owner, domain.Id, job.Pos[1], job.Pos[3]))
         return false
     end
 
@@ -4308,17 +4457,31 @@ function Approval.CaptureOrders(domain, rec)
     local key = PositionKey(rec.Pos)
     local previous = Approval.OrderEntries[key]
 
+    -- v63: a new building (it already has a default rally) must not overwrite
+    -- what the lost one was told before the open request has restored it.
+    if previous ~= nil and previous.Unit ~= unit
+        and DomainJobs(domain)["rebuild:" .. key] ~= nil
+    then
+        return false
+    end
+
     -- A command queue read per structure per pass was measurable in the scan
     -- budget (test_performance_scaling), and standing orders do not change every
     -- five seconds, so the queue is sampled once a minute; between samples the
     -- last sample of THIS unit is reused. A different unit on the same cell (a
     -- rebuilt foundation) never inherits the sample - what it inherits is the
     -- restore below.
-    local sampleDue = Approval.OrderScanPass == nil
-        or JobsTickCounter - Approval.OrderScanPass >= 12
+    local due = unit.__supremeDomainOrderDue
     local orders = {}
-    if sampleDue then
-        Approval.OrderScanPass = JobsTickCounter
+    if due == nil or JobsTickCounter >= due then
+        -- The first repeat is spread by EntityId so a whole base does not fall
+        -- due in the same pass.
+        local delay = 12
+        if due == nil then
+            local id = Approval.Key(unit) or 0
+            delay = 1 + id - 12 * math.floor(id / 12)
+        end
+        unit.__supremeDomainOrderDue = JobsTickCounter + delay
         orders = Approval.ReadStandingOrders(unit)
     elseif previous ~= nil and previous.Unit == unit then
         orders = previous.Orders or {}
@@ -4403,6 +4566,15 @@ function Approval.RestoreOrders(domain, job, target)
         end
     end
 
+    -- v63: in a PSG group the Guard order is PSG's to give; the rally stays ours.
+    local psgFactory = false
+    local bpOk, blueprint = pcall(function()
+        return target:GetBlueprint()
+    end)
+    if bpOk and BlueprintIsFactory(blueprint) then
+        psgFactory = Approval.BridgeOwns(domain.Owner, job.Pos)
+    end
+
     local orders = entry.Orders or {}
     for index = 1, table.getn(orders) do
         local order = orders[index]
@@ -4413,6 +4585,10 @@ function Approval.RestoreOrders(domain, job, target)
             name = "IssuePatrol"
         elseif order.Kind == "Attack" then
             name = "IssueAttack"
+        elseif order.Kind == "Guard" and psgFactory then
+            LOG(string.format(
+                "Supreme Commander Domain PSG: guard order left to PSG (army %d domain %d at (%.1f, %.1f))",
+                domain.Owner, domain.Id, job.Pos[1], job.Pos[3]))
         elseif order.Kind == "Guard" then
             name = "IssueGuard"
         end
@@ -4758,6 +4934,11 @@ local function CreateJob(domain, key, kind, position, blueprintId, target, ancho
         return jobs[key]
     end
 
+    -- v63: never repair what the owner is reclaiming right now.
+    if kind == "repair" and target and Approval.IsOwnerReclaiming(target) then
+        return false
+    end
+
     if kind == "rebuild" then
         local rebuilds = 0
         for _, existing in pairs(jobs) do
@@ -4833,6 +5014,12 @@ local function CreateJob(domain, key, kind, position, blueprintId, target, ancho
         job.Pos[3],
         job.Anchor and " [manual anchor]" or ""
     ))
+
+    -- An adopted unfinished structure (target given) was never lost.
+    if kind == "rebuild" and not target and Cascade.HasCategory(blueprintId, "FACTORY") then
+        job.BridgeOpen = true
+        Approval.BridgeNotify("rebuild", domain, job.Pos)
+    end
 
     return job
 end
@@ -5226,6 +5413,14 @@ local function IsUnitAllowedForAutomaticJob(domain, unit)
         return IsEngineerOrSubcommander(unit)
     end
 
+    -- v64: an engineer the player pinned to another domain is never borrowed,
+    -- not even while that domain is cold and has nothing for him to do.
+    local homeId = EngineerDomainByUnit[unit]
+    local home = homeId and Domains[homeId]
+    if home and home.ExplicitMembers[unit] == true then
+        return false
+    end
+
     return IsPureFieldEngineer(unit)
 end
 
@@ -5583,6 +5778,30 @@ ReleaseJobWorker = function(domain, job, unit, moveHome)
     end
 end
 
+--- v64: a manual assignment overrides whatever the engineer does for another
+--- domain: that job releases him (only its own order is cleared). Global, because
+--- AssignSelected is defined above the job engine.
+function LeaveJobsElsewhere(unit, domain)
+    for index = table.getn(PendingHomeMoves), 1, -1 do
+        if PendingHomeMoves[index].Unit == unit then
+            table.remove(PendingHomeMoves, index)
+        end
+    end
+
+    local job = JobByUnit[unit]
+    if job == nil then
+        return
+    end
+    JobsDirty = true    -- a helper may be joining the roster
+    for _, other in pairs(Domains) do
+        if other ~= domain and DomainJobs(other)[job.Key] == job then
+            ReleaseJobWorker(other, job, unit, false)
+            MemoForgetFreeState(unit)
+            return
+        end
+    end
+end
+
 local function FinishJob(domain, job, reason, closed)
     local workers = {}
     for unit in pairs(job.Workers) do
@@ -5602,13 +5821,14 @@ local function FinishJob(domain, job, reason, closed)
             domain.RebuildDroughtStartTick = JobsTickCounter
         end
 
+        local finished = false
         if not closed then
             -- v55: whichever path closes the request, the building that took the
             -- cell inherits what the lost one was told to do - production queue
             -- (E6), rally point and standing orders, assisting engineers. Every
             -- restore consumes its entry, so a path that already restored is a
             -- no-op here.
-            local finished = job.Target
+            finished = job.Target
             if finished == false or finished == nil then
                 finished = Cascade.LiveStructureAtCell(domain, job.Pos)
             end
@@ -5618,6 +5838,14 @@ local function FinishJob(domain, job, reason, closed)
                 Approval.RestoreAssists(domain, job, finished)
             end
         end
+
+        local event = "released"
+        if finished then
+            event = "restored"
+        elseif reason == "owner demolition" or reason == "upgrade cancelled by the player" then
+            event = "cancelled"
+        end
+        Approval.BridgeClose(domain, job, event, finished or nil)
     end
 
     if closed then
@@ -5749,6 +5977,7 @@ local function RotateBlockedRebuildToBacklog(domain, blockedJob)
     local jobs = DomainJobs(domain)
     jobs[blockedJob.Key] = nil
     ForgetModBuild(blockedJob.Pos)
+    Approval.BridgeClose(domain, blockedJob, "released")
 
     table.insert(pending, {
         Key = blockedJob.Key,
@@ -6010,6 +6239,85 @@ function Cascade.UpgradeRunning(unit, targetBp)
     return ok and running == true
 end
 
+--- v63: is the upgrade to `targetBp` actually under construction? Production of
+--- an ordinary unit does not count, a paused upgrade does.
+function Cascade.IsUpgrading(unit, targetBp)
+    local ok, running = pcall(function()
+        local built = unit.UnitBeingBuilt
+        if built ~= nil and not built.Dead then
+            local id = built.UnitId or (built.Blueprint and built.Blueprint.BlueprintId)
+            if type(id) == "string" and string.lower(id) == string.lower(targetBp) then
+                return true
+            end
+        end
+        return IsEngineFunction(unit.IsUnitState) and unit:IsUnitState("Upgrading")
+    end)
+    return ok and running == true
+end
+
+function Cascade.IsQueued(unit, targetBp)
+    local ok, queued = pcall(function()
+        for _, command in pairs(unit:GetCommandQueue() or {}) do
+            local id = command.blueprintId or command.BlueprintId
+            if type(id) == "string" and string.lower(id) == string.lower(targetBp) then
+                return true
+            end
+        end
+        return false
+    end)
+    return ok and queued == true
+end
+
+--- v63: a pass sees a job every 5 s, so an upgrade the player stopped sooner
+--- looked like the engine's refusal. Runs every slice (0.5 s) and only notes that
+--- the ordered upgrade did start; Cascade.UpgradeState decides what it means.
+--- Engine reads happen only for a job whose order has not been seen running yet.
+function Cascade.WatchUpgrades()
+    for _, domain in pairs(Domains) do
+        for _, job in pairs(DomainJobs(domain)) do
+            local awaited, unit = job.TierAwaitingBp, job.Target
+            local running = job.TierRunning
+            if awaited and unit
+                and not (running and running.Unit == unit and running.Bp == awaited)
+                and IsEntity(unit) and not unit.Dead
+                and Cascade.IsUpgrading(unit, awaited)
+            then
+                job.TierRunning = { Unit = unit, Bp = awaited, From = job.TierAwaitingFrom, Idle = 0 }
+            end
+        end
+    end
+end
+
+--- false: nothing to report; "wait": the upgrade just stopped; "cancelled": it
+--- ran, and the same building has stood without it for two passes. An upgrade
+--- that never started is the engine's refusal and keeps the old handling.
+function Cascade.UpgradeState(job, rec)
+    local awaited = job.TierAwaitingBp
+    if awaited and Cascade.IsUpgrading(rec.Unit, awaited) then
+        job.TierRunning = { Unit = rec.Unit, Bp = awaited, From = rec.Bp, Idle = 0 }
+        return false
+    end
+
+    local running = job.TierRunning
+    if not running then
+        return false
+    end
+    if running.Unit ~= rec.Unit or running.From ~= rec.Bp then
+        job.TierRunning = false
+        return false
+    end
+    if Cascade.IsUpgrading(rec.Unit, running.Bp) or Cascade.IsQueued(rec.Unit, running.Bp) then
+        running.Idle = 0
+        return false
+    end
+
+    running.Idle = running.Idle + 1
+    if running.Idle >= 2 then
+        return "cancelled"
+    end
+    return "wait"
+end
+
 function Cascade.ParentBp(blueprintId)
     if type(blueprintId) ~= "string" then
         return false
@@ -6176,7 +6484,7 @@ function Cascade.ChooseRung(structure, currentBp, requestedBp, tried)
     end
 
     local function untried(candidate)
-        return not (tried ~= nil and tried[candidate])
+        return not (tried and tried[candidate])
     end
 
     -- The engine is the oracle: the first rung it says yes to wins. This is how a
@@ -6250,9 +6558,10 @@ function Cascade.FactoryBusy(rec, upgradeBp)
             return true
         end
 
+        -- v63: Guard, Patrol and the like carry no blueprint - not production.
         local blueprintId = command.blueprintId or command.BlueprintId
-        if upgradeBp == nil or type(blueprintId) ~= "string"
-            or string.lower(blueprintId) ~= string.lower(upgradeBp)
+        if type(blueprintId) == "string"
+            and (upgradeBp == nil or string.lower(blueprintId) ~= string.lower(upgradeBp))
         then
             return true
         end
@@ -6680,6 +6989,20 @@ function Cascade.Process(domain, job, rec)
                 Approval.RestoreAssists(domain, job, job.Target)
             end
             FinishJob(domain, job, "restored to the asked-for building", false)
+            return true
+        end
+
+        -- v63: the player stopped the upgrade - leave the building as it is,
+        -- forget what the lost one was told to do, and never push it again.
+        local upgrade = rec and Cascade.UpgradeState(job, rec)
+        if upgrade == "wait" then
+            return false
+        elseif upgrade == "cancelled" then
+            Approval.ForgetQueue(job.Pos)
+            Approval.ForgetOrders(job.Pos)
+            Approval.ForgetAssists(job.Pos)
+            ScanMemory.DropPendingRebuild(domain, job.Pos)
+            FinishJob(domain, job, "upgrade cancelled by the player", true)
             return true
         end
 
@@ -7644,8 +7967,8 @@ ReadStructureSnapshot = function(unit, knownPosition)
     local idRead, entityId = pcall(function()
         return unit.EntityId
     end)
-    if idRead and type(entityId) == "number" then
-        snapshot.EntityId = entityId
+    if idRead then
+        snapshot.EntityId = tonumber(entityId) or false
     end
 
     local bpRead, blueprint = pcall(function()
@@ -7766,10 +8089,12 @@ function ScanMemory.CreateShieldJobs(domain, seen)
         return 0
     end
 
-    for _ in pairs(DomainJobs(domain)) do
-        return 0   -- real work first: shields wait while anything is broken
-    end
-
+    -- v64: the dome job is created even while other work exists. The old
+    -- "wait while anything is broken" gate starved a shield behind a long
+    -- repair or a pending upgrade that never closed (field report: a damaged
+    -- shield was never assisted). Real priority moved into the job cycle:
+    -- shield recharges sort after every real repair and only ever receive
+    -- engineers that no real job needs.
     local domes = {}
     for unit, rec in pairs(seen) do
         if not rec.BeingBuilt and Park.IsShield(unit) then
@@ -7793,19 +8118,25 @@ function ScanMemory.CreateShieldJobs(domain, seen)
     local created = 0
     for index = 1, table.getn(domes) do
         local entry = domes[index]
-        local dome = CreateJob(
-            domain,
-            "shield:" .. tostring(entry.Unit.EntityId or PositionKey(entry.Rec.Pos)),
-            "repair",
-            entry.Rec.Pos,
-            entry.Rec.Bp,
-            entry.Unit,
-            false
-        )
-        if dome then
-            dome.ShieldRecharge = true
-            JobsMetrics.ShieldRecharges = (JobsMetrics.ShieldRecharges or 0) + 1
-            created = created + 1
+        -- v64: the gate that used to keep this function out of a busy domain
+        -- also kept it out while its own job existed. Count a dome only when
+        -- the key is really new, or every scan would inflate the metric.
+        local key = "shield:" .. tostring(entry.Unit.EntityId or PositionKey(entry.Rec.Pos))
+        if DomainJobs(domain)[key] == nil then
+            local dome = CreateJob(
+                domain,
+                key,
+                "repair",
+                entry.Rec.Pos,
+                entry.Rec.Bp,
+                entry.Unit,
+                false
+            )
+            if dome then
+                dome.ShieldRecharge = true
+                JobsMetrics.ShieldRecharges = (JobsMetrics.ShieldRecharges or 0) + 1
+                created = created + 1
+            end
         end
     end
 
@@ -8004,6 +8335,9 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
             -- goes too.
             local forgotCell = ScanMemory.ForgetCell(domain, pKey)
             JobsMetrics.OwnerDemolitions = JobsMetrics.OwnerDemolitions + 1
+            if closedJobs == 0 and rec.IsFactory then
+                Approval.BridgeNotify("cancelled", domain, position)
+            end
             if demolitionReason == "owner reclaim" then
                 JobsMetrics.OwnerDemolitionsReclaim = JobsMetrics.OwnerDemolitionsReclaim + 1
             else
@@ -8334,8 +8668,20 @@ local function BuildJobsSnapshot()
                 Pos = { job.Pos[1], job.Pos[2], job.Pos[3] },
             })
         end
+        -- v64: workers that are not on the roster - temporary helpers.
+        local helpers, counted = 0, {}
+        for _, job in pairs(DomainJobs(domain)) do
+            for unit in pairs(job.Workers) do
+                if not counted[unit] and not domain.Members[unit] then
+                    counted[unit] = true
+                    helpers = helpers + 1
+                end
+            end
+        end
+
         snapshot.Domains[tostring(id)] = {
             Id = id,
+            Helpers = helpers,
             JobWorkers = domain.JobWorkersCount,
             JobWorkerCap = GetDomainWorkerOfferCap(domain),
             UnrebuiltStructures = CountUnrebuiltStructures(domain),
@@ -8373,6 +8719,7 @@ local function ProcessDomainJobsCycle(domain)
     -- Owner reclaims are detected from the reclaimer side before the snapshot is
     -- taken, so a structure that dies between two scans is already marked.
     Approval.ScanOwnerReclaims(domain.Owner)
+    ScanMemory.CloseReclaimedRepairs(domain)
 
     local structures = CollectOwnerStructures(domain.Owner)
     local candidates = CollectDomainStructureCandidates(domain, structures)
@@ -8415,6 +8762,11 @@ local function ProcessDomainJobsCycle(domain)
         end
     end
     local function jobLess(a, b)
+        -- v64: shield recharges are free-time work: they sort after every real
+        -- repair, so a dome never takes the last engineer from real damage.
+        if (a.ShieldRecharge == true) ~= (b.ShieldRecharge == true) then
+            return b.ShieldRecharge == true
+        end
         if a.Pos[1] ~= b.Pos[1] then
             return a.Pos[1] < b.Pos[1]
         end
@@ -8495,7 +8847,7 @@ end
 -- The per-pass plan shared by every slice of one scan pass.
 local function BeginRosterCycle()
     JobsTickCounter = JobsTickCounter + 1
-    Approval.EnsureSelfDestructObserver()
+    Approval.Bridge()
     Approval.Prune()
     Approval.PrunePositions()
     Approval.PruneCancelled()
@@ -8516,6 +8868,8 @@ function RosterTickSlice(sliceIndex)
         RosterCycle.Memo = NewMemo()
         Moves.Prune()
     end
+
+    Cascade.WatchUpgrades()
 
     -- The pass memo is owned by the cycle, so blueprints, categories, engineer
     -- lists and the structure snapshot are read once for the whole pass.
@@ -8561,7 +8915,7 @@ function JobsTick()
     -- by one-shot callers such as Create).
     local opened = MemoOpen()
     JobsTickCounter = JobsTickCounter + 1
-    Approval.EnsureSelfDestructObserver()
+    Approval.Bridge()
     Approval.Prune()
     Approval.PrunePositions()
     Approval.PruneCancelled()
@@ -8706,6 +9060,7 @@ function ReleaseDomainJobs(domain)
         domain.Jobs[key] = nil
         if job.Kind == "rebuild" then
             ForgetModBuild(job.Pos)
+            Approval.BridgeClose(domain, job, "released")
         end
     end
     domain.JobWorkersCount = 0
@@ -8733,6 +9088,21 @@ function ScanMemory.NoteCrossDomainSkip(domain, rec, position, claimedBy)
         domain.Id,
         claimedBy
     ))
+end
+
+function ScanMemory.CloseReclaimedRepairs(domain)
+    local doomed = {}
+    for _, job in pairs(DomainJobs(domain)) do
+        if job.Kind == "repair" and job.Target and Approval.IsOwnerReclaiming(job.Target) then
+            table.insert(doomed, job)
+        end
+    end
+    table.sort(doomed, function(a, b)
+        return a.Key < b.Key
+    end)
+    for index = 1, table.getn(doomed) do
+        FinishJob(domain, doomed[index], "owner is reclaiming it", true)
+    end
 end
 
 function ScanMemory.CloseRebuildAt(domain, key)

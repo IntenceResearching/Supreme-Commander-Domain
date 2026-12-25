@@ -143,6 +143,21 @@ class FactoryVariantTests(unittest.TestCase):
             assert(JobCount(1) == 0, "jobs: " .. tostring(JobCount(1)))
         """)
 
+    def test_an_interim_building_lost_while_climbing_is_rebuilt_and_upgraded(self):
+        lua = self.runtime()
+        lua.execute(r"""
+            local engineer = Lose("uab0302", { uab0102 = true })
+            Stand("uab0102", engineer, { uab0202 = true })
+            Run(3)
+            assert(Ordered() == "uab0202", Ordered())
+            ArmyBrains[1].Structures[1].Dead = true      -- the enemy kills the T1
+            ArmyBrains[1].Structures = {}
+            Run(3)
+            Stand("uab0102", engineer, { uab0202 = true })
+            Run(3)
+            assert(Ordered() == "uab0202,uab0202", Ordered())
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()

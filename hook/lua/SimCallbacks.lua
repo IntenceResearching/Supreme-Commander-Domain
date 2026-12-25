@@ -66,11 +66,22 @@ do
             end)
         end
 
-        -- E5: a completed Ctrl+K must never be rebuilt. v54: the wrapper is
-        -- installed by the Sim module itself (MarkOwnerSelfDestruct /
-        -- Approval.EnsureSelfDestructObserver) and re-asserted on every scan pass,
-        -- because this chunk cannot reach FAF's local DoCallback and another mod
-        -- hooking the same file can replace whatever we put on the table here.
+        -- E5: what the player destroys on purpose is never rebuilt. FAF keeps
+        -- `Callbacks` local to this file, so the wrapper can only live here.
+        -- It sees both the five second countdown and the instant kill
+        -- (data.noDelay), which leaves no other trace on the unit.
+        local previousSelfDestruct = Callbacks.ToggleSelfDestruct
+        if previousSelfDestruct then
+            Callbacks.ToggleSelfDestruct = function(data, units)
+                GuardedRun("self-destruct intent", function()
+                    prototype.MarkOwnerSelfDestruct(units, data and data.noDelay)
+                end)
+                return previousSelfDestruct(data, units)
+            end
+            LOG("Supreme Commander Domain E5: self-destruct observer installed")
+        else
+            WARN("Supreme Commander Domain E5: FAF has no ToggleSelfDestruct callback")
+        end
 
         -- v30: the desync fingerprint lives in its own passive mod
         -- (`desync-probe/`), so this gameplay mod no longer writes diagnostic
