@@ -225,6 +225,22 @@ local PanelJobsLine = false
 local PanelRows = {}
 local PanelActions = {}
 local PanelCollapsed = false
+-- v67: the close button walks three states: expanded (list + buttons), folded
+-- (buttons only, PanelCollapsed) and title only (PanelTitleOnly, which is also
+-- PanelCollapsed, so every list/summary guard keeps working unchanged).
+local PanelTitleOnly = false
+-- v68: engineer reach for the player's own domains: 1 small, 2 medium, 3 large,
+-- 4 whole map (no limit). The sim keeps the same level per player; this value is
+-- what the button shows and what the outline draws. Margins are in domain sizes.
+-- One table for the whole feature: Lua 5.0 allows 200 locals per chunk, and the
+-- panel is close to that limit.
+local ReachUI = {
+    Level = 4,
+    Ranges = { [1] = 1, [2] = 2, [3] = 4, [4] = false },
+    LevelKeys = { [1] = "reachSmall", [2] = "reachMedium", [3] = "reachLarge", [4] = "reachAll" },
+    Draw = false,
+    Button = false,
+}
 local PanelExpandedHeight = false
 -- v35: the list scrolls, so a base with fifteen or thirty domains is a list the
 -- player can read instead of a wall of "+N below" with no way to reach the rest.
@@ -286,7 +302,7 @@ local PanelLayout = {
     ButtonGap = 6,
     ButtonFontSize = 11,    -- label size; shrinks down to ButtonMinFontSize
     ButtonMinFontSize = 8,
-    ButtonCount = 5,        -- draw, appoint, delete, view, activity
+    ButtonCount = 6,        -- draw, appoint, delete, view, activity, reach
     Padding = 8,            -- inner margin of the panel on every side
     ListGap = 10,           -- gap between the button column and the list
     ListMinWidth = 300,     -- the list never gets narrower than this
@@ -294,6 +310,7 @@ local PanelLayout = {
     -- v61: console-style scrollbar on the right edge of the list.
     ScrollbarWidth = 3,
     ScrollbarMinHeight = 12,
+    TitleOnlyWidth = 180,   -- v67: title-only state, see PanelWindowChrome below
 }
 -- The chrome is not ours: it comes from FA's own window class
 -- (lua/maui/window.lua). The title group is 30 px tall from the window top, the
@@ -327,6 +344,11 @@ local PanelCollapsedHeight = PanelWindowChrome + PanelLayout.Padding * 2
     + (PanelLayout.ButtonCount - 1) * PanelLayout.ButtonGap
 local PanelMinimumHeight = PanelCollapsedHeight
 local PanelMinimumWidth = PanelCollapsedWidth + PanelLayout.ListGap + PanelLayout.ListMinWidth
+
+-- v67 title only: the window is just its title bar (name, pin, close). The
+-- height is the chrome alone; the width fits the name with the pin and close
+-- buttons beside it. The width is an estimate of the stock title bar, so it is
+-- one constant to tune if the frame ever draws the title wider.
 
 -- v21 view modes: which domains are drawn in the world at all. v28 adds the
 -- two "own" modes, so one button now walks five states in this order:
@@ -742,6 +764,18 @@ function StaffLabels.Update(label, visual, state)
     label.Group.Top:Set(view.Top() + point.y + LayoutHelpers.ScaleNumber(StaffLabels.Offset))
 end
 
+--- v68: the reach outline lives in visual.Reach and follows the zone's lifecycle.
+function ReachUI.Clear(visual)
+    for _, shape in pairs(visual.Reach or {}) do
+        if shape then
+            pcall(function()
+                shape:Destroy()
+            end)
+        end
+    end
+    visual.Reach = {}
+end
+
 local function DestroyVisual(id)
     local visual = Visuals[id]
     if not visual then
@@ -755,6 +789,7 @@ local function DestroyVisual(id)
             end)
         end
     end
+    ReachUI.Clear(visual)
 
     for _, comet in pairs(visual.Comets or {}) do
         if comet and comet.shape then
@@ -886,6 +921,9 @@ local function SetVisualHidden(visual, hidden)
 
     visual.Hidden = hidden
     for _, shape in pairs(visual.Shapes) do
+        SetControlHidden(shape, hidden)
+    end
+    for _, shape in pairs(visual.Reach or {}) do
         SetControlHidden(shape, hidden)
     end
     for _, shape in pairs(visual.Brackets or {}) do
@@ -1203,6 +1241,7 @@ local function CreateVisual(domain)
         Shapes = {},        -- thin perimeter lines
         Brackets = {},      -- thick corner brackets and edge ticks
         Comets = {},        -- v64: bright bands that sweep the perimeter of a hot zone
+        Reach = {},         -- v68: engineer-reach outline of the player's own zones
         Marker = false,
         Labels = {},
         StaffTarget = IsFiniteNumber(domain.StaffTarget) and domain.StaffTarget or 3,
@@ -1261,6 +1300,11 @@ local function CreateVisual(domain)
                 WARN("Supreme Commander Domain E2: could not create staff label: " .. tostring(label))
             end
         end
+    end
+
+    -- v68: engineer reach outline (own zones only, when a limit is set).
+    if ReachUI.Draw then
+        pcall(ReachUI.Draw, visual)
     end
 
     -- v64: the Assist sign means "this zone is hot"; a cold one has none.
@@ -1907,6 +1951,49 @@ local function IsOwnArmyDomain(owner)
     return owner == focusArmy
 end
 
+--- v68: the reach box of a polygon: its bounding box grown by k * S on every
+--- side, S being the longer side of the box (the same rule as the sim's Reach).
+function ReachUI.Box(polygon, k)
+    local minX, maxX, minZ, maxZ = nil, nil, nil, nil
+    for index = 1, table.getn(polygon) do
+        local point = polygon[index]
+        if minX == nil or point[1] < minX then minX = point[1] end
+        if maxX == nil or point[1] > maxX then maxX = point[1] end
+        if minZ == nil or point[3] < minZ then minZ = point[3] end
+        if maxZ == nil or point[3] > maxZ then maxZ = point[3] end
+    end
+    local margin = k * math.max(maxX - minX, maxZ - minZ)
+    local y = polygon[1][2]
+    return {
+        { minX - margin, y, minZ - margin },
+        { maxX + margin, y, minZ - margin },
+        { maxX + margin, y, maxZ + margin },
+        { minX - margin, y, maxZ + margin },
+    }
+end
+
+--- Redraws the reach outline of one zone: nothing for other players' zones or
+--- when the reach is the whole map.
+ReachUI.Draw = function(visual)
+    ReachUI.Clear(visual)
+    local k = ReachUI.Ranges[ReachUI.Level]
+    if not k or type(visual.Polygon) ~= "table" or not IsOwnArmyDomain(visual.Owner) then
+        return
+    end
+
+    local box = ReachUI.Box(visual.Polygon, k)
+    for viewName, view in pairs(WorldViewManager.GetWorldViews()) do
+        if view and viewName ~= "MiniMap" then
+            pcall(function()
+                DrawPolygonLines(view, box, visual.Colors.Outline, Thickness.Cold.Outline, visual.Reach)
+            end)
+        end
+    end
+    for _, shape in pairs(visual.Reach) do
+        SetControlHidden(shape, visual.Hidden)
+    end
+end
+
 -- Re-reads the controlled army. Returns true when it changed, so the caller can
 -- re-apply the overlay: a campaign cheat that puts the player on a bot's side
 -- must immediately hide the domains that are hostile to that side.
@@ -2295,14 +2382,38 @@ local function ApplyCollapsedState()
         Tooltip.Hide()
     end
 
+    -- v67: the action buttons go with the title-only state; in the other two
+    -- states they are shown as before.
+    for _, button in ipairs({ DrawButton, StaffButton, DeleteButton, ViewButton, ActivityButton, ReachUI.Button }) do
+        if button then
+            pcall(function()
+                if PanelTitleOnly then
+                    button:Hide()
+                else
+                    button:Show()
+                end
+            end)
+        end
+    end
+
     local expandedHeight = PanelExpandedHeight or (PanelDefaultBottom - PanelDefaultTop)
     local width = PanelExpandedWidth or PanelMinimumWidth
-    if PanelCollapsed then
+    local height = expandedHeight
+    local minWidth, minHeight = PanelCollapsedWidth, PanelCollapsedHeight
+    if PanelTitleOnly then
+        width = PanelLayout.TitleOnlyWidth
+        height = PanelWindowChrome
+        minWidth, minHeight = PanelLayout.TitleOnlyWidth, PanelWindowChrome
+    elseif PanelCollapsed then
         width = PanelCollapsedWidth
-        Panel.Bottom:Set(Panel.Top() + PanelCollapsedHeight)
-    else
-        Panel.Bottom:Set(Panel.Top() + expandedHeight)
+        height = PanelCollapsedHeight
     end
+    pcall(function()
+        if type(Panel.SetMinimumResize) == "function" then
+            Panel:SetMinimumResize(minWidth, minHeight)
+        end
+    end)
+    Panel.Bottom:Set(Panel.Top() + height)
 
     -- The width follows the state, so a folded panel does not sit on the map as
     -- an empty box the width of the list.
@@ -2319,6 +2430,7 @@ local function TogglePanelCollapsed()
         return
     end
 
+    -- v67: expanded -> folded (buttons) -> title only -> expanded.
     if not PanelCollapsed then
         PanelExpandedHeight = math.max(Panel.Height(), PanelMinimumHeight)
         local widthOk, width = pcall(function()
@@ -2330,7 +2442,11 @@ local function TogglePanelCollapsed()
             PanelExpandedWidth = PanelMinimumWidth
         end
         PanelCollapsed = true
+        PanelTitleOnly = false
+    elseif not PanelTitleOnly then
+        PanelTitleOnly = true
     else
+        PanelTitleOnly = false
         PanelCollapsed = false
     end
 
@@ -2568,6 +2684,11 @@ local function RefreshButtons()
         SetButtonLabel(ActivityButton, LocaleText("activity"))
     end
 
+    if ReachUI.Button then
+        local levelKey = ReachUI.LevelKeys[ReachUI.Level] or "reachAll"
+        SetButtonLabel(ReachUI.Button, string.format(LocaleText("reach"), LocaleText(levelKey)))
+    end
+
     if ViewButton then
         local modeKey = ViewModeLabels[ViewMode] or "viewAll"
         SetButtonLabel(ViewButton, string.format(LocaleText("view"), LocaleText(modeKey)))
@@ -2576,6 +2697,29 @@ local function RefreshButtons()
     -- One place for the "on" faces: every mode change, view cycle, language
     -- switch and finished drag already calls this.
     RefreshModeButtons()
+end
+
+--- v68: the Reach button walks small -> medium -> large -> whole map and tells
+--- the sim, which keeps the limit for this player only.
+function ReachUI.Cycle()
+    local level = math.mod(ReachUI.Level, 4) + 1
+    ReachUI.Level = level
+    for _, visual in pairs(Visuals) do
+        if ReachUI.Draw then
+            pcall(ReachUI.Draw, visual)
+        end
+    end
+    RefreshButtons()
+
+    local ok, errorMessage = pcall(function()
+        SimCallback({
+            Func = "FafBaseDomainsE2Reach",
+            Args = { Level = level },
+        })
+    end)
+    if not ok then
+        WARN("Supreme Commander Domain E2: could not send the engineer reach: " .. tostring(errorMessage))
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -3344,6 +3488,7 @@ local function CreatePanelWindow(parent)
     -- and the buttons are what the panel is for. The close button still folds it
     -- back to the column, so a player who wants the map clear is one click away.
     PanelCollapsed = false
+    PanelTitleOnly = false
 
     Panel.OnClose = function(self)
         -- The stock close button used to be able to raise straight into the
@@ -3494,6 +3639,10 @@ local function CreatePanelButtons(client)
     -- remembers what was destroyed; a hot one hires and rebuilds as before.
     ActivityButton = CreatePanelButton(client, "activity", "tipActivity", 5, function()
         ToggleActivityMode()
+    end)
+    -- v68: how far from its zones engineers may be taken (small .. whole map).
+    ReachUI.Button = CreatePanelButton(client, "reach", "tipReach", 6, function()
+        ReachUI.Cycle()
     end)
 end
 
@@ -3691,6 +3840,7 @@ function OnUIDestroyed()
     -- window disposes of them; the references only have to be released.
     ResetPanelState()
     PanelCollapsed = false
+    PanelTitleOnly = false
     PanelExpandedHeight = false
     DomainState = {}
     JobsSummaryArgs = false

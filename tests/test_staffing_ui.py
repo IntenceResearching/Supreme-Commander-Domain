@@ -471,7 +471,7 @@ class StaffingUiTests(unittest.TestCase):
             -- v45: one vertical column of five buttons (draw, appoint engineers,
             -- delete, view, cold/hot) and the list to their right. The language
             -- button is gone: the panel speaks the language of the game.
-            assert(table.getn(Buttons) == 5)
+            assert(table.getn(Buttons) == 6)
             assert(Buttons[1].label.text == "Create Domain")
             assert(Buttons[2].label.text == "Appoint Engineers")
             assert(Buttons[3].label.text == "Delete")
@@ -524,7 +524,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(window.Pinned == true)
             -- Folded, the panel is exactly the button column: five buttons.
             assert(window.minimumResize[1] == 176)
-            assert(window.minimumResize[2] == 210)
+            assert(window.minimumResize[2] == 242)
             assert(Buttons[1].width == 150 and Buttons[1].height == 26)
             -- Vertical column: one x for all five, and one row each.
             for index = 1, 5 do
@@ -612,7 +612,7 @@ class StaffingUiTests(unittest.TestCase):
                 { uid = "supreme_commander_domain_20", location = "/mock-mod" },
             }
             prototype.CreateButtons({})
-            assert(table.getn(Buttons) == 5)
+            assert(table.getn(Buttons) == 6)
 
             local function face(index)
                 return tostring(Buttons[index].texture)
@@ -1417,10 +1417,13 @@ class StaffingUiTests(unittest.TestCase):
             assert(rowsGroup.hidden == false)
             assert(window.Bottom.Get() == top + 340)
             -- Folded the panel is the five-button column plus the window chrome,
-            -- 210 px tall (v59: the Activity button used to hang past the frame).
+            -- 242 px tall with the sixth (reach) button (v59: the Activity button used to hang past the frame).
             window.OnClose()
             assert(rowsGroup.hidden == true)
-            assert(window.Bottom.Get() == top + 210)
+            assert(window.Bottom.Get() == top + 242)
+            -- v67: the next click is the title-only state, the one after expands.
+            window.OnClose()
+            assert(window.Bottom.Get() == top + 40)
             window.OnClose()
             assert(rowsGroup.hidden == false)
             assert(window.Bottom.Get() == top + 340)
@@ -1831,10 +1834,125 @@ class StaffingUiTests(unittest.TestCase):
             assert(Texts[2].visible == false, "the jobs line is hidden while folded")
             assert(Groups[3].hidden == true)
 
+            prototype.TogglePanelCollapsed()   -- title only (v67)
+            assert(window.Width() == 180, "title-only width, got " .. tostring(window.Width()))
+            assert(Groups[3].hidden == true)
+
             prototype.TogglePanelCollapsed()   -- unfold again
             assert(window.Width() >= 486, "the list gets its column back")
             assert(Texts[1].visible == true and Texts[2].visible == true)
             assert(Groups[3].hidden == false)
+        """)
+
+    def test_close_button_cycles_full_buttons_title_only(self):
+        """v67: the close button walks three states. Full (list + buttons),
+        folded (buttons only, the v45-v66 fold), title only (the window is just
+        its title bar, so the name, pin and close stay and everything else goes).
+        A fourth click brings the full panel back at its own size.
+        """
+        lua = self.runtime("CreateButtons = CreateButtons, TogglePanelCollapsed = TogglePanelCollapsed")
+        lua.execute(r"""
+            prototype.CreateButtons({})
+            local window = Windows[1]
+            local top = window.Top()
+            local rowsGroup = Groups[3]
+
+            -- 1. full
+            assert(window.Bottom.Get() == top + 340, "full height")
+            assert(window.Width() == 600, "full width")
+            assert(rowsGroup.hidden == false)
+            for index = 1, table.getn(Buttons) do
+                assert(Buttons[index].visible == true, "full: buttons shown")
+            end
+
+            -- 2. folded: buttons only, the same as before v67
+            window.OnClose()
+            assert(window.Bottom.Get() == top + 242, "folded height")
+            assert(window.Width() == 176, "folded width")
+            assert(rowsGroup.hidden == true)
+            for index = 1, table.getn(Buttons) do
+                assert(Buttons[index].visible == true, "folded: buttons still shown")
+            end
+
+            -- 3. title only: name, pin and close; no list, no summary, no buttons
+            window.OnClose()
+            assert(window.Bottom.Get() == top + 40, "title-only height, got "
+                .. tostring(window.Bottom.Get() - top))
+            assert(window.Width() == 180, "title-only width, got " .. tostring(window.Width()))
+            assert(rowsGroup.hidden == true)
+            assert(Texts[1].visible == false and Texts[2].visible == false)
+            for index = 1, table.getn(Buttons) do
+                assert(Buttons[index].visible == false, "title only: buttons hidden")
+            end
+
+            -- 4. back to full, at the size it was before
+            window.OnClose()
+            assert(window.Bottom.Get() == top + 340, "full height restored")
+            assert(window.Width() == 600, "full width restored")
+            assert(rowsGroup.hidden == false)
+            for index = 1, table.getn(Buttons) do
+                assert(Buttons[index].visible == true, "full again: buttons shown")
+            end
+        """)
+
+    def test_reach_button_cycles_four_levels_tells_the_sim_and_outlines_own_zones(self):
+        """v68: the sixth button walks small -> medium -> large -> whole map. Each
+        press sends the level to the sim, and a limited level draws a reach outline
+        around the player's own zones only (never another player's). The outline is
+        the zone's box grown by k * S, S being the longer side of the box.
+        """
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, ReachUI = ReachUI"
+        )
+        lua.execute(r"""
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            prototype.CreateButtons({})
+            local reach = Buttons[6]
+            assert(reach.label.text == "Reach: whole map", "start label: " .. reach.label.text)
+
+            local polygonA = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
+            local polygonB = { {40,0,40}, {50,0,40}, {50,0,50}, {40,0,50} }
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Active = true, Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 0 } },
+                { Action = "upsert", Domain = { Active = true, Id = 2, Owner = 2, Polygon = polygonB, StaffCount = 0 } },
+            })
+
+            local function live()
+                local count = 0
+                for _, shape in ipairs(Shapes) do
+                    if not shape.destroyed then count = count + 1 end
+                end
+                return count
+            end
+            local base = live()
+
+            -- The box math: S = 10 for polygonA, so k = 1 grows it by 10 per side.
+            local box = prototype.ReachUI.Box(polygonA, 1)
+            assert(box[1][1] == 0 and box[1][3] == 0, "box corner min")
+            assert(box[3][1] == 30 and box[3][3] == 30, "box corner max")
+
+            callbackCalls = {}
+            reach.OnClick()
+            assert(reach.label.text == "Reach: small (1x)", "small label: " .. reach.label.text)
+            local sent = callbackCalls[table.getn(callbackCalls)].Data
+            assert(sent.Func == "FafBaseDomainsE2Reach" and sent.Args.Level == 1, "level 1 sent")
+            assert(live() == base + 4, "small outline: 4 edges of the own zone only, got " .. live() - base)
+
+            reach.OnClick()
+            assert(live() == base + 4, "medium replaces the outline, does not stack")
+            assert(callbackCalls[table.getn(callbackCalls)].Data.Args.Level == 2)
+            reach.OnClick()
+            assert(live() == base + 4, "large replaces the outline")
+            assert(callbackCalls[table.getn(callbackCalls)].Data.Args.Level == 3)
+
+            reach.OnClick()
+            assert(reach.label.text == "Reach: whole map", "back to whole map")
+            assert(callbackCalls[table.getn(callbackCalls)].Data.Args.Level == 4)
+            assert(live() == base, "whole map draws no outline")
+
+            -- The enemy zone (owner 2) never gets an outline, even at a limit.
+            reach.OnClick()
+            assert(live() == base + 4, "still only the own zone is outlined")
         """)
 
     def test_folded_panel_keeps_every_button_inside_the_client_area(self):
@@ -1858,7 +1976,7 @@ class StaffingUiTests(unittest.TestCase):
 
             local client = window.ClientGroup
             local neededWidth = PADDING + BUTTON_WIDTH + PADDING
-            local neededHeight = PADDING + 5 * BUTTON_HEIGHT + 4 * BUTTON_GAP + PADDING
+            local neededHeight = PADDING + 6 * BUTTON_HEIGHT + 5 * BUTTON_GAP + PADDING
             -- Width is exact: the column and the two paddings, nothing left over.
             assert(client.Width() == neededWidth,
                 "folded client width, got " .. tostring(client.Width()))
@@ -1870,7 +1988,7 @@ class StaffingUiTests(unittest.TestCase):
                 "the folded panel wastes height: " .. tostring(client.Height())
                     .. " vs " .. tostring(neededHeight))
 
-            assert(table.getn(Buttons) == 5, "five buttons")
+            assert(table.getn(Buttons) == 6, "six buttons")
             for index = 1, table.getn(Buttons) do
                 local button = Buttons[index]
                 assert(button.x == PADDING, "button " .. index .. " keeps the left margin")
@@ -2127,7 +2245,7 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
 
             -- English defaults, and a full panel rather than one bare button.
-            assert(table.getn(Buttons) == 5, "buttons, got " .. tostring(table.getn(Buttons)))
+            assert(table.getn(Buttons) == 6, "buttons, got " .. tostring(table.getn(Buttons)))
             assert(Buttons[1].label.text == "Create Domain")
             assert(Buttons[4].label.text == "View: all")
             assert(Buttons[5].label.text == "Change Activity")
@@ -2146,7 +2264,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(Windows[1].Width() == 176, "folded width, got " .. tostring(Windows[1].Width()))
             -- v59: folded height carries the window chrome, so the last button
             -- (Activity) sits inside the frame instead of hanging past it.
-            assert(Windows[1].Height() == 210, "folded height, got " .. tostring(Windows[1].Height()))
+            assert(Windows[1].Height() == 242, "folded height, got " .. tostring(Windows[1].Height()))
 
             -- And the reason is in the log, once.
             local warned = 0
@@ -2183,7 +2301,7 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
 
             -- The headers are missing, the buttons and the collapse still work.
-            assert(table.getn(Buttons) == 5, "buttons, got " .. tostring(table.getn(Buttons)))
+            assert(table.getn(Buttons) == 6, "buttons, got " .. tostring(table.getn(Buttons)))
             assert(Buttons[2].label.text == "Appoint Engineers")
             assert(Windows[1].Width() == 600, "width, got " .. tostring(Windows[1].Width()))
             assert(Windows[1].Height() == 340, "height, got " .. tostring(Windows[1].Height()))
