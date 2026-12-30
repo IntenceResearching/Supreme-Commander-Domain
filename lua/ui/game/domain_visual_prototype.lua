@@ -756,6 +756,18 @@ local function DestroyVisual(id)
         end
     end
 
+    -- v67: the corner brackets and edge ticks are created as separate world
+    -- controls, not part of visual.Shapes. Leaving them behind on every upsert
+    -- leaked line shapes (and their lazyvar bindings) into the UI for the rest
+    -- of the match.
+    for _, bracket in pairs(visual.Brackets or {}) do
+        if bracket then
+            pcall(function()
+                bracket:Destroy()
+            end)
+        end
+    end
+
     for _, comet in pairs(visual.Comets or {}) do
         if comet and comet.shape then
             pcall(function()
@@ -2674,6 +2686,22 @@ end
 -- Decoration pulse: a bright band travels along the boundary of a hot zone,
 -- from every edge midpoint to both corners at once (v64). Throttled to every
 -- other frame, and skipped entirely while nothing is drawn.
+-- v67: one shared, argument-only updater for the pulse bands. Previously
+-- AnimateVisuals allocated a fresh closure for every band on every frame
+-- (8 bands per hot domain x 30 updates/s), churning the UI's Lua heap over
+-- a long match. Lives in its own namespace (never inside Visuals, which is
+-- iterated as domain id -> visual) and grouped in a table because this chunk
+-- is near Lua 5.0's 200-local ceiling.
+local Pulse = {}
+
+function Pulse.UpdateComet(comet, polygon, lo, hi, color)
+    local A = polygon[comet.a]
+    local B = polygon[comet.b]
+    comet.shape.Position1 = PointAlong(A, B, lo)
+    comet.shape.Position2 = PointAlong(A, B, hi)
+    comet.shape.Color = color
+end
+
 local function AnimateVisuals(delta)
     if not IsFiniteNumber(delta) or delta <= 0 then
         delta = 0.016
@@ -2739,11 +2767,7 @@ local function AnimateVisuals(delta)
                         local tail = head - comet.dir * bandLength
                         local lo = math.min(tail, head)
                         local hi = math.max(tail, head)
-                        local ok, err = pcall(function()
-                            comet.shape.Position1 = PointAlong(A, B, lo)
-                            comet.shape.Position2 = PointAlong(A, B, hi)
-                            comet.shape.Color = color
-                        end)
+                        local ok, err = pcall(Pulse.UpdateComet, comet, visual.Polygon, lo, hi, color)
                         if not ok and not visual.PulseWarned then
                             visual.PulseWarned = true
                             WARN("Supreme Commander Domain E2: pulse update failed: " .. tostring(err))

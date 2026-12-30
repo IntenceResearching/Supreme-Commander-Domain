@@ -87,6 +87,39 @@ local Cascade = {
     FruitlessOrderCap = 24,
     FruitlessBackoffScans = 120,   -- ~ten minutes at the 5 s scan cadence
 }
+
+-- v67: shared, argument-only engine readers. A scan snapshots every structure
+-- of every domain every 5 s; wrapping each raw engine read in
+-- `pcall(function() return unit:GetHealth() end)` allocated a fresh closure
+-- and upvalue per structure per pass (over 10 closures x 1000 structures x
+-- 1440 passes in a two-hour match), churning FA's 32-bit Lua heap until a
+-- routine allocation failed with "out of memory". Passing a shared function
+-- and its arguments to pcall gives the exact same strict-globals safety with
+-- no per-read allocation. Grouped in a table because the chunk is close to
+-- Lua 5.0's 200-local ceiling.
+Cascade.Read = {
+    EntityId = function(unit) return unit.EntityId end,
+    Position = function(unit) return unit:GetPosition() end,
+    UnitBlueprint = function(unit) return unit:GetBlueprint() end,
+    UnitBlueprintField = function(unit) return unit.Blueprint end,
+    Health = function(unit) return unit:GetHealth(), unit:GetMaxHealth() end,
+    BeingBuilt = function(unit) return unit:IsBeingBuilt() end,
+    WorkProgress = function(unit) return unit:GetWorkProgress() end,
+    Builder = function(unit) return unit.originalBuilder or unit.InitialBuilder or false end,
+    CommandQueue = function(unit) return unit:GetCommandQueue() end,
+    RallyPoint = function(unit) return unit:GetRallyPoint() end,
+    GameTimeSeconds = function() return GetGameTimeSeconds() end,
+    UnitLiveness = function(unit, owner)
+        return IsEntity(unit) and not unit.Dead and (owner == nil or unit.Army == owner)
+    end,
+    BlueprintById = function(blueprintId)
+        if type(__blueprints) ~= "table" then
+            return false
+        end
+        return __blueprints[blueprintId] or __blueprints[string.lower(blueprintId)] or false
+    end,
+}
+
 local RebuildDroughtThresholdScans = 12   -- 12 scans (60s = 1 min) without a completed rebuild starts +1/5s cap ramp
 local MaxDynamicJobWorkerCap = 128        -- safety ceiling for dynamic 1:1 destroyed-building offer scaling
 local AbandonedBuildWaitScans = 3         -- 3 scans (15s) of zero progress after initial builder died before takeover
@@ -582,9 +615,7 @@ function Moves.IsTracked(command, record)
 end
 
 function Moves.ReadQueue(unit)
-    local ok, queue = pcall(function()
-        return unit:GetCommandQueue()
-    end)
+    local ok, queue = pcall(Cascade.Read.CommandQueue, unit)
     if not ok or type(queue) ~= "table" then
         return false
     end
@@ -719,9 +750,25 @@ local RosterWatch = {
     MissLimit = 6,          -- about three seconds of a dead simulation
     Teardown = false,       -- the scan thread bowed out for good
     TickFallbackOff = false,-- a plain read of GameTick already proved unavailable
+    -- v67: FA's 32-bit Lua heap tops out near 1.5 GB. When the engine reports
+    -- "out of memory" the mod must stop allocating pass memos and scan threads
+    -- immediately; retrying every 5 s only adds failed allocations on top of
+    -- the exhausted heap and hastens the process-wide ACCESS_VIOLATION.
+    OomPaused = false,
+    OomPauseUntil = false,
+    OomPauseClock = false,  -- "tick" or "seconds", matching OomPauseUntil
+    OomCooldownTicks = 600, -- ~60 s before a user action may re-arm the scan
+    OomCooldownSeconds = 60,
 }
 
 local ReportScanError = false     -- defined with JobsMetrics; forward declared
+
+--- Matches the engine's Lua allocation failure without allocating a lowercased
+--- copy of the message (under OOM even a short temporary string can fail).
+RosterWatch.IsOom = function(err)
+    return type(err) == "string"
+        and string.find(err, "out of memory", 1, true) ~= nil
+end
 
 --- Reads a global without going through the strict-globals metatable.
 --- game_28259025 (v32) ended with 111 "access to nonexistent global variable
@@ -796,9 +843,7 @@ local function PruneStaleMembersFor(domain)
     local changed = false
 
     for unit in pairs(domain.Members) do
-        local ok, valid = pcall(function()
-            return IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
-        end)
+        local ok, valid = pcall(Cascade.Read.UnitLiveness, unit, domain.Owner)
         if not ok or not valid then
             domain.Members[unit] = nil
             domain.ExplicitMembers[unit] = nil
@@ -807,6 +852,27 @@ local function PruneStaleMembersFor(domain)
                 EngineerDomainByUnit[unit] = nil
             end
             changed = true
+        end
+    end
+
+    -- v67: AutoExcluded holds engineers that are deliberately NOT in Members
+    -- (a released auto-recruit or one moved to another domain). A dead one was
+    -- never visited by the loop above and stayed in the table for the whole
+    -- match, keeping its unit table - and FAF's per-unit callback table - alive.
+    -- EngineerDomainByUnit is pruned by the same liveness rule so no dead unit
+    -- can linger as a domain reservation either.
+    for unit in pairs(domain.AutoExcluded or {}) do
+        local ok, valid = pcall(Cascade.Read.UnitLiveness, unit, domain.Owner)
+        if not ok or not valid then
+            domain.AutoExcluded[unit] = nil
+        end
+    end
+    for unit, domainId in pairs(EngineerDomainByUnit) do
+        if domainId == domain.Id then
+            local ok, valid = pcall(Cascade.Read.UnitLiveness, unit)
+            if not ok or not valid then
+                EngineerDomainByUnit[unit] = nil
+            end
         end
     end
 
@@ -830,10 +896,12 @@ if RosterSliceTicks < 1 then
 end
 
 local function MonitorRoster()
-    while RosterMonitorActive do
+    while RosterMonitorActive and not RosterWatch.OomPaused do
         for sliceIndex = 0, RosterSliceCount - 1 do
-            if not RosterMonitorActive then
+            if not RosterMonitorActive or RosterWatch.OomPaused then
                 RosterCycle = false
+                Memo = false
+                MemoDepth = 0
                 return
             end
 
@@ -845,7 +913,14 @@ local function MonitorRoster()
                 Memo = false
                 MemoDepth = 0
                 if ReportScanError then
-                    ReportScanError("roster slice " .. tostring(sliceIndex), err)
+                    local oom = RosterWatch.IsOom(err)
+                    -- Avoid building the slice label at all under OOM.
+                    pcall(ReportScanError,
+                        oom and "out of memory" or ("roster slice " .. tostring(sliceIndex)),
+                        err)
+                end
+                if RosterWatch.OomPaused then
+                    return
                 end
             end
 
@@ -880,6 +955,30 @@ local function MonitorRoster()
 end
 
 local function EnsureRosterMonitor()
+    -- v67: after an engine OOM the scan stays paused until enough sim time has
+    -- passed for the GC to release the heap. The clock is read without raising
+    -- under strict globals; without a clock the scan stays paused for safety.
+    if RosterWatch.OomPaused then
+        local now = false
+        if RosterWatch.OomPauseClock == "tick" then
+            local probeOk, tick = pcall(RosterWatch.ReadTick)
+            if probeOk then
+                now = tick
+            end
+        elseif RosterWatch.OomPauseClock == "seconds" then
+            local probeOk, seconds = pcall(Cascade.Read.GameTimeSeconds)
+            if probeOk and type(seconds) == "number" then
+                now = seconds
+            end
+        end
+        if not now or not RosterWatch.OomPauseUntil or now < RosterWatch.OomPauseUntil then
+            return
+        end
+        RosterWatch.OomPaused = false
+        RosterWatch.OomPauseUntil = false
+        RosterWatch.OomPauseClock = false
+    end
+
     local currentTick = RosterWatch.ReadTick()
     if currentTick then
         -- A readable tick re-arms the monitor: a stop that was not a teardown
@@ -1053,17 +1152,13 @@ local function GetUnitBlueprintTable(unit)
     end
 
     if IsEngineFunction(unit.GetBlueprint) then
-        local ok, bp = pcall(function()
-            return unit:GetBlueprint()
-        end)
+        local ok, bp = pcall(Cascade.Read.UnitBlueprint, unit)
         if ok and type(bp) == "table" then
             return bp
         end
     end
 
-    local ok, bp = pcall(function()
-        return unit.Blueprint
-    end)
+    local ok, bp = pcall(Cascade.Read.UnitBlueprintField, unit)
     if ok and type(bp) == "table" then
         return bp
     end
@@ -1502,9 +1597,7 @@ local function ReadUnitPosition(unit)
         end
     end
 
-    local ok, pos = pcall(function()
-        return unit:GetPosition()
-    end)
+    local ok, pos = pcall(Cascade.Read.Position, unit)
     if ok and type(pos) == "table"
         and IsFiniteNumber(pos[1]) and IsFiniteNumber(pos[3])
     then
@@ -2583,12 +2676,7 @@ local function LookupBlueprintTable(blueprintId)
         return false
     end
 
-    local ok, bp = pcall(function()
-        if type(__blueprints) ~= "table" then
-            return false
-        end
-        return __blueprints[blueprintId] or __blueprints[string.lower(blueprintId)] or false
-    end)
+    local ok, bp = pcall(Cascade.Read.BlueprintById, blueprintId)
     if ok and type(bp) == "table" then
         return bp
     end
@@ -2858,6 +2946,38 @@ local JobsMetrics = {
 local ErrorLogLimit = 5
 ReportScanError = function(context, err)
     JobsMetrics.Errors = JobsMetrics.Errors + 1
+    if RosterWatch.IsOom(err) then
+        -- Under OOM every fresh string is another failing allocation: log one
+        -- already-interned static line (guarded, in case WARN itself fails),
+        -- then release the monitor thread and the pass memo so the GC can
+        -- reclaim them instead of hammering the exhausted heap every 5 s.
+        if JobsMetrics.ErrorLogs < ErrorLogLimit then
+            JobsMetrics.ErrorLogs = JobsMetrics.ErrorLogs + 1
+            pcall(WARN, "Supreme Commander Domain E4: out of memory - roster scan paused to free Lua heap")
+        end
+        RosterWatch.OomPaused = true
+        local tickOk, tick = pcall(RosterWatch.ReadTick)
+        if tickOk and tick then
+            RosterWatch.OomPauseClock = "tick"
+            RosterWatch.OomPauseUntil = tick + RosterWatch.OomCooldownTicks
+        else
+            local timeOk, seconds = pcall(Cascade.Read.GameTimeSeconds)
+            if timeOk and type(seconds) == "number" then
+                RosterWatch.OomPauseClock = "seconds"
+                RosterWatch.OomPauseUntil = seconds + RosterWatch.OomCooldownSeconds
+            else
+                -- No clock: keep the scan paused rather than allocating into
+                -- an exhausted heap every 5 s.
+                RosterWatch.OomPauseClock = false
+                RosterWatch.OomPauseUntil = false
+            end
+        end
+        RosterMonitorActive = false
+        RosterCycle = false
+        Memo = false
+        MemoDepth = 0
+        return
+    end
     if JobsMetrics.ErrorLogs < ErrorLogLimit then
         JobsMetrics.ErrorLogs = JobsMetrics.ErrorLogs + 1
         WARN(string.format(
@@ -3573,9 +3693,7 @@ function Approval.Key(unit)
         return false
     end
 
-    local readOk, id = pcall(function()
-        return unit.EntityId
-    end)
+    local readOk, id = pcall(Cascade.Read.EntityId, unit)
     if not readOk then
         return false
     end
@@ -3687,9 +3805,7 @@ function Approval.PositionOf(unit)
         return false
     end
 
-    local ok, position = pcall(function()
-        return unit:GetPosition()
-    end)
+    local ok, position = pcall(Cascade.Read.Position, unit)
     if not ok or type(position) ~= "table" then
         return false
     end
@@ -3794,6 +3910,14 @@ function Approval.PruneCancelled()
     for key, tick in pairs(Approval.Cancelled) do
         if JobsTickCounter - tick > Approval.CancelledTicks then
             Approval.Cancelled[key] = nil
+        end
+    end
+    -- v67: the "this cancel already happened in this tick" guard used to grow
+    -- with every Ctrl+K cancel for the whole match. It only needs to outlive
+    -- the tick in which chained callbacks run.
+    for key, tick in pairs(Approval.ClearedPass or {}) do
+        if JobsTickCounter - tick > Approval.CancelledTicks then
+            Approval.ClearedPass[key] = nil
         end
     end
 end
@@ -4059,6 +4183,26 @@ end
 -- Installs the reclaim veto once per tracked structure. FAF calls
 -- Unit:OnReclaimed(reclaimer) when a reclaim finishes (lua/sim/Unit.lua), which
 -- is exactly the "the owner took this building away on purpose" signal.
+--- v67: shared callbacks instead of a fresh closure per structure. Every new
+--- building used to keep two closures (reclaim + death) alive on its unit table
+--- for its whole lifetime; two shared functions have one closure in total.
+function Approval.SameArmy(claimedUnit, reclaimer)
+    return reclaimer ~= nil and claimedUnit ~= nil
+        and reclaimer.Army == claimedUnit.Army
+end
+
+function Approval.OnReclaimedCallback(claimedUnit, reclaimer)
+    local armyOk, sameArmy = pcall(Approval.SameArmy, claimedUnit, reclaimer)
+    if armyOk and sameArmy then
+        Approval.Record(claimedUnit, "owner reclaim")
+        Approval.NoteCallback("OnReclaimed", claimedUnit)
+    end
+end
+
+function Approval.AddUnitCallback(unit, callback, kind)
+    return unit:AddUnitCallback(callback, kind)
+end
+
 function Approval.EnsureReclaimVeto(unit)
     if unit == nil or unit.__supremeDomainReclaimVeto then
         return
@@ -4069,20 +4213,7 @@ function Approval.EnsureReclaimVeto(unit)
     end
 
     unit.__supremeDomainReclaimVeto = true
-    pcall(function()
-        unit:AddUnitCallback(function(claimedUnit, reclaimer)
-            local sameArmy = false
-            local armyOk = pcall(function()
-                sameArmy = reclaimer ~= nil
-                    and claimedUnit ~= nil
-                    and reclaimer.Army == claimedUnit.Army
-            end)
-            if armyOk and sameArmy then
-                Approval.Record(claimedUnit, "owner reclaim")
-                Approval.NoteCallback("OnReclaimed", claimedUnit)
-            end
-        end, "OnReclaimed")
-    end)
+    pcall(Approval.AddUnitCallback, unit, Approval.OnReclaimedCallback, "OnReclaimed")
 end
 
 --- v52: the scan diff is up to one pass late, and a structure that dies between
@@ -4101,20 +4232,18 @@ function Approval.EnsureDeathVeto(unit)
     end
 
     unit.__supremeDomainDeathVeto = true
-    pcall(function()
-        unit:AddUnitCallback(function(deadUnit)
-            if ScanMemory.IsSelfDestructing(deadUnit) then
-                Approval.Record(deadUnit, "self-destruct")
-                Approval.NoteCallback("OnKilled", deadUnit)
-            end
-        end, "OnKilled")
-    end)
+    pcall(Approval.AddUnitCallback, unit, Approval.OnKilledCallback, "OnKilled")
+end
+
+function Approval.OnKilledCallback(deadUnit)
+    if ScanMemory.IsSelfDestructing(deadUnit) then
+        Approval.Record(deadUnit, "self-destruct")
+        Approval.NoteCallback("OnKilled", deadUnit)
+    end
 end
 
 function Approval.ReadOrders(unit)
-    local ok, queue = pcall(function()
-        return unit:GetCommandQueue()
-    end)
+    local ok, queue = pcall(Cascade.Read.CommandQueue, unit)
     if not ok or type(queue) ~= "table" then
         return false
     end
@@ -4334,9 +4463,7 @@ function Approval.ReadRally(unit)
     if unit == nil then
         return false
     end
-    local ok, rally = pcall(function()
-        return unit:GetRallyPoint()
-    end)
+    local ok, rally = pcall(Cascade.Read.RallyPoint, unit)
     if not ok or type(rally) ~= "table" then
         return false
     end
@@ -4385,9 +4512,7 @@ end
 --- v55: the standing orders of a structure (move / patrol / attack / guard), capped.
 --- Production orders are E6's: `CaptureQueue` already remembers those.
 function Approval.ReadStandingOrders(unit)
-    local ok, queue = pcall(function()
-        return unit:GetCommandQueue()
-    end)
+    local ok, queue = pcall(Cascade.Read.CommandQueue, unit)
     if not ok or type(queue) ~= "table" then
         return {}
     end
@@ -4427,9 +4552,7 @@ function Approval.ReadGuardTarget(unit)
     if unit == nil then
         return false
     end
-    local ok, queue = pcall(function()
-        return unit:GetCommandQueue()
-    end)
+    local ok, queue = pcall(Cascade.Read.CommandQueue, unit)
     if not ok or type(queue) ~= "table" then
         return false
     end
@@ -7921,9 +8044,7 @@ local function ReadStructurePosition(unit)
         return cached
     end
 
-    local posRead, pos = pcall(function()
-        return unit:GetPosition()
-    end)
+    local posRead, pos = pcall(Cascade.Read.Position, unit)
     if posRead and type(pos) == "table"
         and IsFiniteNumber(pos[1]) and IsFiniteNumber(pos[3])
     then
@@ -7964,49 +8085,37 @@ ReadStructureSnapshot = function(unit, knownPosition)
         EntityId = false,
     }
 
-    local idRead, entityId = pcall(function()
-        return unit.EntityId
-    end)
+    local idRead, entityId = pcall(Cascade.Read.EntityId, unit)
     if idRead then
         snapshot.EntityId = tonumber(entityId) or false
     end
 
-    local bpRead, blueprint = pcall(function()
-        return unit:GetBlueprint()
-    end)
+    local bpRead, blueprint = pcall(Cascade.Read.UnitBlueprint, unit)
     if bpRead and type(blueprint) == "table" then
         snapshot.Bp = blueprint.BlueprintId or false
         snapshot.IsFactory = BlueprintIsFactory(blueprint)
     end
 
-    local healthRead, health, maxHealth = pcall(function()
-        return unit:GetHealth(), unit:GetMaxHealth()
-    end)
+    local healthRead, health, maxHealth = pcall(Cascade.Read.Health, unit)
     if healthRead and type(health) == "number"
         and type(maxHealth) == "number" and maxHealth > 0
     then
         snapshot.Hp = health / maxHealth
     end
 
-    local builtRead, beingBuilt = pcall(function()
-        return unit:IsBeingBuilt()
-    end)
+    local builtRead, beingBuilt = pcall(Cascade.Read.BeingBuilt, unit)
     if builtRead then
         snapshot.BeingBuilt = beingBuilt and true or false
     end
 
     if snapshot.BeingBuilt then
-        local progressRead, progress = pcall(function()
-            return unit:GetWorkProgress()
-        end)
+        local progressRead, progress = pcall(Cascade.Read.WorkProgress, unit)
         if progressRead and type(progress) == "number" then
             snapshot.Progress = progress
         end
     end
 
-    local builderRead, nativeBuilder = pcall(function()
-        return unit.originalBuilder or unit.InitialBuilder or false
-    end)
+    local builderRead, nativeBuilder = pcall(Cascade.Read.Builder, unit)
     if builderRead and nativeBuilder then
         snapshot.OriginalBuilder = nativeBuilder
     end
@@ -8893,10 +9002,22 @@ function RosterTickSlice(sliceIndex)
                     ProcessDomainJobsCycle(domain)
                 end)
                 if not ok and ReportScanError then
-                    ReportScanError("domain " .. tostring(domain.Id) .. " scan", err)
+                    local oom = RosterWatch.IsOom(err)
+                    pcall(ReportScanError,
+                        oom and "out of memory" or ("domain " .. tostring(domain.Id) .. " scan"),
+                        err)
+                    if RosterWatch.OomPaused then
+                        break
+                    end
                 end
             end
         end
+    end
+
+    if RosterWatch.OomPaused then
+        Memo = false
+        MemoDepth = 0
+        return
     end
 
     if sliceIndex >= RosterSliceCount - 1 then
@@ -9163,4 +9284,38 @@ function GetParkingSnapshot()
     end
 
     return snapshot
+end
+
+--- v67: read-only view of the long-lived bookkeeping tables and of the OOM
+--- guard. Used by the memory-pressure tests, and useful when a game log has to
+--- say whether a leak or a heap pause was involved.
+function GetMemoryFootprint()
+    local autoExcluded = 0
+    for _, domain in pairs(Domains) do
+        for _ in pairs(domain.AutoExcluded or {}) do
+            autoExcluded = autoExcluded + 1
+        end
+    end
+    local clearedPass = 0
+    for _ in pairs(Approval.ClearedPass or {}) do
+        clearedPass = clearedPass + 1
+    end
+    local trackedMoves = 0
+    for _ in pairs(Moves.ByUnit) do
+        trackedMoves = trackedMoves + 1
+    end
+    local journal = 0
+    for _ in pairs(ModBuildJournal) do
+        journal = journal + 1
+    end
+
+    return {
+        OomPaused = RosterWatch.OomPaused,
+        OomPauseUntil = RosterWatch.OomPauseUntil,
+        OomPauseClock = RosterWatch.OomPauseClock,
+        AutoExcluded = autoExcluded,
+        ClearedPass = clearedPass,
+        TrackedMoves = trackedMoves,
+        Journal = journal,
+    }
 end
