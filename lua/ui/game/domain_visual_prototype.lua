@@ -1828,7 +1828,10 @@ function Tooltip.Attach(control, provider, anchorY)
             end
         end
 
-        if type(original) == "function" then
+        -- E-1: a native handler has type "cfunction", not "function", so the
+        -- check is "is there a handler at all", never a type() comparison. A
+        -- wrapper that skipped the stock handler would drop ButtonRelease (E-17).
+        if original then
             return original(self, event)
         end
 
