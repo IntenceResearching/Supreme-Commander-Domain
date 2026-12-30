@@ -415,6 +415,58 @@ function Layout.RowsTop()
     return PanelLayout.RowsTop + Layout.Top()
 end
 
+-- v72: the icon layout draws pictures, not letters. A file name is looked up
+-- in textures/domain (PNG); a path that starts with "/" is a stock game texture
+-- (the Assist order button). Returns false when the picture cannot be shown, so
+-- the caller can fall back to the letter.
+function Layout.SetGlyph(button, slot, texture, size)
+    if not button then
+        return false
+    end
+    if not texture then
+        if button[slot] then
+            pcall(function() button[slot]:Hide() end)
+        end
+        return false
+    end
+
+    local path = texture
+    if string.sub(texture, 1, 1) ~= "/" then
+        local base = Layout.FindModPath()
+        if not base then
+            return false
+        end
+        path = base .. "/textures/domain/" .. texture .. ".png"
+    end
+
+    local ok = pcall(function()
+        if not button[slot] then
+            button[slot] = Bitmap(button)
+            button[slot]:DisableHitTest()
+        end
+        LayoutHelpers.SetDimensions(button[slot], size, size)
+        button[slot]:SetTexture(path)
+        if slot == "glyph" then
+            LayoutHelpers.AtCenterIn(button[slot], button, 0, 0)
+        end
+        button[slot]:Show()
+    end)
+    return ok
+end
+
+function Layout.HideGlyphs(buttons)
+    for index = 1, table.getn(buttons) do
+        local button = buttons[index]
+        if button then
+            for _, slot in ipairs({ "glyph", "coldGlyph", "hotGlyph" }) do
+                if button[slot] then
+                    pcall(function() button[slot]:Hide() end)
+                end
+            end
+        end
+    end
+end
+
 function Layout.ButtonsHeight()
     if Layout.Icons then
         return Layout.IconSize
@@ -2743,17 +2795,12 @@ local function RefreshButtons()
     TintLabel(ViewButton, "ffffffff")
     TintLabel(ActivityButton, "ffffffff")
     TintLabel(Layout.Button, "ffffffff")
-    if ActivityButton and ActivityButton.hotLabel then
-        pcall(function()
-            ActivityButton.hotLabel:SetColor("ffffffff")
-        end)
-    end
-
     if Layout.Icons then
-        SetButtonLabel(DrawButton, "+")
-        SetButtonLabel(DeleteButton, "-")
-        SetButtonLabel(StaffButton, "A")
-        TintLabel(StaffButton, Layout.IconYellow)
+        -- v72: pictures. The label stays empty unless the picture is missing.
+        SetButtonLabel(DrawButton, Layout.SetGlyph(DrawButton, "glyph", "icon_plus", 24) and "" or "+")
+        SetButtonLabel(DeleteButton, Layout.SetGlyph(DeleteButton, "glyph", "icon_minus", 24) and "" or "-")
+        -- The stock Assist/Guard order button, the same picture the game shows.
+        SetButtonLabel(StaffButton, Layout.SetGlyph(StaffButton, "glyph", "/game/orders/guard_btn_up.dds", 24) and "" or "A")
         local texture = Layout.EyeTexture(ViewMode)
         if ViewButton and ViewButton.eye and texture then
             pcall(function()
@@ -2767,16 +2814,13 @@ local function RefreshButtons()
             end
             SetButtonLabel(ViewButton, Layout.ViewGlyphs[ViewMode] or "O")
         end
-        SetButtonLabel(ActivityButton, "C")
-        TintLabel(ActivityButton, Layout.IconYellow)
-        if ActivityButton and ActivityButton.hotLabel then
-            pcall(function()
-                ActivityButton.hotLabel:SetText("H")
-                ActivityButton.hotLabel:SetColor(Layout.IconRed)
-            end)
-        end
-        SetButtonLabel(Layout.Button, "T")
+        -- C and H are two pictures side by side; they are placed by PlaceActivityGlyphs.
+        local coldOk = Layout.SetGlyph(ActivityButton, "coldGlyph", "icon_cold", 14)
+        local hotOk = Layout.SetGlyph(ActivityButton, "hotGlyph", "icon_hot", 14)
+        SetButtonLabel(ActivityButton, (coldOk and hotOk) and "" or "C")
+        SetButtonLabel(Layout.Button, Layout.SetGlyph(Layout.Button, "glyph", "icon_lines", 24) and "" or "T")
     else
+        Layout.HideGlyphs({ DrawButton, StaffButton, DeleteButton, ViewButton, ActivityButton, Layout.Button })
         if DrawButton then
             SetButtonLabel(DrawButton, LocaleText("draw"))
         end
@@ -2852,22 +2896,23 @@ end
 -- the stock label is centred again and the H control is hidden.
 function Layout.PlaceActivityGlyphs()
     local button = ActivityButton
-    if not button or not button.label then
+    if not button then
         return
     end
 
     pcall(function()
         if Layout.Icons then
-            LayoutHelpers.AtLeftTopIn(button.label, button, 7, 6)
-            if button.hotLabel then
-                LayoutHelpers.AtLeftTopIn(button.hotLabel, button, 20, 6)
-                button.hotLabel:Show()
+            if button.coldGlyph then
+                LayoutHelpers.AtLeftTopIn(button.coldGlyph, button, 6, 11)
+            end
+            if button.hotGlyph then
+                LayoutHelpers.AtLeftTopIn(button.hotGlyph, button, 16, 11)
             end
         else
-            LayoutHelpers.AtCenterIn(button.label, button, 0, 0)
-            if button.hotLabel then
-                button.hotLabel:Hide()
+            if button.label then
+                LayoutHelpers.AtCenterIn(button.label, button, 0, 0)
             end
+            Layout.HideGlyphs({ button })
         end
     end)
 end
@@ -3868,9 +3913,12 @@ local function CreatePanelButtons(client)
     -- H (hot, red). It is a description of the function, not a state of the
     -- button: a click toggles the zone, the glyphs never change.
     pcall(function()
-        ActivityButton.hotLabel = UIUtil.CreateText(ActivityButton, "H", Layout.IconFontSize, UIUtil.bodyFont, true)
-        ActivityButton.hotLabel:DisableHitTest()
-        ActivityButton.hotLabel:Hide()
+        ActivityButton.coldGlyph = Bitmap(ActivityButton)
+        ActivityButton.coldGlyph:DisableHitTest()
+        ActivityButton.coldGlyph:Hide()
+        ActivityButton.hotGlyph = Bitmap(ActivityButton)
+        ActivityButton.hotGlyph:DisableHitTest()
+        ActivityButton.hotGlyph:Hide()
     end)
     -- v69: the eye texture sits on the view button; hidden in the text layout.
     pcall(function()

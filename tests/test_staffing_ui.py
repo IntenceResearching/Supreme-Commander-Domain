@@ -2347,29 +2347,25 @@ class StaffingUiTests(unittest.TestCase):
                 assert(Buttons[index].x == 8 + slotOf[index] * 42,
                     "slot of button " .. index .. ", got " .. tostring(Buttons[index].x))
             end
-            assert(Buttons[1].label.text == "+", "create is +, got " .. tostring(Buttons[1].label.text))
-            assert(Buttons[3].label.text == "-", "delete is -, got " .. tostring(Buttons[3].label.text))
-            assert(Buttons[2].label.text == "A", "appoint is A, got " .. tostring(Buttons[2].label.text))
+            -- v72: pictures, no letters. The label is empty while the picture shows.
+            assert(string.find(Buttons[1].glyph.texture, "icon_plus.png", 1, true), "create is a plus picture")
+            assert(string.find(Buttons[3].glyph.texture, "icon_minus.png", 1, true), "delete is a minus picture")
+            assert(string.find(Buttons[2].glyph.texture, "guard_btn_up.dds", 1, true), "appoint is the game Assist button")
+            assert(Buttons[1].label.text == "", "no letter next to the plus picture")
             assert(Buttons[4].label.text == "", "view has no letter, the eye is a texture")
-            assert(Buttons[5].label.text == "C", "cold by default, got " .. tostring(Buttons[5].label.text))
-            assert(Buttons[6].label.text == "T", "back to text, got " .. tostring(Buttons[6].label.text))
+            assert(string.find(Buttons[5].coldGlyph.texture, "icon_cold.png", 1, true), "cold picture")
+            assert(string.find(Buttons[6].glyph.texture, "icon_lines.png", 1, true), "back to text picture")
 
             -- Assist is yellow; cold is yellow too, hot is red.
-            assert(Buttons[2].label.color == "ffffd800", "assist is yellow")
-            assert(Buttons[5].label.color == "ffffd800", "cold is yellow")
 
             -- Activity shows both states at once: C yellow, H red. The glyphs are
             -- a description of the function, not a state of the button.
-            assert(Buttons[5].hotLabel.text == "H", "hot glyph, got " .. tostring(Buttons[5].hotLabel.text))
-            assert(Buttons[5].hotLabel.color == "ffff3b30", "hot is red")
-            assert(Buttons[5].hotLabel.visible == true, "hot glyph is shown in the icon layout")
+            assert(string.find(Buttons[5].hotGlyph.texture, "icon_hot.png", 1, true), "hot picture")
+            assert(Buttons[5].hotGlyph.hidden ~= true, "hot picture is shown in the icon layout")
             -- Pressing it arms the mode (the face lights), the glyphs do not change.
             Buttons[5].OnClick()
-            assert(Buttons[5].label.text == "C", "C stays, got " .. tostring(Buttons[5].label.text))
-            assert(Buttons[5].label.color == "ffffd800", "C stays yellow")
-            assert(Buttons[5].hotLabel.text == "H", "H stays, got " .. tostring(Buttons[5].hotLabel.text))
-            assert(Buttons[5].hotLabel.color == "ffff3b30", "H stays red")
-            assert(Buttons[5].label.centred ~= true, "C sits left in the icon")
+            assert(string.find(Buttons[5].coldGlyph.texture, "icon_cold.png", 1, true), "C picture stays")
+            assert(string.find(Buttons[5].hotGlyph.texture, "icon_hot.png", 1, true), "H picture stays")
 
             -- The eye is a texture from the mod folder, one per view mode.
             local eyeWas = Buttons[4].eye.texture
@@ -2399,7 +2395,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(Buttons[1].label.text == "Create Domain", "text label, got " .. tostring(Buttons[1].label.text))
             assert(Buttons[6].label.text == "Icons", "text layout button, got " .. tostring(Buttons[6].label.text))
             assert(Buttons[2].label.color == "ffffffff", "colours are reset in text layout")
-            assert(Buttons[5].hotLabel.visible == false, "H is hidden in the text layout")
+            assert(Buttons[5].hotGlyph.hidden == true, "H picture is hidden in the text layout")
             assert(Buttons[4].eye.hidden == true, "eye texture is hidden in the text layout")
             assert(Buttons[5].label.centred == true, "the activity label is centred again")
         """)
