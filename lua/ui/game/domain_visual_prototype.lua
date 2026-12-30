@@ -3391,7 +3391,7 @@ local function FinishDraw(dragger, polygon, reason)
         local ok, errorMessage = pcall(function()
             SimCallback({
                 Func = "FafBaseDomainsE2Create",
-                Args = { Polygon = polygon },
+                Args = { Polygon = polygon, Army = ReadFocusArmy() },
             })
         end)
 
@@ -3501,7 +3501,7 @@ local DeleteClickDragger = Class(Dragger) {
                 local ok, errorMessage = pcall(function()
                     SimCallback({
                         Func = "FafBaseDomainsE2Remove",
-                        Args = { Position = position },
+                        Args = { Position = position, Army = ReadFocusArmy() },
                     })
                 end)
                 if not ok then
@@ -3545,7 +3545,7 @@ local function SubmitActivityChange(worldView, mouseX, mouseY)
     local ok, errorMessage = pcall(function()
         SimCallback({
             Func = "FafBaseDomainsE4Activity",
-            Args = { Position = position },
+            Args = { Position = position, Army = ReadFocusArmy() },
         })
     end)
     if not ok then
@@ -3566,7 +3566,7 @@ local function SubmitStaffAssignment(worldView, mouseX, mouseY)
     local ok, errorMessage = pcall(function()
         SimCallback({
             Func = "FafBaseDomainsE3Staff",
-            Args = { Position = position },
+            Args = { Position = position, Army = ReadFocusArmy() },
         }, true)
     end)
     if not ok then

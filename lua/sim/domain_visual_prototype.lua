@@ -237,8 +237,14 @@ local function IsFiniteNumber(value)
         and value <= K.MaximumFiniteInput
 end
 
-local function GetRequestingArmy()
+-- v71: the army is the one the UI asks for (the focus army, which changes with
+-- the cheat-menu switch), and the engine still has to allow it: OkayToMessWithArmy
+-- is the check. Without a requested army the command source is used as before.
+local function GetRequestingArmy(data)
     local army = SimUtils.GetCurrentCommandSourceArmy()
+    if type(data) == "table" and IsFiniteNumber(data.Army) then
+        army = data.Army
+    end
     if not IsFiniteNumber(army) or army < 1 or army ~= math.floor(army) then
         return false
     end
@@ -1021,7 +1027,7 @@ local function EnsureRosterMonitor()
 end
 
 function Create(data)
-    local owner = GetRequestingArmy()
+    local owner = GetRequestingArmy(data)
     if not owner then
         return
     end
@@ -2361,7 +2367,7 @@ function AssignSelectionToDomain(data, selection, secureUnits)
 end
 
 function AssignSelected(data, selection, secureUnits)
-    local owner = GetRequestingArmy()
+    local owner = GetRequestingArmy(data)
     if not owner then
         return
     end
@@ -2559,7 +2565,7 @@ function AssignSelected(data, selection, secureUnits)
 end
 
 function RemoveAtPosition(data)
-    local owner = GetRequestingArmy()
+    local owner = GetRequestingArmy(data)
     if not owner then
         return
     end
@@ -7969,7 +7975,7 @@ end
 
 --- "Change Activity" click: the domain under the cursor flips its activity.
 function ToggleDomainActivityAt(data)
-    local owner = GetRequestingArmy()
+    local owner = GetRequestingArmy(data)
     if not owner then
         return false
     end
