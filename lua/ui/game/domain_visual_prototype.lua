@@ -175,11 +175,12 @@ local DefaultStrings = {
     rowHelpPending = "Some rebuild requests are queued.",
 }
 
-local RectangleVertexCount = 4
-local MinimumRectangleSideLength = 1
-local MinimumRectangleArea = 16
-local MinimumClickMovementSquared = 16
-local PreviewThickness = 0.35
+local K = {}
+K.RectangleVertexCount = 4
+K.MinimumRectangleSideLength = 1
+K.MinimumRectangleArea = 16
+K.MinimumClickMovementSquared = 16
+K.PreviewThickness = 0.35
 
 -- v22 visual style: a Supreme Commander HUD reads as thin, dim outlines with
 -- thick bright corner brackets and small edge ticks - not as one uniform box.
@@ -191,22 +192,22 @@ local Thickness = {
     Hot = { Outline = 0.22, Bracket = 0.60, Tick = 0.36 },
     Cold = { Outline = 0.08, Bracket = 0.26, Tick = 0.16 },
 }
-local BracketFraction = 0.22       -- bracket length as a share of the edge
-local TickLength = 2.4             -- tick length in metres (points inward)
+K.BracketFraction = 0.22  -- bracket length as a share of the edge
+K.TickLength = 2.4  -- tick length in metres (points inward)
 -- How far a cold domain's border is washed towards white.
-local ColdOutlineWhiten = 0.75
-local ColdBracketWhiten = 0.80
-local ColdHighlightWhiten = 0.90
-local OutlineDimFactor = 0.20      -- multiplier applied to the army colour
-local HighlightMix = 0.55          -- mix towards white when hovered
-local PulsePeriodSeconds = 2.4     -- one centre -> corner -> centre cycle (v66)
-local PulseBandFraction = 0.2      -- max length of the travelling pulse band, in edge fraction
-local DetailFullLimit = 12         -- up to this many domains: brackets + ticks
-local DetailBracketLimit = 40      -- up to this many: brackets only, then outline
-local AnimateEveryFrames = 2       -- pulsing is throttled, not per-frame work
+K.ColdOutlineWhiten = 0.75
+K.ColdBracketWhiten = 0.80
+K.ColdHighlightWhiten = 0.90
+K.OutlineDimFactor = 0.20  -- multiplier applied to the army colour
+K.HighlightMix = 0.55  -- mix towards white when hovered
+K.PulsePeriodSeconds = 2.4  -- one centre -> corner -> centre cycle (v66)
+K.PulseBandFraction = 0.2  -- max length of the travelling pulse band, in edge fraction
+K.DetailFullLimit = 12  -- up to this many domains: brackets + ticks
+K.DetailBracketLimit = 40  -- up to this many: brackets only, then outline
+K.AnimateEveryFrames = 2  -- pulsing is throttled, not per-frame work
 
 -- FAF's Lua runtime does not expose math.huge; this generous limit also rejects infinities.
-local MaximumFiniteInput = 1000000000
+K.MaximumFiniteInput = 1000000000
 
 local Visuals = {}
 local CurrentMode = false -- false, "draw", or "delete"
@@ -236,9 +237,9 @@ local PanelExpandedHeight = false
 local PanelScroll = 0             -- index of the first visible row minus one
 local PanelRenderedCapacity = 0   -- rows painted last time (resize watch)
 local PanelRenderedCount = -1     -- domains painted last time (follow the end)
-local PanelWheelStep = 3          -- rows per mouse wheel notch
-local PanelWheelNotchLimit = 4    -- one event never scrolls more than this
-local WheelNotchRotation = 120    -- FAF reports one notch as +/-120
+K.PanelWheelStep = 3  -- rows per mouse wheel notch
+K.PanelWheelNotchLimit = 4  -- one event never scrolls more than this
+K.WheelNotchRotation = 120  -- FAF reports one notch as +/-120
 local DomainState = {}       -- domain id -> merged upsert/staff/jobs state
 -- Empty means "the first jobs snapshot has not arrived yet"; the panel then
 -- shows the localized placeholder (see RenderPanel). The numbers are kept, not
@@ -272,13 +273,13 @@ local ApplyVisualVisibility = false
 -- a stored v19-v26 position would otherwise win over the new default; the panel
 -- stays freely draggable and remembers where it is put.
 local PanelPreferenceId = "supreme_commander_domain_panel_v3"
-local PanelDefaultLeft = 200
-local PanelDefaultTop = 124
-local PanelDefaultRight = 800
-local PanelDefaultBottom = 464
-local PanelRowHeight = 15
-local PanelRowFontSize = 11
-local PanelRowLimit = 32
+K.PanelDefaultLeft = 200
+K.PanelDefaultTop = 124
+K.PanelDefaultRight = 800
+K.PanelDefaultBottom = 464
+K.PanelRowHeight = 15
+K.PanelRowFontSize = 11
+K.PanelRowLimit = 32
 -- v41 layout: the action buttons stand in one vertical column at the left edge
 -- of the panel and the domain list fills the column on the right, so a long
 -- button name gets a wide button instead of squeezing six names into one row.
@@ -293,7 +294,7 @@ local PanelLayout = {
     Padding = 8,            -- inner margin of the panel on every side
     ListGap = 10,           -- gap between the button column and the list
     ListMinWidth = 300,     -- the list never gets narrower than this
-    RowsTop = 2 * PanelRowHeight + 8,   -- two header lines above the rows
+    RowsTop = 2 * K.PanelRowHeight + 8,   -- two header lines above the rows
     -- v61: console-style scrollbar on the right edge of the list.
     ScrollbarWidth = 3,
     ScrollbarMinHeight = 12,
@@ -307,8 +308,8 @@ local PanelLayout = {
 -- Both numbers are declared before the folded size below, because a folded panel
 -- is exactly the button column plus the chrome around it, and getting either one
 -- wrong hangs the last button outside the frame (v59: height, v60: width).
-local PanelWindowChrome = 40            -- 30 (title) + 8 (bottom border) + 2 slack
-local PanelWindowChromeWidth = 5 + 5    -- left border + right border
+K.PanelWindowChrome = 40  -- 30 (title) + 8 (bottom border) + 2 slack
+K.PanelWindowChromeWidth = 5 + 5  -- left border + right border
 -- Folded panel: only the button column, so a collapsed panel is a clean vertical
 -- bar instead of an empty box.
 --
@@ -398,11 +399,11 @@ end
 
 -- Folded size: the button column plus the window chrome (see the notes above).
 function Layout.CollapsedWidth()
-    return PanelWindowChromeWidth + Layout.Column()
+    return K.PanelWindowChromeWidth + Layout.Column()
 end
 
 function Layout.CollapsedHeight()
-    return PanelWindowChrome + PanelLayout.Padding * 2 + Layout.ButtonsHeight()
+    return K.PanelWindowChrome + PanelLayout.Padding * 2 + Layout.ButtonsHeight()
 end
 
 function Layout.MinimumHeight()
@@ -484,7 +485,7 @@ local ButtonTextures = {}
 
 local PanelFrameColor = "cc5e7c8c"
 local PanelBackdropColor = "730b0f12"
-local PanelWindowAlpha = 0.6
+K.PanelWindowAlpha = 0.6
 -- v45 dropped the v41 "lit plate" - a painted rectangle that could be left
 -- behind on buttons that were never refreshed through it. v51 brings the same
 -- answer back without painting anything: FAF's Button already carries four
@@ -541,8 +542,8 @@ end
 local function IsFiniteNumber(value)
     return type(value) == "number"
         and value == value
-        and value >= -MaximumFiniteInput
-        and value <= MaximumFiniteInput
+        and value >= -K.MaximumFiniteInput
+        and value <= K.MaximumFiniteInput
 end
 
 -- ---------------------------------------------------------------------------
@@ -720,11 +721,11 @@ local function IsValidPosition(position)
 end
 
 local function IsValidRectangle(polygon)
-    if type(polygon) ~= "table" or table.getn(polygon) ~= RectangleVertexCount then
+    if type(polygon) ~= "table" or table.getn(polygon) ~= K.RectangleVertexCount then
         return false
     end
 
-    local count = RectangleVertexCount
+    local count = K.RectangleVertexCount
 
     for index = 1, count do
         if not IsValidPosition(polygon[index]) then
@@ -1175,16 +1176,16 @@ local function GetVisualColors(ownerColor, active)
     local hex = NormalizeColor(ownerColor)
     if active == false then
         return {
-            Outline = MixColor(hex, ColdOutlineWhiten, true),
-            Bracket = MixColor(hex, ColdBracketWhiten, true),
-            Highlight = MixColor(hex, ColdHighlightWhiten, true),
+            Outline = MixColor(hex, K.ColdOutlineWhiten, true),
+            Bracket = MixColor(hex, K.ColdBracketWhiten, true),
+            Highlight = MixColor(hex, K.ColdHighlightWhiten, true),
         }
     end
 
     return {
-        Outline = MixColor(hex, OutlineDimFactor, false),
+        Outline = MixColor(hex, K.OutlineDimFactor, false),
         Bracket = hex,
-        Highlight = MixColor(hex, HighlightMix, true),
+        Highlight = MixColor(hex, K.HighlightMix, true),
         Pulse = MixColor(hex, 0.6, true),
     }
 end
@@ -1198,10 +1199,10 @@ local function GetDetailLevel()
         count = count + 1
     end
 
-    if count <= DetailFullLimit then
+    if count <= K.DetailFullLimit then
         return "full"
     end
-    if count <= DetailBracketLimit then
+    if count <= K.DetailBracketLimit then
         return "brackets"
     end
 
@@ -1261,7 +1262,7 @@ local function DrawDomainDecoration(worldView, polygon, center, colors, detail, 
         local startBracket = CreateLine(
             worldView,
             fromPoint,
-            PointAlong(fromPoint, toPoint, BracketFraction),
+            PointAlong(fromPoint, toPoint, K.BracketFraction),
             colors.Bracket,
             weight.Bracket
         )
@@ -1270,7 +1271,7 @@ local function DrawDomainDecoration(worldView, polygon, center, colors, detail, 
 
         local endBracket = CreateLine(
             worldView,
-            PointAlong(toPoint, fromPoint, BracketFraction),
+            PointAlong(toPoint, fromPoint, K.BracketFraction),
             toPoint,
             colors.Bracket,
             weight.Bracket
@@ -1284,7 +1285,7 @@ local function DrawDomainDecoration(worldView, polygon, center, colors, detail, 
             local toCenterZ = center[3] - middle[3]
             local lengthSq = toCenterX * toCenterX + toCenterZ * toCenterZ
             if lengthSq > 0.0001 then
-                local scale = TickLength / math.sqrt(lengthSq)
+                local scale = K.TickLength / math.sqrt(lengthSq)
                 local tick = CreateLine(
                     worldView,
                     middle,
@@ -1884,9 +1885,9 @@ local function GetPanelRow(index)
         return false
     end
 
-    row = UIUtil.CreateText(PanelRowsGroup, "", PanelRowFontSize, UIUtil.bodyFont, true)
+    row = UIUtil.CreateText(PanelRowsGroup, "", K.PanelRowFontSize, UIUtil.bodyFont, true)
     row:DisableHitTest()
-    LayoutHelpers.AtLeftTopIn(row, PanelRowsGroup, 2, (index - 1) * PanelRowHeight)
+    LayoutHelpers.AtLeftTopIn(row, PanelRowsGroup, 2, (index - 1) * K.PanelRowHeight)
     LayoutHelpers.DepthOverParent(row, PanelRowsGroup, 1)
     -- A row never paints past the list column, however long the numbers get.
     pcall(function()
@@ -1905,7 +1906,7 @@ local function GetPanelRow(index)
         function()
             return Tooltip.RowHelp(DomainState[row.DomainId])
         end,
-        PanelLayout.RowsTop + (index - 1) * PanelRowHeight
+        PanelLayout.RowsTop + (index - 1) * K.PanelRowHeight
     )
     PanelRows[index] = row
     return row
@@ -2143,14 +2144,14 @@ local function GetPanelRowsHeight()
         local ok, value = pcall(Panel.Height, Panel)
         if ok and IsFiniteNumber(value) and value > 0 then
             return math.max(
-                value - PanelWindowChrome - PanelLayout.RowsTop - PanelLayout.Padding,
+                value - K.PanelWindowChrome - PanelLayout.RowsTop - PanelLayout.Padding,
                 0
             )
         end
     end
 
-    local expanded = PanelExpandedHeight or (PanelDefaultBottom - PanelDefaultTop)
-    return expanded - PanelWindowChrome - PanelLayout.RowsTop - PanelLayout.Padding
+    local expanded = PanelExpandedHeight or (K.PanelDefaultBottom - K.PanelDefaultTop)
+    return expanded - K.PanelWindowChrome - PanelLayout.RowsTop - PanelLayout.Padding
 end
 
 
@@ -2158,16 +2159,16 @@ end
 
 local function GetVisibleRowCount()
     local height = GetPanelRowsHeight()
-    if height < PanelRowHeight then
-        height = PanelRowHeight
+    if height < K.PanelRowHeight then
+        height = K.PanelRowHeight
     end
 
-    local capacity = math.floor(height / PanelRowHeight)
+    local capacity = math.floor(height / K.PanelRowHeight)
     if capacity < 1 then
         capacity = 1
     end
-    if capacity > PanelRowLimit then
-        capacity = PanelRowLimit
+    if capacity > K.PanelRowLimit then
+        capacity = K.PanelRowLimit
     end
     return capacity
 end
@@ -2271,7 +2272,7 @@ local function RenderPanel()
         end
         -- v41: the line is truncated to the column and clipped, so a narrow
         -- panel shows "12 domains | 5 eng ..." instead of painting over the map.
-        FitPanelText(PanelSummary, summary, PanelRowFontSize, columnWidth)
+        FitPanelText(PanelSummary, summary, K.PanelRowFontSize, columnWidth)
     end
 
     if PanelJobsLine then
@@ -2285,7 +2286,7 @@ local function RenderPanel()
                 JobsSummaryArgs[4]
             )
         end
-        FitPanelText(PanelJobsLine, jobsLine, PanelRowFontSize - 1, columnWidth)
+        FitPanelText(PanelJobsLine, jobsLine, K.PanelRowFontSize - 1, columnWidth)
     end
 
     if not PanelRowsGroup then
@@ -2324,7 +2325,7 @@ local function RenderPanel()
         local row = GetPanelRow(1)
         if row then
             row.DomainId = false
-            FitPanelText(row, LocaleText("empty"), PanelRowFontSize, columnWidth)
+            FitPanelText(row, LocaleText("empty"), K.PanelRowFontSize, columnWidth)
             row:SetColor(PanelColorDim)
             row:Show()
         end
@@ -2335,7 +2336,7 @@ local function RenderPanel()
             local row = GetPanelRow(index)
             if row then
                 row.DomainId = state.Id
-                FitPanelText(row, BuildRowText(state, showOthers), PanelRowFontSize, columnWidth)
+                FitPanelText(row, BuildRowText(state, showOthers), K.PanelRowFontSize, columnWidth)
                 row:SetColor(GetRowColor(state))
                 row:Show()
             end
@@ -2433,7 +2434,7 @@ local function ApplyCollapsedState()
         Tooltip.Hide()
     end
 
-    local expandedHeight = PanelExpandedHeight or (PanelDefaultBottom - PanelDefaultTop)
+    local expandedHeight = PanelExpandedHeight or (K.PanelDefaultBottom - K.PanelDefaultTop)
     local width = PanelExpandedWidth or Layout.MinimumWidth()
     if PanelCollapsed then
         width = Layout.CollapsedWidth()
@@ -2849,7 +2850,7 @@ function Layout.Reanchor()
         LayoutHelpers.AtLeftTopIn(PanelSummary, client, left, 4)
     end
     if PanelJobsLine then
-        LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, left, 4 + PanelRowHeight)
+        LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, left, 4 + K.PanelRowHeight)
     end
     if PanelRowsGroup then
         LayoutHelpers.AtLeftTopIn(PanelRowsGroup, client, left, PanelLayout.RowsTop)
@@ -3042,7 +3043,7 @@ local function AnimateVisuals(delta)
 
     AnimationClock = AnimationClock + delta
     AnimationFrame = AnimationFrame + 1
-    if math.mod(AnimationFrame, AnimateEveryFrames) ~= 0 then
+    if math.mod(AnimationFrame, K.AnimateEveryFrames) ~= 0 then
         return
     end
 
@@ -3053,8 +3054,8 @@ local function AnimateVisuals(delta)
     -- the centre is dark once the bands have passed. The phase is an edge
     -- fraction, which keeps all four edges synchronised regardless of length.
     -- A cold zone stays a still frame.
-    local cycle = math.mod(AnimationClock / PulsePeriodSeconds, 1)
-    local bandLength = PulseBandFraction * math.sin(3.14159265 * cycle)
+    local cycle = math.mod(AnimationClock / K.PulsePeriodSeconds, 1)
+    local bandLength = K.PulseBandFraction * math.sin(3.14159265 * cycle)
     for _, visual in pairs(Visuals) do
         if not visual.Hidden and not visual.Cold then
             local comets = visual.Comets
@@ -3292,7 +3293,7 @@ local function DrawPreviewSegment(dragger, first, second)
         second,
         1,
         "ffffff00",
-        PreviewThickness
+        K.PreviewThickness
     )
     table.insert(dragger.PreviewLines, shape)
 end
@@ -3304,11 +3305,11 @@ local function DrawRectanglePreview(dragger, endPoint)
         return
     end
 
-    if table.getn(dragger.PreviewLines) ~= RectangleVertexCount then
+    if table.getn(dragger.PreviewLines) ~= K.RectangleVertexCount then
         DestroyPreviewLines(dragger)
-        for index = 1, RectangleVertexCount do
+        for index = 1, K.RectangleVertexCount do
             local nextIndex = index + 1
-            if nextIndex > RectangleVertexCount then
+            if nextIndex > K.RectangleVertexCount then
                 nextIndex = 1
             end
             DrawPreviewSegment(dragger, corners[index], corners[nextIndex])
@@ -3316,9 +3317,9 @@ local function DrawRectanglePreview(dragger, endPoint)
         return
     end
 
-    for index = 1, RectangleVertexCount do
+    for index = 1, K.RectangleVertexCount do
         local nextIndex = index + 1
-        if nextIndex > RectangleVertexCount then
+        if nextIndex > K.RectangleVertexCount then
             nextIndex = 1
         end
 
@@ -3334,11 +3335,11 @@ local function GetFinalRectangle(first, second)
         return false, "Could not read the rectangle corners"
     end
 
-    if width < MinimumRectangleSideLength or height < MinimumRectangleSideLength then
+    if width < K.MinimumRectangleSideLength or height < K.MinimumRectangleSideLength then
         return false, "Each rectangle side must be at least 1 map unit"
     end
 
-    if width * height < MinimumRectangleArea then
+    if width * height < K.MinimumRectangleArea then
         return false, "The rectangle is too small to create a domain"
     end
 
@@ -3450,7 +3451,7 @@ local DeleteClickDragger = Class(Dragger) {
     OnMove = function(self, screenX, screenY)
         local dx = screenX - self.StartX
         local dy = screenY - self.StartY
-        if dx * dx + dy * dy > MinimumClickMovementSquared then
+        if dx * dx + dy * dy > K.MinimumClickMovementSquared then
             self.Moved = true
         end
     end,
@@ -3597,15 +3598,15 @@ local function HandlePanelWheelRotation(rotation)
         return
     end
 
-    local notches = math.floor(math.abs(rotation) / WheelNotchRotation)
+    local notches = math.floor(math.abs(rotation) / K.WheelNotchRotation)
     if notches < 1 then
         notches = 1
     end
-    if notches > PanelWheelNotchLimit then
-        notches = PanelWheelNotchLimit
+    if notches > K.PanelWheelNotchLimit then
+        notches = K.PanelWheelNotchLimit
     end
 
-    local step = notches * PanelWheelStep
+    local step = notches * K.PanelWheelStep
     if rotation > 0 then
         -- Wheel up shows earlier rows.
         ScrollPanel(-step)
@@ -3634,10 +3635,10 @@ local function CreatePanelWindow(parent)
         false,   -- size stays adjustable
         false,   -- position starts unlocked
         PanelPreferenceId,
-        PanelDefaultLeft,
-        PanelDefaultTop,
-        PanelDefaultBottom,
-        PanelDefaultRight
+        K.PanelDefaultLeft,
+        K.PanelDefaultTop,
+        K.PanelDefaultBottom,
+        K.PanelDefaultRight
     )
     if not ok or not panel then
         WARN("Supreme Commander Domain E2: could not create the domain panel: " .. tostring(panel))
@@ -3658,7 +3659,7 @@ local function CreatePanelWindow(parent)
         -- the window chrome. SetWindowAlpha walks the frame texture group only -
         -- the client group (buttons, rows) keeps full contrast, which is exactly
         -- what a readable translucent panel needs.
-        Panel:SetWindowAlpha(PanelWindowAlpha)
+        Panel:SetWindowAlpha(K.PanelWindowAlpha)
     end
     if type(Panel.SetMinimumResize) == "function" then
         -- Folded, the panel is just the button column; expanding widens it.
@@ -3747,7 +3748,7 @@ local function CreatePanelTexts(client)
     -- width (which also carries the side chrome since v60).
     local columnLeft = Layout.Column() + PanelLayout.ListGap
 
-    PanelSummary = UIUtil.CreateText(client, "", PanelRowFontSize, UIUtil.bodyFont, true)
+    PanelSummary = UIUtil.CreateText(client, "", K.PanelRowFontSize, UIUtil.bodyFont, true)
     PanelSummary:DisableHitTest()
     LayoutHelpers.AtLeftTopIn(PanelSummary, client, columnLeft, 4)
     BindTextToColumn(PanelSummary)
@@ -3755,14 +3756,14 @@ local function CreatePanelTexts(client)
         return LocaleText("tipSummaryTitle"), LocaleText("tipSummaryBody")
     end, 4)
 
-    PanelJobsLine = UIUtil.CreateText(client, "", PanelRowFontSize - 1, UIUtil.bodyFont, true)
+    PanelJobsLine = UIUtil.CreateText(client, "", K.PanelRowFontSize - 1, UIUtil.bodyFont, true)
     PanelJobsLine:DisableHitTest()
     PanelJobsLine:SetColor(PanelColorDim)
-    LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, columnLeft, 4 + PanelRowHeight)
+    LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, columnLeft, 4 + K.PanelRowHeight)
     BindTextToColumn(PanelJobsLine)
     Tooltip.Attach(PanelJobsLine, function()
         return LocaleText("tipJobsTitle"), LocaleText("tipJobsBody")
-    end, 4 + PanelRowHeight)
+    end, 4 + K.PanelRowHeight)
 end
 
 local function CreatePanelRowsGroup(client)

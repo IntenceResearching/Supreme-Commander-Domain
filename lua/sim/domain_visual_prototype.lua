@@ -21,48 +21,49 @@ local RosterCycle = false
 -- No cap on the number of domains: the player decides how many areas to mark.
 -- Cost stays linear in domains (one scan slice each, memoised per pass), so a
 -- careless player pays with frames, not with a hidden refusal.
-local RectangleVertexCount = 4
-local MinimumRectangleSideLength = 1
-local MinimumRectangleArea = 16
-local MinimumVertexSpacingSquared = 0.0625
+local K = {}
+K.RectangleVertexCount = 4
+K.MinimumRectangleSideLength = 1
+K.MinimumRectangleArea = 16
+K.MinimumVertexSpacingSquared = 0.0625
 -- A unit within this squared 2D distance of a move target counts as already
 -- standing at it and does not receive a redundant order.
-local MoveTargetArriveDistanceSquared = 1.0
-local BoundaryTolerance = 0.01
+K.MoveTargetArriveDistanceSquared = 1.0
+K.BoundaryTolerance = 0.01
 -- FAF's shared command mapping uses commandType 2 for a normal Move order.
-local MoveCommandType = 2
-local MoveTargetTolerance = 0.05
+K.MoveCommandType = 2
+K.MoveTargetTolerance = 0.05
 -- Auto-recruit fills a domain up to this many members while it has no
 -- explicit (manually assigned) staff, preferring the highest tech tier.
-local AutoRecruitTarget = 3
+K.AutoRecruitTarget = 3
 
 -- E4 job engine (JOBS.md): structure rebuild / assist / repair. Every piece of
 -- job work runs on the RosterTick cadence (RosterTickIntervalTicks), never per
 -- tick, and each bound below exists so mod-side cost stays fixed no matter how
 -- much a player builds: one structure enumeration per owner per tick, O(4) AABB
 -- bounds checks, a per-domain state budget, capped jobs and a capped journal.
-local RepairHealthThreshold = 0.95        -- structures below this hp ratio get a repair job
-local JobWorkerCap = 6                    -- baseline job workers per domain (independent of AutoRecruitTarget)
-local MaxRebuildJobsPerDomain = 8         -- baseline active rebuild slots inside MaxJobsPerDomain
+K.RepairHealthThreshold = 0.95  -- structures below this hp ratio get a repair job
+K.JobWorkerCap = 6  -- baseline job workers per domain (independent of AutoRecruitTarget)
+K.MaxRebuildJobsPerDomain = 8  -- baseline active rebuild slots inside MaxJobsPerDomain
 -- A perimeter wall row is drawn on the domain border, so half its segments sit
 -- a few tenths of a metre outside the rectangle. Without a margin those cells
 -- are never tracked, never repaired and never rebuilt (game_28256372: one wall
 -- segment of a rebuilt line stayed destroyed). Two metres keeps the zone tight
 -- while covering the widest structure skirt we care about.
-local DomainEdgeMargin = 2
-local ScanNoticeLogLimit = 12               -- bounded "why not rebuilt" notices per game
+K.DomainEdgeMargin = 2
+K.ScanNoticeLogLimit = 12  -- bounded "why not rebuilt" notices per game
 local ScanNoticesLogged = 0
-local BlueprintOrderLogLimit = 24           -- bounded blueprint provenance lines per game
-local MaxPendingRebuildsPerDomain = 512   -- backlog so large perimeter walls never lose destroyed segments
-local MaxWorkersPerRebuildJob = 4         -- escalation ceiling for rebuild / manual assist jobs
-local MaxWorkersPerRepairJob = 2          -- solo repair (1) with weak post-start assist (+1 max -> 2)
-local RepairStallWindowScans = 3          -- 3 scans (15s) of active stalled repair before +1 helper
-local RepairSlowAssistWindowScans = 6     -- 6 scans (30s) of continuous solo active repair before +1 helper
-local RebuildStallWindowScans = 1         -- 1 scan (5s) of stalled active build before +1 helper
-local RebuildAssistIntervalScans = 2      -- 2 scans (10s) of active build after all workers start before +1 helper
-local WorkerArriveRadiusSq = 100          -- fallback arrival radius (10 m) only for minimal mocks lacking GetFocusUnit
-local RebuildExactCellSnapSq = 0.25       -- 0.5 m exact-cell snap (strictly < 1.0 m adjacent 1x1 wall spacing)
-local RebuildDowngradeSnapSq = 1.0        -- 1.0 m snap only when upgrade-chain downgrade shifts skirt parity
+K.BlueprintOrderLogLimit = 24  -- bounded blueprint provenance lines per game
+K.MaxPendingRebuildsPerDomain = 512  -- backlog so large perimeter walls never lose destroyed segments
+K.MaxWorkersPerRebuildJob = 4  -- escalation ceiling for rebuild / manual assist jobs
+K.MaxWorkersPerRepairJob = 2  -- solo repair (1) with weak post-start assist (+1 max -> 2)
+K.RepairStallWindowScans = 3  -- 3 scans (15s) of active stalled repair before +1 helper
+K.RepairSlowAssistWindowScans = 6  -- 6 scans (30s) of continuous solo active repair before +1 helper
+K.RebuildStallWindowScans = 1  -- 1 scan (5s) of stalled active build before +1 helper
+K.RebuildAssistIntervalScans = 2  -- 2 scans (10s) of active build after all workers start before +1 helper
+K.WorkerArriveRadiusSq = 100  -- fallback arrival radius (10 m) only for minimal mocks lacking GetFocusUnit
+K.RebuildExactCellSnapSq = 0.25  -- 0.5 m exact-cell snap (strictly < 1.0 m adjacent 1x1 wall spacing)
+K.RebuildDowngradeSnapSq = 1.0  -- 1.0 m snap only when upgrade-chain downgrade shifts skirt parity
 -- v47 tier cascade: a rebuild asks for the building the domain lost, and only an
 -- engineer that can place THAT blueprint gets it for the first two minutes - a
 -- busy engineer of the right tier is worth waiting for. After that one tier lower
@@ -120,12 +121,12 @@ Cascade.Read = {
     end,
 }
 
-local RebuildDroughtThresholdScans = 12   -- 12 scans (60s = 1 min) without a completed rebuild starts +1/5s cap ramp
-local MaxDynamicJobWorkerCap = 128        -- safety ceiling for dynamic 1:1 destroyed-building offer scaling
-local AbandonedBuildWaitScans = 3         -- 3 scans (15s) of zero progress after initial builder died before takeover
-local JobTickBudget = 8                   -- baseline max job state transitions per domain per tick
-local MaxJobsPerDomain = 12               -- baseline cap on simultaneous active jobs per domain
-local ModJournalCap = 512                 -- rebuild-journal entries (FIFO, bounded memory)
+K.RebuildDroughtThresholdScans = 12  -- 12 scans (60s = 1 min) without a completed rebuild starts +1/5s cap ramp
+K.MaxDynamicJobWorkerCap = 128  -- safety ceiling for dynamic 1:1 destroyed-building offer scaling
+K.AbandonedBuildWaitScans = 3  -- 3 scans (15s) of zero progress after initial builder died before takeover
+K.JobTickBudget = 8  -- baseline max job state transitions per domain per tick
+K.MaxJobsPerDomain = 12  -- baseline cap on simultaneous active jobs per domain
+K.ModJournalCap = 512  -- rebuild-journal entries (FIFO, bounded memory)
 local JobCompletionPolicy = "centre"      -- after a job: "idle" or "centre" (walk home)
 local PendingQueueToken = {}              -- sentinel when Issue* returns nil and queue _c_object is delayed
 
@@ -137,12 +138,12 @@ local PendingQueueToken = {}              -- sentinel when Issue* returns nil an
 -- a domain scan only ever touches its own structures through a shared
 -- per-pass snapshot. Net effect: pass cost is O(structures + engineers) engine
 -- calls instead of O(domains x structures) and is spread over 50 ticks.
-local RosterScanIntervalTicks = 50        -- one full scan per domain every 50 ticks (5 s)
-local RosterSliceCount = 10               -- engine slices per scan pass
+K.RosterScanIntervalTicks = 50  -- one full scan per domain every 50 ticks (5 s)
+K.RosterSliceCount = 10  -- engine slices per scan pass
 -- Lazy pathing: unit:CanPathTo is a C++ navmesh query, so it is only asked for
 -- the candidates that are actually about to receive an order.
-local MaxPathProbesPerJob = 3             -- bounded navmesh probes per job per pass
-local MaxPathProbesPerRecruit = 3         -- bounded navmesh probes per domain recruit per pass
+K.MaxPathProbesPerJob = 3  -- bounded navmesh probes per job per pass
+K.MaxPathProbesPerRecruit = 3  -- bounded navmesh probes per domain recruit per pass
 
 -- The memo lives for exactly one scan pass: it is created when a pass starts
 -- and dropped when the pass ends, so no unit state can ever leak between scans.
@@ -227,13 +228,13 @@ local function IsEngineFunction(value)
 end
 
 -- FAF's Lua runtime does not expose math.huge; this generous limit also rejects infinities.
-local MaximumFiniteInput = 1000000000
+K.MaximumFiniteInput = 1000000000
 
 local function IsFiniteNumber(value)
     return type(value) == "number"
         and value == value
-        and value >= -MaximumFiniteInput
-        and value <= MaximumFiniteInput
+        and value >= -K.MaximumFiniteInput
+        and value <= K.MaximumFiniteInput
 end
 
 local function GetRequestingArmy()
@@ -282,7 +283,7 @@ local function DistanceSquared2D(a, b)
 end
 
 local function IsAxisAlignedRectangle(points)
-    if type(points) ~= "table" or table.getn(points) ~= RectangleVertexCount then
+    if type(points) ~= "table" or table.getn(points) ~= K.RectangleVertexCount then
         return false
     end
 
@@ -291,7 +292,7 @@ local function IsAxisAlignedRectangle(points)
     local minZ = false
     local maxZ = false
 
-    for index = 1, RectangleVertexCount do
+    for index = 1, K.RectangleVertexCount do
         local point = points[index]
         if type(point) ~= "table"
             or not IsFiniteNumber(point[1])
@@ -316,14 +317,14 @@ local function IsAxisAlignedRectangle(points)
         end
     end
 
-    if maxX - minX < MinimumRectangleSideLength
-        or maxZ - minZ < MinimumRectangleSideLength
+    if maxX - minX < K.MinimumRectangleSideLength
+        or maxZ - minZ < K.MinimumRectangleSideLength
     then
         return false
     end
 
     local seenCorners = {}
-    for index = 1, RectangleVertexCount do
+    for index = 1, K.RectangleVertexCount do
         local point = points[index]
         local x = point[1]
         local z = point[3]
@@ -352,14 +353,14 @@ local function Orientation(a, b, c)
 end
 
 local function IsPointOnSegment(point, a, b)
-    if math.abs(Orientation(a, b, point)) > BoundaryTolerance then
+    if math.abs(Orientation(a, b, point)) > K.BoundaryTolerance then
         return false
     end
 
-    return point[1] >= math.min(a[1], b[1]) - BoundaryTolerance
-        and point[1] <= math.max(a[1], b[1]) + BoundaryTolerance
-        and point[3] >= math.min(a[3], b[3]) - BoundaryTolerance
-        and point[3] <= math.max(a[3], b[3]) + BoundaryTolerance
+    return point[1] >= math.min(a[1], b[1]) - K.BoundaryTolerance
+        and point[1] <= math.max(a[1], b[1]) + K.BoundaryTolerance
+        and point[3] >= math.min(a[3], b[3]) - K.BoundaryTolerance
+        and point[3] <= math.max(a[3], b[3]) + K.BoundaryTolerance
 end
 
 local function SegmentsIntersect(a, b, c, d)
@@ -368,19 +369,19 @@ local function SegmentsIntersect(a, b, c, d)
     local cdA = Orientation(c, d, a)
     local cdB = Orientation(c, d, b)
 
-    local abCrosses = (abC > BoundaryTolerance and abD < -BoundaryTolerance)
-        or (abC < -BoundaryTolerance and abD > BoundaryTolerance)
-    local cdCrosses = (cdA > BoundaryTolerance and cdB < -BoundaryTolerance)
-        or (cdA < -BoundaryTolerance and cdB > BoundaryTolerance)
+    local abCrosses = (abC > K.BoundaryTolerance and abD < -K.BoundaryTolerance)
+        or (abC < -K.BoundaryTolerance and abD > K.BoundaryTolerance)
+    local cdCrosses = (cdA > K.BoundaryTolerance and cdB < -K.BoundaryTolerance)
+        or (cdA < -K.BoundaryTolerance and cdB > K.BoundaryTolerance)
 
     if abCrosses and cdCrosses then
         return true
     end
 
-    return (math.abs(abC) <= BoundaryTolerance and IsPointOnSegment(c, a, b))
-        or (math.abs(abD) <= BoundaryTolerance and IsPointOnSegment(d, a, b))
-        or (math.abs(cdA) <= BoundaryTolerance and IsPointOnSegment(a, c, d))
-        or (math.abs(cdB) <= BoundaryTolerance and IsPointOnSegment(b, c, d))
+    return (math.abs(abC) <= K.BoundaryTolerance and IsPointOnSegment(c, a, b))
+        or (math.abs(abD) <= K.BoundaryTolerance and IsPointOnSegment(d, a, b))
+        or (math.abs(cdA) <= K.BoundaryTolerance and IsPointOnSegment(a, c, d))
+        or (math.abs(cdB) <= K.BoundaryTolerance and IsPointOnSegment(b, c, d))
 end
 
 local function GetSignedArea(polygon)
@@ -423,8 +424,8 @@ local function IsSimplePolygon(polygon)
         local followingZ = following[3] - current[3]
         local directionsOverlap = previousX * followingX + previousZ * followingZ
 
-        if math.abs(Orientation(previous, current, following)) <= BoundaryTolerance
-            and directionsOverlap > BoundaryTolerance
+        if math.abs(Orientation(previous, current, following)) <= K.BoundaryTolerance
+            and directionsOverlap > K.BoundaryTolerance
         then
             return false
         end
@@ -466,7 +467,7 @@ local function ReadRectangle(data)
     end
 
     local rawCount = table.getn(data.Polygon)
-    if rawCount ~= RectangleVertexCount or not IsAxisAlignedRectangle(data.Polygon) then
+    if rawCount ~= K.RectangleVertexCount or not IsAxisAlignedRectangle(data.Polygon) then
         return false
     end
 
@@ -497,13 +498,13 @@ local function ReadRectangle(data)
 
         local normalizedPoint = { x, surface + 0.25, z }
         local previous = polygon[table.getn(polygon)]
-        if not previous or DistanceSquared2D(previous, normalizedPoint) >= MinimumVertexSpacingSquared then
+        if not previous or DistanceSquared2D(previous, normalizedPoint) >= K.MinimumVertexSpacingSquared then
             table.insert(polygon, normalizedPoint)
         end
     end
 
     local count = table.getn(polygon)
-    if count >= 3 and DistanceSquared2D(polygon[1], polygon[count]) < MinimumVertexSpacingSquared then
+    if count >= 3 and DistanceSquared2D(polygon[1], polygon[count]) < K.MinimumVertexSpacingSquared then
         -- Keep the sequence dense so table.getn is well-defined in FAF Lua.
         local trimmedPolygon = {}
         for index = 1, count - 1 do
@@ -513,12 +514,12 @@ local function ReadRectangle(data)
         count = count - 1
     end
 
-    if count ~= RectangleVertexCount then
+    if count ~= K.RectangleVertexCount then
         return false
     end
 
     local area = GetSignedArea(polygon)
-    if math.abs(area) < MinimumRectangleArea or not IsSimplePolygon(polygon) then
+    if math.abs(area) < K.MinimumRectangleArea or not IsSimplePolygon(polygon) then
         return false
     end
 
@@ -581,7 +582,7 @@ local function PublishUpsert(domain)
             Owner = domain.Owner,
             Polygon = polygon,
             StaffCount = CountMembers(domain),
-            StaffTarget = AutoRecruitTarget,
+            StaffTarget = K.AutoRecruitTarget,
             Active = domain.Active and true or false,
         },
     })
@@ -597,15 +598,15 @@ end
 
 local function IsMoveCommand(command)
     return type(command) == "table"
-        and command.commandType == MoveCommandType
+        and command.commandType == K.MoveCommandType
         and IsFiniteNumber(command.x)
         and IsFiniteNumber(command.z)
 end
 
 local function IsMoveTargetCommand(command, position)
     return IsMoveCommand(command)
-        and math.abs(command.x - position[1]) <= MoveTargetTolerance
-        and math.abs(command.z - position[3]) <= MoveTargetTolerance
+        and math.abs(command.x - position[1]) <= K.MoveTargetTolerance
+        and math.abs(command.z - position[3]) <= K.MoveTargetTolerance
 end
 
 function Moves.IsTracked(command, record)
@@ -745,7 +746,7 @@ local RosterMonitorActive = false
 --- cannot simply be another `local`.
 local RosterWatch = {
     LastTick = 0,           -- v19 watchdog heartbeat
-    StaleTicks = RosterScanIntervalTicks * 6,
+    StaleTicks = K.RosterScanIntervalTicks * 6,
     Misses = 0,             -- slices in a row without a readable tick
     MissLimit = 6,          -- about three seconds of a dead simulation
     Teardown = false,       -- the scan thread bowed out for good
@@ -890,14 +891,14 @@ end
 -- One scan pass is spread over RosterSliceCount engine ticks: every domain is
 -- still revisited exactly once per RosterScanIntervalTicks (5 s), but the Sim
 -- never has to run the whole roster + job engine in a single frame.
-local RosterSliceTicks = math.floor(RosterScanIntervalTicks / RosterSliceCount)
+local RosterSliceTicks = math.floor(K.RosterScanIntervalTicks / K.RosterSliceCount)
 if RosterSliceTicks < 1 then
     RosterSliceTicks = 1
 end
 
 local function MonitorRoster()
     while RosterMonitorActive and not RosterWatch.OomPaused do
-        for sliceIndex = 0, RosterSliceCount - 1 do
+        for sliceIndex = 0, K.RosterSliceCount - 1 do
             if not RosterMonitorActive or RosterWatch.OomPaused then
                 RosterCycle = false
                 Memo = false
@@ -1033,10 +1034,10 @@ function Create(data)
 
     -- Precomputed axis-aligned bounds: domains are validated rectangles, so
     -- the AABB is exact and structure containment checks cost four compares.
-    local minX = MaximumFiniteInput
-    local maxX = -MaximumFiniteInput
-    local minZ = MaximumFiniteInput
-    local maxZ = -MaximumFiniteInput
+    local minX = K.MaximumFiniteInput
+    local maxX = -K.MaximumFiniteInput
+    local minZ = K.MaximumFiniteInput
+    local maxZ = -K.MaximumFiniteInput
     for index = 1, table.getn(polygon) do
         local point = polygon[index]
         if point[1] < minX then minX = point[1] end
@@ -1068,7 +1069,7 @@ function Create(data)
         JobWorkersCount = 0,        -- sum of workers across this domain's jobs
         RebuildDroughtStartTick = false, -- first scan tick of current rebuild drought
         RebuildDroughtBonus = 0,    -- +1/5s extra worker offer cap accumulated after 1 min drought
-        LastLoggedWorkerCap = JobWorkerCap,
+        LastLoggedWorkerCap = K.JobWorkerCap,
         Bounds = { MinX = minX, MaxX = maxX, MinZ = minZ, MaxZ = maxZ },
     }
     NextDomainId = NextDomainId + 1
@@ -1470,7 +1471,7 @@ local function CheckDomainMoveCandidate(unit, owner, domain, target, pathVerifie
         -- somewhere inside the polygon must not suppress the walk to that
         -- point (game_28251332:37 of 38 assigned units received no move).
         -- Only skip when the unit already stands at the selected point.
-        if DistanceSquared2D(currentPosition, target) < MoveTargetArriveDistanceSquared then
+        if DistanceSquared2D(currentPosition, target) < K.MoveTargetArriveDistanceSquared then
             return false, "unit is already at the selected point"
         end
 
@@ -2007,13 +2008,13 @@ end
 --- lives further down the file next to the job engine).
 local function RecruitWorkRoom(job)
     if job.Kind == "repair" then
-        return MaxWorkersPerRepairJob
+        return K.MaxWorkersPerRepairJob
     end
     if job.Kind == "rebuild" and job.Target == false then
         return 1
     end
 
-    return MaxWorkersPerRebuildJob
+    return K.MaxWorkersPerRebuildJob
 end
 
 --- v37: the tasks of one domain ordered by their walk from its centre, cached
@@ -2130,7 +2131,7 @@ function RecruitWork.Better(domain, unit, position, center)
     for index = 1, table.getn(list) do
         local entry = list[index]
         local other = entry.Domain
-        if other.Id ~= domain.Id and CountMembers(other) < AutoRecruitTarget then
+        if other.Id ~= domain.Id and CountMembers(other) < K.AutoRecruitTarget then
             local otherScore = RecruitWorkWalk(other, unit, position, entry.X, entry.Z)
             local better = otherScore < myScore - 0.25
                 or (otherScore <= myScore + 0.25 and other.Id < domain.Id)
@@ -2176,7 +2177,7 @@ local function AutoRecruitForDomain(domain)
         -- A fresh or fully emptied domain may drop stale manual exclusions.
         domain.AutoExcluded = {}
     end
-    if count >= AutoRecruitTarget then
+    if count >= K.AutoRecruitTarget then
         return 0
     end
 
@@ -2252,7 +2253,7 @@ local function AutoRecruitForDomain(domain)
     local alreadyInside = 0
     local pathProbes = 0
     for index = 1, table.getn(eligible) do
-        if CountMembers(domain) >= AutoRecruitTarget then
+        if CountMembers(domain) >= K.AutoRecruitTarget then
             break
         end
 
@@ -2269,7 +2270,7 @@ local function AutoRecruitForDomain(domain)
             -- query at all; moving one in needs a single bounded probe.
             local pathOk = deferToNeighbour ~= true
             if pathOk and not entry.Inside then
-                if pathProbes >= MaxPathProbesPerRecruit then
+                if pathProbes >= K.MaxPathProbesPerRecruit then
                     pathOk = false
                 else
                     pathProbes = pathProbes + 1
@@ -2312,7 +2313,7 @@ local function AutoRecruitForDomain(domain)
             recruited,
             moved,
             alreadyInside,
-            AutoRecruitTarget
+            K.AutoRecruitTarget
         ))
     end
 
@@ -2943,7 +2944,7 @@ local JobsMetrics = {
 -- RosterTickSlice, killed MonitorRoster at 00:14 and no structure in domains 2
 -- and 4-12 was ever rebuilt again. Every unit of scan work now runs under pcall
 -- and failures are counted and logged at a bounded rate.
-local ErrorLogLimit = 5
+K.ErrorLogLimit = 5
 ReportScanError = function(context, err)
     JobsMetrics.Errors = JobsMetrics.Errors + 1
     if RosterWatch.IsOom(err) then
@@ -2951,7 +2952,7 @@ ReportScanError = function(context, err)
         -- already-interned static line (guarded, in case WARN itself fails),
         -- then release the monitor thread and the pass memo so the GC can
         -- reclaim them instead of hammering the exhausted heap every 5 s.
-        if JobsMetrics.ErrorLogs < ErrorLogLimit then
+        if JobsMetrics.ErrorLogs < K.ErrorLogLimit then
             JobsMetrics.ErrorLogs = JobsMetrics.ErrorLogs + 1
             pcall(WARN, "Supreme Commander Domain E4: out of memory - roster scan paused to free Lua heap")
         end
@@ -2978,7 +2979,7 @@ ReportScanError = function(context, err)
         MemoDepth = 0
         return
     end
-    if JobsMetrics.ErrorLogs < ErrorLogLimit then
+    if JobsMetrics.ErrorLogs < K.ErrorLogLimit then
         JobsMetrics.ErrorLogs = JobsMetrics.ErrorLogs + 1
         WARN(string.format(
             "Supreme Commander Domain E4: %s failed (contained): %s",
@@ -3033,7 +3034,7 @@ end
 -- so its record still said BeingBuilt and the rebuild was never re-issued).
 -- The domain drops its whole table when it is removed, and the cap keeps a
 -- perimeter wall line bounded.
-local CompletedPositionCap = 512
+K.CompletedPositionCap = 512
 
 -- One table instead of three locals: ScanStructuresForDomain is close to
 -- Lua 5.0's 32-upvalue ceiling (see VAULT.md, v24), so cheap helpers are
@@ -3048,7 +3049,7 @@ function ScanMemory.MarkCompleted(domain, pKey)
     if domain.CompletedPositions[pKey] ~= nil then
         return
     end
-    if (domain.CompletedPositionsCount or 0) >= CompletedPositionCap then
+    if (domain.CompletedPositionsCount or 0) >= K.CompletedPositionCap then
         return
     end
     domain.CompletedPositions[pKey] = true
@@ -3577,7 +3578,7 @@ local function RecordModBuild(domain, position, blueprintId)
     table.insert(JournalOrder, key)
 
     -- Bounded memory: FIFO eviction no matter how many orders we issue.
-    while table.getn(JournalOrder) > ModJournalCap do
+    while table.getn(JournalOrder) > K.ModJournalCap do
         local evicted = table.remove(JournalOrder, 1)
         if ModBuildJournal[evicted] ~= nil then
             ModBuildJournal[evicted] = nil
@@ -4964,15 +4965,15 @@ end
 local function GetDomainWorkerOfferCap(domain)
     local bonus = domain.RebuildDroughtBonus or 0
     if bonus <= 0 then
-        return JobWorkerCap
+        return K.JobWorkerCap
     end
 
     local unrebuilt = CountUnrebuiltStructures(domain)
     local oneToOneCeiling = math.min(
-        MaxDynamicJobWorkerCap,
-        math.max(JobWorkerCap, unrebuilt)
+        K.MaxDynamicJobWorkerCap,
+        math.max(K.JobWorkerCap, unrebuilt)
     )
-    local cap = JobWorkerCap + bonus
+    local cap = K.JobWorkerCap + bonus
     if cap > oneToOneCeiling then
         cap = oneToOneCeiling
     end
@@ -4981,39 +4982,39 @@ end
 
 local function GetEffectiveMaxRebuildJobs(domain)
     local offerCap = GetDomainWorkerOfferCap(domain)
-    if offerCap > MaxRebuildJobsPerDomain then
+    if offerCap > K.MaxRebuildJobsPerDomain then
         return offerCap
     end
-    return MaxRebuildJobsPerDomain
+    return K.MaxRebuildJobsPerDomain
 end
 
 local function GetEffectiveMaxJobs(domain)
     local rebuildCap = GetEffectiveMaxRebuildJobs(domain)
     local needed = rebuildCap + 4
-    if needed > MaxJobsPerDomain then
+    if needed > K.MaxJobsPerDomain then
         return needed
     end
-    return MaxJobsPerDomain
+    return K.MaxJobsPerDomain
 end
 
 local function GetEffectiveJobTickBudget(domain)
     local offerCap = GetDomainWorkerOfferCap(domain)
-    if offerCap > JobTickBudget then
+    if offerCap > K.JobTickBudget then
         return offerCap
     end
-    return JobTickBudget
+    return K.JobTickBudget
 end
 
 local function GetMaxWorkersForJob(job)
     if job.Kind == "repair" then
-        return MaxWorkersPerRepairJob
+        return K.MaxWorkersPerRepairJob
     end
     if job.Kind == "rebuild" and job.Target == false then
         -- Only one builder may walk to place an unplaced foundation.
         return 1
     end
 
-    return MaxWorkersPerRebuildJob
+    return K.MaxWorkersPerRebuildJob
 end
 
 local ReleaseJobWorker
@@ -5159,7 +5160,7 @@ local function EnqueuePendingRebuild(domain, key, position, blueprintId)
             return false
         end
     end
-    if table.getn(pending) >= MaxPendingRebuildsPerDomain then
+    if table.getn(pending) >= K.MaxPendingRebuildsPerDomain then
         return false
     end
 
@@ -5371,7 +5372,7 @@ local function IssueJobOrder(domain, job, unit, resolvedBpId)
     local trackedToken = ExtractIssuedOrderToken(unit, returnedToken)
 
     if buildBpId and job.Target == false then
-        if job.OrderedBlueprintId ~= buildBpId and (JobsMetrics.BlueprintOrders or 0) < BlueprintOrderLogLimit then
+        if job.OrderedBlueprintId ~= buildBpId and (JobsMetrics.BlueprintOrders or 0) < K.BlueprintOrderLogLimit then
             -- Provenance for the next log: "rebuilt T2 where a T1 stands" can
             -- only be answered if the ordered blueprint is written down.
             JobsMetrics.BlueprintOrders = (JobsMetrics.BlueprintOrders or 0) + 1
@@ -5584,7 +5585,7 @@ local function CollectJobCandidates(domain, job)
                     -- squared distance and only the ones about to be given
                     -- the order get path-checked in AssignJobWorker.
                     local pos = ReadUnitPosition(unit)
-                    local dist = MaximumFiniteInput
+                    local dist = K.MaximumFiniteInput
                     if pos then
                         dist = DistanceSquared2D(pos, job.Pos)
                     end
@@ -5642,7 +5643,7 @@ local function WorkerTokenMatchesSoleOrder(unit, workerRec)
     end
 
     if token == PendingQueueToken then
-        return queue[1].commandType ~= MoveCommandType
+        return queue[1].commandType ~= K.MoveCommandType
     end
 
     return queue[1]._c_object == token
@@ -5777,7 +5778,7 @@ local function AssignJobWorker(domain, job)
             -- The window starts at PathProbeOffset, so the walk must stop at the
             -- end of the list instead of counting to `total` from `offset`
             -- (v18 read candidates[total + 1] here).
-            while probes < MaxPathProbesPerJob and offset + step < total do
+            while probes < K.MaxPathProbesPerJob and offset + step < total do
                 local index = offset + step + 1
                 step = step + 1
                 local entry = candidates[index]
@@ -5842,7 +5843,7 @@ local function ClearOwnedToken(unit, workerRec)
     if token == PendingQueueToken then
         if queueCount == 1
             and type(queue[1]) == "table"
-            and queue[1].commandType ~= MoveCommandType
+            and queue[1].commandType ~= K.MoveCommandType
         then
             pcall(IssueClearCommands, { unit })
         end
@@ -6038,7 +6039,7 @@ WorkerHasStartedJob = function(job, unit)
         then
             return false
         end
-        return DistanceSquared2D(pos, job.Pos) <= WorkerArriveRadiusSq
+        return DistanceSquared2D(pos, job.Pos) <= K.WorkerArriveRadiusSq
     end)
 
     return ok and started == true
@@ -6150,7 +6151,7 @@ local function PruneJobWorkers(domain, job)
                     and qCount == 1
                     and type(queue[1]) == "table"
                     and queue[1]._c_object ~= nil
-                    and queue[1].commandType ~= MoveCommandType
+                    and queue[1].commandType ~= K.MoveCommandType
                 then
                     workerRec.Token = queue[1]._c_object
                 end
@@ -6980,7 +6981,7 @@ function Cascade.TryPreemptTier(domain, job)
     end
 
     local best, bestResolved = false, false
-    local bestScore, bestDist = false, MaximumFiniteInput
+    local bestScore, bestDist = false, K.MaximumFiniteInput
     local units = CollectAutoRecruitUnits(domain.Owner)
     for _, unit in pairs(units or {}) do
         if IsEntity(unit) and not unit.Dead and unit.Army == domain.Owner
@@ -7001,7 +7002,7 @@ function Cascade.TryPreemptTier(domain, job)
                     if pathRead and canPath ~= false then
                         local score = (exact and 1000 or 0) + tier * 100
                         local pos = ReadUnitPosition(unit)
-                        local dist = pos and DistanceSquared2D(pos, job.Pos) or MaximumFiniteInput
+                        local dist = pos and DistanceSquared2D(pos, job.Pos) or K.MaximumFiniteInput
                         if bestScore == false or score > bestScore
                             or (score == bestScore and dist < bestDist)
                         then
@@ -7392,7 +7393,7 @@ local function ProcessJob(domain, job)
                     FinishJob(domain, job, "shield recharged", false)
                     return
                 end
-            elseif rec.Hp >= RepairHealthThreshold then
+            elseif rec.Hp >= K.RepairHealthThreshold then
                 FinishJob(domain, job, "repaired", false)
                 return
             end
@@ -7513,9 +7514,9 @@ local function ProcessJob(domain, job)
                 -- assist (MaxWorkersPerRepairJob = 2) ONLY after actual repair
                 -- has stalled under fire/economy or dragged on for 30s with no
                 -- unstaffed rebuild waiting.
-                if not progressed and stallTicks >= RepairStallWindowScans then
+                if not progressed and stallTicks >= K.RepairStallWindowScans then
                     shouldEscalate = true
-                elseif activeTicks >= RepairSlowAssistWindowScans
+                elseif activeTicks >= K.RepairSlowAssistWindowScans
                     and not DomainHasRebuildNeedingWorkers(domain)
                 then
                     shouldEscalate = true
@@ -7523,9 +7524,9 @@ local function ProcessJob(domain, job)
             elseif job.Anchor or not DomainHasRebuildNeedingWorkers(domain) then
                 -- Staff unworked rebuilds 1:1 first; once every buildable
                 -- rebuild has a worker (or for manual anchors), ramp +1 helper.
-                if not progressed and stallTicks >= RebuildStallWindowScans then
+                if not progressed and stallTicks >= K.RebuildStallWindowScans then
                     shouldEscalate = true
-                elseif activeTicks >= RebuildAssistIntervalScans then
+                elseif activeTicks >= K.RebuildAssistIntervalScans then
                     shouldEscalate = true
                 end
             end
@@ -7758,22 +7759,22 @@ local function FindUnattachedRebuildForStructure(domain, unit, rec, jobTargets)
     local exact = jobs["rebuild:" .. PositionKey(rec.Pos)]
     if exact and exact.Kind == "rebuild" and exact.Target == false
         and BlueprintMatchesRebuildJob(rec.Bp, exact)
-        and DistanceSquared2D(exact.Pos, rec.Pos) <= RebuildExactCellSnapSq
+        and DistanceSquared2D(exact.Pos, rec.Pos) <= K.RebuildExactCellSnapSq
     then
         return exact
     end
 
     local best = false
-    local bestDist = RebuildDowngradeSnapSq + 0.01
+    local bestDist = K.RebuildDowngradeSnapSq + 0.01
     for _, job in pairs(jobs) do
         if job.Kind == "rebuild" and job.Target == false
             and BlueprintMatchesRebuildJob(rec.Bp, job)
         then
-            local maxSnapSq = RebuildExactCellSnapSq
+            local maxSnapSq = K.RebuildExactCellSnapSq
             if job.OrderedBlueprintId and job.BlueprintId
                 and job.OrderedBlueprintId ~= job.BlueprintId
             then
-                maxSnapSq = RebuildDowngradeSnapSq
+                maxSnapSq = K.RebuildDowngradeSnapSq
             end
             local dist = DistanceSquared2D(job.Pos, rec.Pos)
             if dist <= maxSnapSq and dist < bestDist then
@@ -8001,13 +8002,13 @@ local function UpdateDomainRebuildDrought(domain, seenCompletedByKey)
     else
         if not domain.RebuildDroughtStartTick then
             domain.RebuildDroughtStartTick = JobsTickCounter
-        elseif JobsTickCounter - domain.RebuildDroughtStartTick >= RebuildDroughtThresholdScans then
+        elseif JobsTickCounter - domain.RebuildDroughtStartTick >= K.RebuildDroughtThresholdScans then
             domain.RebuildDroughtBonus = (domain.RebuildDroughtBonus or 0) + 1
         end
 
         local maxExtra = math.max(
             0,
-            math.min(unrebuilt, MaxDynamicJobWorkerCap) - JobWorkerCap
+            math.min(unrebuilt, K.MaxDynamicJobWorkerCap) - K.JobWorkerCap
         )
         if (domain.RebuildDroughtBonus or 0) > maxExtra then
             domain.RebuildDroughtBonus = maxExtra
@@ -8023,7 +8024,7 @@ local function UpdateDomainRebuildDrought(domain, seenCompletedByKey)
         end
     end
 
-    if newCap ~= (domain.LastLoggedWorkerCap or JobWorkerCap) then
+    if newCap ~= (domain.LastLoggedWorkerCap or K.JobWorkerCap) then
         domain.LastLoggedWorkerCap = newCap
         LOG(string.format(
             "Supreme Commander Domain E4: domain %d worker offer cap set to %d (unrebuilt %d)",
@@ -8177,7 +8178,7 @@ local function CollectDomainStructureCandidates(domain, structures)
     for index = 1, total do
         local entry = structures[index]
         local pos = entry.Pos
-        if IsInsideBounds(domain, pos, DomainEdgeMargin) then
+        if IsInsideBounds(domain, pos, K.DomainEdgeMargin) then
             local snapshot = ReadStructureSnapshot(entry.Unit, pos)
             if snapshot then
                 table.insert(candidates, { Unit = entry.Unit, Snap = snapshot })
@@ -8291,7 +8292,7 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
         if snapshot and IsEntity(unit) and not unit.Dead then
             local pos = snapshot.Pos
             if IsFiniteNumber(pos[1]) and IsFiniteNumber(pos[3])
-                and IsInsideBounds(domain, pos, DomainEdgeMargin)
+                and IsInsideBounds(domain, pos, K.DomainEdgeMargin)
             then
                 local rec = {
                     -- Kept so the vanished-structure pass can still ask the unit
@@ -8621,7 +8622,7 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
                         else
                             rec.AbandonedSinceTick = prevRec.AbandonedSinceTick
                             rec.AbandonedProgress = prevRec.AbandonedProgress or rec.Progress
-                            if JobsTickCounter - rec.AbandonedSinceTick >= AbandonedBuildWaitScans then
+                            if JobsTickCounter - rec.AbandonedSinceTick >= K.AbandonedBuildWaitScans then
                                 local adoptKey = "rebuild:" .. key
                                 local adopted = CreateJob(
                                     domain,
@@ -8662,7 +8663,7 @@ local function ScanStructuresForDomain(domain, candidates, builderFocus)
     --    (most heavily damaged first, deterministic coordinates on ties).
     local damagedList = {}
     for unit, rec in pairs(seen) do
-        if not rec.BeingBuilt and rec.Hp < RepairHealthThreshold then
+        if not rec.BeingBuilt and rec.Hp < K.RepairHealthThreshold then
             table.insert(damagedList, { Unit = unit, Rec = rec })
         end
     end
@@ -8933,7 +8934,7 @@ end
 local function SplitDomainChunks(domains)
     local chunks = {}
     local total = table.getn(domains)
-    for index = 1, RosterSliceCount do
+    for index = 1, K.RosterSliceCount do
         chunks[index] = {}
     end
     if total == 0 then
@@ -8943,9 +8944,9 @@ local function SplitDomainChunks(domains)
     for index = 1, total do
         -- Spread domains evenly over the slices without ever putting more than
         -- one extra domain in an early slice.
-        local slot = math.floor((index - 1) * RosterSliceCount / total) + 1
-        if slot > RosterSliceCount then
-            slot = RosterSliceCount
+        local slot = math.floor((index - 1) * K.RosterSliceCount / total) + 1
+        if slot > K.RosterSliceCount then
+            slot = K.RosterSliceCount
         end
         table.insert(chunks[slot], domains[index])
     end
@@ -9020,7 +9021,7 @@ function RosterTickSlice(sliceIndex)
         return
     end
 
-    if sliceIndex >= RosterSliceCount - 1 then
+    if sliceIndex >= K.RosterSliceCount - 1 then
         JobsMetrics.Scans = JobsMetrics.Scans + 1
         ProcessPendingHomeMoves()
         FlushJobsPublish()
@@ -9160,7 +9161,7 @@ function ReleaseDomainJobs(domain)
     domain.PendingRebuilds = {}
     domain.RebuildDroughtStartTick = false
     domain.RebuildDroughtBonus = 0
-    domain.LastLoggedWorkerCap = JobWorkerCap
+    domain.LastLoggedWorkerCap = K.JobWorkerCap
     if type(domain.Jobs) ~= "table" then
         return
     end
@@ -9196,7 +9197,7 @@ end
 --- scan keeps its Lua 5.0 upvalue budget.
 function ScanMemory.NoteCrossDomainSkip(domain, rec, position, claimedBy)
     JobsMetrics.CrossDomainRebuildSkips = (JobsMetrics.CrossDomainRebuildSkips or 0) + 1
-    if ScanNoticesLogged >= ScanNoticeLogLimit then
+    if ScanNoticesLogged >= K.ScanNoticeLogLimit then
         return
     end
 
