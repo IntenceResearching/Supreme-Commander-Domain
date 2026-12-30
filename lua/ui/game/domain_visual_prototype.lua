@@ -341,7 +341,45 @@ local Layout = {
     IconRed = "ffff3b30",
     ViewGlyphs = { all = "O", none = "_", own = "/", hover = "^", ownHover = "/^" },
     PreferenceId = "supreme_commander_domain_layout",
+    -- v69: the view button shows an eye drawn as a texture in the mod folder
+    -- (textures/domain). The glyph table is the fallback when the file is missing.
+    EyeFiles = {
+        all = "eye_all", none = "eye_none", own = "eye_own",
+        hover = "eye_hover", ownHover = "eye_own_hover",
+    },
+    EyeSize = 24,
+    ModPath = false,
 }
+
+-- The mod folder comes from the active mod list (found by uid prefix, like the
+-- hook does). Returns false when it cannot be found; the glyph fallback is used.
+function Layout.FindModPath()
+    if Layout.ModPath ~= false then
+        return Layout.ModPath
+    end
+    local found = false
+    pcall(function()
+        for _, activeMod in pairs(__active_mods or {}) do
+            local uid = string.lower(activeMod.uid or "")
+            local prefix = "supreme_commander_domain"
+            if string.sub(uid, 1, string.len(prefix)) == prefix then
+                found = activeMod.location
+                return
+            end
+        end
+    end)
+    Layout.ModPath = found
+    return found
+end
+
+function Layout.EyeTexture(mode)
+    local name = Layout.EyeFiles[mode or "all"] or Layout.EyeFiles.all
+    local base = Layout.FindModPath()
+    if not base then
+        return false
+    end
+    return base .. "/textures/domain/" .. name .. ".png"
+end
 
 function Layout.Column()
     if Layout.Icons then
@@ -2681,7 +2719,19 @@ local function RefreshButtons()
         SetButtonLabel(DeleteButton, "-")
         SetButtonLabel(StaffButton, "A")
         TintLabel(StaffButton, Layout.IconYellow)
-        SetButtonLabel(ViewButton, Layout.ViewGlyphs[ViewMode] or "O")
+        local texture = Layout.EyeTexture(ViewMode)
+        if ViewButton and ViewButton.eye and texture then
+            pcall(function()
+                ViewButton.eye:SetTexture(texture)
+                ViewButton.eye:Show()
+            end)
+            SetButtonLabel(ViewButton, "")
+        else
+            if ViewButton and ViewButton.eye then
+                pcall(function() ViewButton.eye:Hide() end)
+            end
+            SetButtonLabel(ViewButton, Layout.ViewGlyphs[ViewMode] or "O")
+        end
         SetButtonLabel(ActivityButton, "C")
         TintLabel(ActivityButton, Layout.IconYellow)
         if ActivityButton and ActivityButton.hotLabel then
@@ -2709,6 +2759,9 @@ local function RefreshButtons()
         end
 
         if ViewButton then
+            if ViewButton.eye then
+                pcall(function() ViewButton.eye:Hide() end)
+            end
             local modeKey = ViewModeLabels[ViewMode] or "viewAll"
             SetButtonLabel(ViewButton, string.format(LocaleText("view"), LocaleText(modeKey)))
         end
@@ -3780,6 +3833,14 @@ local function CreatePanelButtons(client)
         ActivityButton.hotLabel = UIUtil.CreateText(ActivityButton, "H", Layout.IconFontSize, UIUtil.bodyFont, true)
         ActivityButton.hotLabel:DisableHitTest()
         ActivityButton.hotLabel:Hide()
+    end)
+    -- v69: the eye texture sits on the view button; hidden in the text layout.
+    pcall(function()
+        ViewButton.eye = Bitmap(ViewButton)
+        ViewButton.eye:DisableHitTest()
+        LayoutHelpers.SetDimensions(ViewButton.eye, Layout.EyeSize, Layout.EyeSize)
+        LayoutHelpers.AtCenterIn(ViewButton.eye, ViewButton, 0, 0)
+        ViewButton.eye:Hide()
     end)
     -- v69: switches between the text column and the icon column.
     Layout.Button = CreatePanelButton(client, "layout", "tipLayout", 6, function()

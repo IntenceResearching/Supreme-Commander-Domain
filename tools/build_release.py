@@ -27,7 +27,8 @@ ROOT = Path(__file__).resolve().parents[1]
 RELEASES = ROOT / "releases"
 SUMS = RELEASES / "SHA256SUMS.txt"
 
-# В архив мода попадают ТОЛЬКО файлы мода: mod_info.lua + hook/ + lua/.
+# В архив мода попадают ТОЛЬКО файлы мода: mod_info.lua + hook/ + lua/ + textures/
+# (значки глаза кнопки вида, v69).
 # Документация (README, AGENTS, CHANGELOG, docs/)
 # остаётся в репозитории и в папку мода не ставится: это не часть мода.
 
@@ -132,7 +133,7 @@ def main(argv):
         ROOT,
         MAIN_PATTERN.format(version=main_version),
         "faf-base-domains",
-        ("hook", "lua"),
+        ("hook", "lua", "textures"),
         ("mod_info.lua",),
     )
     probe_archive, probe_count = build(

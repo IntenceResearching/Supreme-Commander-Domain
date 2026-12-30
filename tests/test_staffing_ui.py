@@ -101,6 +101,7 @@ local function makeBitmap(parent)
         DisableHitTest = function(self) self.hitTestDisabled = true end,
         SetSolidColor = function(self, color) self.color = color end,
         SetAlpha = function(self, alpha) self.alpha = alpha end,
+        SetTexture = function(self, texture) self.texture = texture end,
         Show = function(self) self.hidden = false end,
         Hide = function(self) self.hidden = true end,
         Destroy = function(self) self.destroyed = true end,
@@ -2349,25 +2350,13 @@ class StaffingUiTests(unittest.TestCase):
             assert(Buttons[1].label.text == "+", "create is +, got " .. tostring(Buttons[1].label.text))
             assert(Buttons[3].label.text == "-", "delete is -, got " .. tostring(Buttons[3].label.text))
             assert(Buttons[2].label.text == "A", "appoint is A, got " .. tostring(Buttons[2].label.text))
-            assert(Buttons[4].label.text == "O", "view open eye, got " .. tostring(Buttons[4].label.text))
+            assert(Buttons[4].label.text == "", "view has no letter, the eye is a texture")
             assert(Buttons[5].label.text == "C", "cold by default, got " .. tostring(Buttons[5].label.text))
             assert(Buttons[6].label.text == "T", "back to text, got " .. tostring(Buttons[6].label.text))
 
             -- Assist is yellow; cold is yellow too, hot is red.
             assert(Buttons[2].label.color == "ffffd800", "assist is yellow")
             assert(Buttons[5].label.color == "ffffd800", "cold is yellow")
-
-            -- Eye, in the view cycle order: all, none, cursor, own, own cursor.
-            Buttons[4].OnClick()
-            assert(Buttons[4].label.text == "_", "none is the closed eye, got " .. tostring(Buttons[4].label.text))
-            Buttons[4].OnClick()
-            assert(Buttons[4].label.text == "^", "cursor is the arrow, got " .. tostring(Buttons[4].label.text))
-            Buttons[4].OnClick()
-            assert(Buttons[4].label.text == "/", "own is the crossed eye, got " .. tostring(Buttons[4].label.text))
-            Buttons[4].OnClick()
-            assert(Buttons[4].label.text == "/^", "own cursor, got " .. tostring(Buttons[4].label.text))
-            Buttons[4].OnClick()
-            assert(Buttons[4].label.text == "O", "back to open eye")
 
             -- Activity shows both states at once: C yellow, H red. The glyphs are
             -- a description of the function, not a state of the button.
@@ -2381,6 +2370,21 @@ class StaffingUiTests(unittest.TestCase):
             assert(Buttons[5].hotLabel.text == "H", "H stays, got " .. tostring(Buttons[5].hotLabel.text))
             assert(Buttons[5].hotLabel.color == "ffff3b30", "H stays red")
             assert(Buttons[5].label.centred ~= true, "C sits left in the icon")
+
+            -- The eye is a texture from the mod folder, one per view mode.
+            local eyeWas = Buttons[4].eye.texture
+            assert(string.find(eyeWas, "/textures/domain/eye_all.png", 1, true), "eye_all, got " .. tostring(eyeWas))
+            assert(Buttons[4].eye.hidden ~= true, "eye shown in the icon layout")
+            Buttons[4].OnClick()
+            assert(string.find(Buttons[4].eye.texture, "eye_none.png", 1, true), "closed eye for none")
+            Buttons[4].OnClick()
+            assert(string.find(Buttons[4].eye.texture, "eye_hover.png", 1, true), "arrow for cursor")
+            Buttons[4].OnClick()
+            assert(string.find(Buttons[4].eye.texture, "eye_own.png", 1, true), "crossed eye for own")
+            Buttons[4].OnClick()
+            assert(string.find(Buttons[4].eye.texture, "eye_own_hover.png", 1, true), "cursor over faded eye")
+            Buttons[4].OnClick()
+            assert(string.find(Buttons[4].eye.texture, "eye_all.png", 1, true), "back to open eye")
 
             -- Folded icon column: the window is the column plus the chrome.
             prototype.TogglePanelCollapsed()
@@ -2396,6 +2400,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(Buttons[6].label.text == "Icons", "text layout button, got " .. tostring(Buttons[6].label.text))
             assert(Buttons[2].label.color == "ffffffff", "colours are reset in text layout")
             assert(Buttons[5].hotLabel.visible == false, "H is hidden in the text layout")
+            assert(Buttons[4].eye.hidden == true, "eye texture is hidden in the text layout")
             assert(Buttons[5].label.centred == true, "the activity label is centred again")
         """)
 
