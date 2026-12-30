@@ -157,6 +157,9 @@ local DefaultStrings = {
     tipAppoint = "Select engineers first, then press this and click a zone: they join its staff and the zone starts working. Clicking an appointed engineer inside the zone again releases it.",
     tipRemove = "Click a zone to delete it. Its engineers are released, nothing inside is demolished and the map itself is never touched.",
     tipView = "Cycles what is drawn on the map: every zone, none, only the zone under the cursor, only your own zones, only your own zone under the cursor.",
+    layout = "Icons",
+    layoutToText = "Text layout",
+    tipLayout = "Switches the panel between the text buttons and a compact column of icons: + create, - delete, A appoint engineers (yellow), the eye sets what is drawn, C/H changes activity (C yellow cold, H red hot), T goes back to text. The choice is remembered.",
     tipActivity = "Click a zone to switch it cold or hot. A cold zone only remembers destroyed buildings and waits; a hot zone (heavy frame, Assist sign) hires engineers, repairs damage and rebuilds on its own. Numbers: engineers at work / auto-recruit target, yellow while helpers are in.",
     tipLanguage = "Switches the panel between English and Russian. The choice is remembered for the next game.",
     tipSummaryTitle = "Zone totals",
@@ -286,7 +289,7 @@ local PanelLayout = {
     ButtonGap = 6,
     ButtonFontSize = 11,    -- label size; shrinks down to ButtonMinFontSize
     ButtonMinFontSize = 8,
-    ButtonCount = 5,        -- draw, appoint, delete, view, activity
+    ButtonCount = 6,        -- draw, appoint, delete, view, activity, layout
     Padding = 8,            -- inner margin of the panel on every side
     ListGap = 10,           -- gap between the button column and the list
     ListMinWidth = 300,     -- the list never gets narrower than this
@@ -321,12 +324,94 @@ local PanelWindowChromeWidth = 5 + 5    -- left border + right border
 -- the right 2 px of every button on the frame border (the left padding read 13 px
 -- against 3 px on the right).
 local PanelButtonColumnWidth = PanelLayout.Padding * 2 + PanelLayout.ButtonWidth
-local PanelCollapsedWidth = PanelWindowChromeWidth + PanelButtonColumnWidth
-local PanelCollapsedHeight = PanelWindowChrome + PanelLayout.Padding * 2
-    + PanelLayout.ButtonCount * PanelLayout.ButtonHeight
-    + (PanelLayout.ButtonCount - 1) * PanelLayout.ButtonGap
-local PanelMinimumHeight = PanelCollapsedHeight
-local PanelMinimumWidth = PanelCollapsedWidth + PanelLayout.ListGap + PanelLayout.ListMinWidth
+-- v69: two panel layouts over the same buttons, handlers and tooltips. "text" is
+-- the labelled column; "icons" is a narrow column of square glyph buttons, in
+-- the order + (create), - (delete), A (appoint engineers, yellow), eye (view),
+-- C/H (change activity: cold yellow, hot red), T (back to text). The choice is
+-- kept in the client preferences. The file sits close to Lua 5.0's local limit,
+-- so the state lives in these tables instead of new top-level locals.
+local Layout = {
+    Icons = false,
+    Button = false,            -- the layout switch, created with the other buttons
+    IconSize = 28,
+    IconGap = 4,
+    IconCount = 6,
+    IconFontSize = 14,
+    IconYellow = "ffffd800",
+    IconRed = "ffff3b30",
+    ViewGlyphs = { all = "O", none = "_", own = "/", hover = "^", ownHover = "/^" },
+    PreferenceId = "supreme_commander_domain_layout",
+}
+
+function Layout.Column()
+    if Layout.Icons then
+        return PanelLayout.Padding * 2 + Layout.IconSize
+    end
+    return PanelButtonColumnWidth
+end
+
+function Layout.ButtonsHeight()
+    if Layout.Icons then
+        return Layout.IconCount * Layout.IconSize + (Layout.IconCount - 1) * Layout.IconGap
+    end
+    return PanelLayout.ButtonCount * PanelLayout.ButtonHeight
+        + (PanelLayout.ButtonCount - 1) * PanelLayout.ButtonGap
+end
+
+-- Folded size: the button column plus the window chrome (see the notes above).
+function Layout.CollapsedWidth()
+    return PanelWindowChromeWidth + Layout.Column()
+end
+
+function Layout.CollapsedHeight()
+    return PanelWindowChrome + PanelLayout.Padding * 2 + Layout.ButtonsHeight()
+end
+
+function Layout.MinimumHeight()
+    return Layout.CollapsedHeight()
+end
+
+function Layout.MinimumWidth()
+    return Layout.CollapsedWidth() + PanelLayout.ListGap + PanelLayout.ListMinWidth
+end
+
+function Layout.FontSize()
+    if Layout.Icons then
+        return Layout.IconFontSize
+    end
+    return PanelLayout.ButtonFontSize
+end
+
+function Layout.LabelBudget()
+    if Layout.Icons then
+        return Layout.IconSize - 4
+    end
+    return PanelLayout.ButtonWidth - 10
+end
+
+function Layout.Read()
+    local ok, stored = pcall(function()
+        return GetPreference(Layout.PreferenceId)
+    end)
+    Layout.Icons = ok and stored == "icons"
+end
+
+function Layout.Save()
+    pcall(function()
+        SetPreference(Layout.PreferenceId, Layout.Icons and "icons" or "text")
+    end)
+end
+
+-- Gate: the panel and the zone borders exist only while the player can act.
+-- Compute() is false during the start-of-match camera (input locked), any
+-- non-interactive sequence (NIS) and before the world is playing. Refresh()
+-- runs every frame and applies a change only once.
+local Gate = {
+    Open = true,
+    OverlayHidden = false,     -- the game's own "hide interface" state
+}
+
+Layout.Read()
 
 -- v21 view modes: which domains are drawn in the world at all. v28 adds the
 -- two "own" modes, so one button now walks five states in this order:
@@ -1286,7 +1371,7 @@ local function CreateVisual(domain)
     if ApplyVisualVisibility then
         ApplyVisualVisibility(LastCursorPosition)
     else
-        SetVisualHidden(visual, ViewMode ~= "all")
+        SetVisualHidden(visual, ViewMode ~= "all" or not Gate.Open)
     end
 end
 
@@ -1721,7 +1806,7 @@ local function GetPanelColumnWidth()
             return Panel.ClientGroup.Width()
         end)
         if ok and IsFiniteNumber(width) then
-            return math.max(width - PanelButtonColumnWidth - PanelLayout.ListGap - PanelLayout.Padding, 0)
+            return math.max(width - Layout.Column() - PanelLayout.ListGap - PanelLayout.Padding, 0)
         end
     end
 
@@ -2236,11 +2321,11 @@ local function HandlePanelResized()
     end
 
     local ok, height = pcall(Panel.Height, Panel)
-    if ok and IsFiniteNumber(height) and height > PanelMinimumHeight then
+    if ok and IsFiniteNumber(height) and height > Layout.MinimumHeight() then
         PanelExpandedHeight = height
     end
     local widthOk, width = pcall(Panel.Width, Panel)
-    if widthOk and IsFiniteNumber(width) and width > PanelMinimumWidth then
+    if widthOk and IsFiniteNumber(width) and width > Layout.MinimumWidth() then
         PanelExpandedWidth = width
     end
 
@@ -2308,10 +2393,10 @@ local function ApplyCollapsedState()
     end
 
     local expandedHeight = PanelExpandedHeight or (PanelDefaultBottom - PanelDefaultTop)
-    local width = PanelExpandedWidth or PanelMinimumWidth
+    local width = PanelExpandedWidth or Layout.MinimumWidth()
     if PanelCollapsed then
-        width = PanelCollapsedWidth
-        Panel.Bottom:Set(Panel.Top() + PanelCollapsedHeight)
+        width = Layout.CollapsedWidth()
+        Panel.Bottom:Set(Panel.Top() + Layout.CollapsedHeight())
     else
         Panel.Bottom:Set(Panel.Top() + expandedHeight)
     end
@@ -2332,14 +2417,14 @@ local function TogglePanelCollapsed()
     end
 
     if not PanelCollapsed then
-        PanelExpandedHeight = math.max(Panel.Height(), PanelMinimumHeight)
+        PanelExpandedHeight = math.max(Panel.Height(), Layout.MinimumHeight())
         local widthOk, width = pcall(function()
             return Panel.Width()
         end)
-        if widthOk and IsFiniteNumber(width) and width > PanelMinimumWidth then
+        if widthOk and IsFiniteNumber(width) and width > Layout.MinimumWidth() then
             PanelExpandedWidth = width
         else
-            PanelExpandedWidth = PanelMinimumWidth
+            PanelExpandedWidth = Layout.MinimumWidth()
         end
         PanelCollapsed = true
     else
@@ -2370,8 +2455,8 @@ local function SetButtonLabel(button, text)
     end
 
     local label = button.label
-    local available = PanelLayout.ButtonWidth - 10
-    local size = PanelLayout.ButtonFontSize
+    local available = Layout.LabelBudget()
+    local size = Layout.FontSize()
 
     local function apply(candidate, pointSize)
         pcall(function()
@@ -2439,7 +2524,13 @@ local function CreatePanelButton(parent, key, tipKey, row, onClick)
             -- The title is whatever the button currently shows, so the bubble
             -- matches the label (including "Lang: RU" and "View: own cursor").
             local title = LocaleText(key)
-            if button.label and type(button.label.text) == "string"
+            if Layout.Icons then
+                if key == "view" then
+                    title = string.format(LocaleText("view"), LocaleText(ViewModeLabels[ViewMode] or "viewAll"))
+                elseif key == "layout" then
+                    title = LocaleText("layoutToText")
+                end
+            elseif button.label and type(button.label.text) == "string"
                 and string.len(button.label.text) > 0 then
                 title = button.label.text
             end
@@ -2563,31 +2654,144 @@ end
 --- it will switch to next. v45 dropped the glowing plate: it could not be taken
 --- off the two buttons that were never refreshed through it. v51 replaced the
 --- plate with the button's own active face (see SetButtonLit).
+local function TintLabel(button, colour)
+    if button and button.label then
+        pcall(function()
+            button.label:SetColor(colour)
+        end)
+    end
+end
+
 local function RefreshButtons()
-    if DrawButton then
-        SetButtonLabel(DrawButton, LocaleText("draw"))
-    end
+    -- v69: colours are reset first, so leaving the icon layout clears them.
+    TintLabel(DrawButton, "ffffffff")
+    TintLabel(StaffButton, "ffffffff")
+    TintLabel(DeleteButton, "ffffffff")
+    TintLabel(ViewButton, "ffffffff")
+    TintLabel(ActivityButton, "ffffffff")
+    TintLabel(Layout.Button, "ffffffff")
 
-    if StaffButton then
-        SetButtonLabel(StaffButton, LocaleText("appoint"))
-    end
+    if Layout.Icons then
+        SetButtonLabel(DrawButton, "+")
+        SetButtonLabel(DeleteButton, "-")
+        SetButtonLabel(StaffButton, "A")
+        TintLabel(StaffButton, Layout.IconYellow)
+        SetButtonLabel(ViewButton, Layout.ViewGlyphs[ViewMode] or "O")
+        local activityOn = CurrentMode == "activity"
+        SetButtonLabel(ActivityButton, activityOn and "H" or "C")
+        TintLabel(ActivityButton, activityOn and Layout.IconRed or Layout.IconYellow)
+        SetButtonLabel(Layout.Button, "T")
+    else
+        if DrawButton then
+            SetButtonLabel(DrawButton, LocaleText("draw"))
+        end
 
-    if DeleteButton then
-        SetButtonLabel(DeleteButton, LocaleText("remove"))
-    end
+        if StaffButton then
+            SetButtonLabel(StaffButton, LocaleText("appoint"))
+        end
 
-    if ActivityButton then
-        SetButtonLabel(ActivityButton, LocaleText("activity"))
-    end
+        if DeleteButton then
+            SetButtonLabel(DeleteButton, LocaleText("remove"))
+        end
 
-    if ViewButton then
-        local modeKey = ViewModeLabels[ViewMode] or "viewAll"
-        SetButtonLabel(ViewButton, string.format(LocaleText("view"), LocaleText(modeKey)))
+        if ActivityButton then
+            SetButtonLabel(ActivityButton, LocaleText("activity"))
+        end
+
+        if ViewButton then
+            local modeKey = ViewModeLabels[ViewMode] or "viewAll"
+            SetButtonLabel(ViewButton, string.format(LocaleText("view"), LocaleText(modeKey)))
+        end
+
+        SetButtonLabel(Layout.Button, LocaleText("layout"))
     end
 
     -- One place for the "on" faces: every mode change, view cycle, language
     -- switch and finished drag already calls this.
     RefreshModeButtons()
+end
+
+function Layout.PlaceButtons()
+    if not Panel or not Panel.ClientGroup then
+        return
+    end
+
+    local client = Panel.ClientGroup
+    local order = { DrawButton, StaffButton, DeleteButton, ViewButton, ActivityButton, Layout.Button }
+    if Layout.Icons then
+        order = { DrawButton, DeleteButton, StaffButton, ViewButton, ActivityButton, Layout.Button }
+    end
+
+    local width = PanelLayout.ButtonWidth
+    local height = PanelLayout.ButtonHeight
+    local pitch = PanelLayout.ButtonGap
+    if Layout.Icons then
+        width = Layout.IconSize
+        height = Layout.IconSize
+        pitch = Layout.IconGap
+    end
+
+    for index = 1, table.getn(order) do
+        local button = order[index]
+        if button then
+            LayoutHelpers.SetDimensions(button, width, height)
+            LayoutHelpers.AtLeftTopIn(
+                button,
+                client,
+                PanelLayout.Padding,
+                PanelLayout.Padding + (index - 1) * (height + pitch)
+            )
+        end
+    end
+end
+
+-- The summary, the job line and the list follow the button column.
+function Layout.Reanchor()
+    if not Panel or not Panel.ClientGroup then
+        return
+    end
+
+    local client = Panel.ClientGroup
+    local left = Layout.Column() + PanelLayout.ListGap
+    if PanelSummary then
+        LayoutHelpers.AtLeftTopIn(PanelSummary, client, left, 4)
+    end
+    if PanelJobsLine then
+        LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, left, 4 + PanelRowHeight)
+    end
+    if PanelRowsGroup then
+        LayoutHelpers.AtLeftTopIn(PanelRowsGroup, client, left, PanelLayout.RowsTop)
+    end
+end
+
+function Layout.Toggle()
+    local oldColumn = Layout.Column()
+    Layout.Icons = not Layout.Icons
+    Layout.Save()
+    local delta = Layout.Column() - oldColumn
+
+    if Panel then
+        -- Keep the list width: the window grows or shrinks by the column change.
+        if PanelExpandedWidth and IsFiniteNumber(PanelExpandedWidth) then
+            PanelExpandedWidth = PanelExpandedWidth + delta
+        end
+        pcall(function()
+            if not PanelCollapsed then
+                Panel.Right:Set(Panel.Left() + Panel.Width() + delta)
+            end
+        end)
+        if type(Panel.SetMinimumResize) == "function" then
+            pcall(function()
+                Panel:SetMinimumResize(Layout.CollapsedWidth(), Layout.CollapsedHeight())
+            end)
+        end
+    end
+
+    Layout.Reanchor()
+    Layout.PlaceButtons()
+    RefreshButtons()
+    ApplyCollapsedState()
+    RenderPanel()
 end
 
 -- ---------------------------------------------------------------------------
@@ -2635,6 +2839,16 @@ end
 -- Recomputes which visuals are drawn. `cursorPosition` is the world position of
 -- the mouse (or false when it is off the map); it is only used by "hover".
 ApplyVisualVisibility = function(cursorPosition)
+    if not Gate.Open then
+        for _, visual in pairs(Visuals) do
+            SetVisualHidden(visual, true)
+            if ApplyVisualHighlight then
+                ApplyVisualHighlight(visual, false)
+            end
+        end
+        return
+    end
+
     RefreshFocusArmy()
 
     -- "own" and "ownHover" keep the enemy rule (E7) and additionally hide the
@@ -2847,6 +3061,10 @@ local function CancelActiveDragger()
 end
 
 local function CanActivateMode()
+    if not Gate.Open then
+        return false
+    end
+
     local gameMain = import("/lua/ui/game/gamemain.lua")
     if gameMain.gameUIHidden or gameMain.IsNISMode() then
         WARN("Supreme Commander Domain E2: domain mode is unavailable while the game UI is hidden")
@@ -3339,7 +3557,7 @@ local function CreatePanelWindow(parent)
     -- column and unfolding again gives the player their panel back (v41).
     pcall(function()
         local width = Panel.Width()
-        if IsFiniteNumber(width) and width > PanelMinimumWidth then
+        if IsFiniteNumber(width) and width > Layout.MinimumWidth() then
             PanelExpandedWidth = width
         end
     end)
@@ -3352,7 +3570,7 @@ local function CreatePanelWindow(parent)
     end
     if type(Panel.SetMinimumResize) == "function" then
         -- Folded, the panel is just the button column; expanding widens it.
-        Panel:SetMinimumResize(PanelCollapsedWidth, PanelCollapsedHeight)
+        Panel:SetMinimumResize(Layout.CollapsedWidth(), Layout.CollapsedHeight())
     end
 
     -- The stock title is English; the panel title follows the chosen language.
@@ -3362,7 +3580,7 @@ local function CreatePanelWindow(parent)
         end
     end)
 
-    PanelExpandedHeight = math.max(Panel.Height(), PanelMinimumHeight)
+    PanelExpandedHeight = math.max(Panel.Height(), Layout.MinimumHeight())
     -- v45: the panel opens expanded. It used to open as the button column only,
     -- and the first thing every player did was unfold it; the list, the totals
     -- and the buttons are what the panel is for. The close button still folds it
@@ -3435,7 +3653,7 @@ local function CreatePanelTexts(client)
     -- buttons: the button column owns the left edge of the panel. The offset is
     -- in client coordinates, so it uses the column width, not the folded window
     -- width (which also carries the side chrome since v60).
-    local columnLeft = PanelButtonColumnWidth + PanelLayout.ListGap
+    local columnLeft = Layout.Column() + PanelLayout.ListGap
 
     PanelSummary = UIUtil.CreateText(client, "", PanelRowFontSize, UIUtil.bodyFont, true)
     PanelSummary:DisableHitTest()
@@ -3460,7 +3678,7 @@ local function CreatePanelRowsGroup(client)
     LayoutHelpers.AtLeftTopIn(
         PanelRowsGroup,
         client,
-        PanelButtonColumnWidth + PanelLayout.ListGap,
+        Layout.Column() + PanelLayout.ListGap,
         PanelLayout.RowsTop
     )
     PanelRowsGroup:DisableHitTest()
@@ -3479,11 +3697,11 @@ local function CreatePanelRowsGroup(client)
         bar:SetSolidColor(PanelColorDim)
         bar:DisableHitTest()
         bar.Left:Set(function()
-            return client.Left() + PanelButtonColumnWidth + PanelLayout.ListGap
+            return client.Left() + Layout.Column() + PanelLayout.ListGap
                 + math.max(GetPanelColumnWidth() - PanelLayout.ScrollbarWidth, 0)
         end)
         bar.Right:Set(function()
-            return client.Left() + PanelButtonColumnWidth + PanelLayout.ListGap
+            return client.Left() + Layout.Column() + PanelLayout.ListGap
                 + math.max(GetPanelColumnWidth(), 0)
         end)
         bar:Hide()
@@ -3519,13 +3737,18 @@ local function CreatePanelButtons(client)
     ActivityButton = CreatePanelButton(client, "activity", "tipActivity", 5, function()
         ToggleActivityMode()
     end)
+    -- v69: switches between the text column and the icon column.
+    Layout.Button = CreatePanelButton(client, "layout", "tipLayout", 6, function()
+        Layout.Toggle()
+    end)
+    Layout.PlaceButtons()
 end
 
 local function EnsurePanelWidthFitsButtons()
     -- A saved panel position from an older release can be narrower than the
     -- button column plus the list, and CreateWindowStd restores that width.
     -- Widen it once, so no button and no row is clipped off the panel.
-    local requiredWidth = PanelCollapsed and PanelCollapsedWidth or PanelMinimumWidth
+    local requiredWidth = PanelCollapsed and Layout.CollapsedWidth() or Layout.MinimumWidth()
     pcall(function()
         local ok, width = pcall(function()
             return Panel.Width()
@@ -3547,6 +3770,7 @@ local function CreateDecorationDriver(parent)
         control:DisableHitTest()
         control.OnFrame = function(self, delta)
             -- One warning, not one per frame.
+            pcall(Gate.Refresh)
             local ok, err = pcall(AnimateVisuals, delta)
             if not ok and not StaffLabels.FrameWarned then
                 StaffLabels.FrameWarned = true
@@ -3579,12 +3803,13 @@ local function ResetPanelState()
     PanelScroll = 0
     PanelRenderedCapacity = 0
     PanelRenderedCount = -1
-    PanelExpandedWidth = PanelMinimumWidth
+    PanelExpandedWidth = Layout.MinimumWidth()
     DrawButton = false
     StaffButton = false
     DeleteButton = false
     ViewButton = false
     ActivityButton = false
+    Layout.Button = false
 end
 
 --- Runs one panel-building step. Until v43 a single failing call aborted the
@@ -3643,6 +3868,8 @@ function CreateButtons(parent)
         CreateDecorationDriver(parent)
     end)
 
+    pcall(Gate.Refresh)
+    Gate.ApplyPanel()
     RunPanelStep("labels", function()
         RefreshButtons()
     end)
@@ -3659,6 +3886,7 @@ end
 
 function SetOverlayHidden(hidden)
     Tooltip.Hide()
+    Gate.OverlayHidden = hidden and true or false
 
     if hidden then
         if ActiveDragger then
@@ -3668,12 +3896,61 @@ function SetOverlayHidden(hidden)
         RefreshButtons()
     end
 
-    if Panel then
-        if hidden then
-            Panel:Hide()
-        else
-            Panel:Show()
+    Gate.ApplyPanel()
+end
+
+function Gate.Compute()
+    local ok, open = pcall(function()
+        if not WorldIsPlaying() then
+            return false
         end
+
+        if import("/lua/ui/game/gamemain.lua").IsNISMode() then
+            return false
+        end
+
+        return not WorldViewManager.IsInputLocked()
+    end)
+
+    if not ok then
+        -- Fail open: an unknown engine state must not hide the mod for a match.
+        return true
+    end
+
+    return open and true or false
+end
+
+function Gate.ApplyPanel()
+    if not Panel then
+        return
+    end
+
+    if Gate.OverlayHidden or not Gate.Open then
+        Panel:Hide()
+    else
+        Panel:Show()
+    end
+end
+
+function Gate.Refresh()
+    local open = Gate.Compute()
+    if open == Gate.Open then
+        return
+    end
+
+    Gate.Open = open
+    if not open then
+        Tooltip.Hide()
+        if ActiveDragger then
+            CancelActiveDragger()
+        end
+        CurrentMode = false
+        RefreshButtons()
+    end
+
+    Gate.ApplyPanel()
+    if ApplyVisualVisibility then
+        ApplyVisualVisibility(LastCursorPosition)
     end
 end
 
