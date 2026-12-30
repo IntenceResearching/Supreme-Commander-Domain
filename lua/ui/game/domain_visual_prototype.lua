@@ -415,6 +415,16 @@ function Layout.RowsTop()
     return PanelLayout.RowsTop + Layout.Top()
 end
 
+-- v73: where the list starts. Text layout: right of the button column. Icon
+-- layout: under the row, at the same padding as the row itself.
+function Layout.ListLeft()
+    if Layout.Icons then
+        return PanelLayout.Padding
+    end
+
+    return Layout.Column() + PanelLayout.ListGap
+end
+
 -- v72: the icon layout draws pictures, not letters. A file name is looked up
 -- in textures/domain (PNG); a path that starts with "/" is a stock game texture
 -- (the Assist order button). Returns false when the picture cannot be shown, so
@@ -1931,7 +1941,7 @@ local function GetPanelColumnWidth()
             return Panel.ClientGroup.Width()
         end)
         if ok and IsFiniteNumber(width) then
-            return math.max(width - Layout.Column() - PanelLayout.ListGap - PanelLayout.Padding, 0)
+            return math.max(width - Layout.ListLeft() - PanelLayout.Padding, 0)
         end
     end
 
@@ -2798,8 +2808,8 @@ local function RefreshButtons()
         -- v72: pictures. The label stays empty unless the picture is missing.
         SetButtonLabel(DrawButton, Layout.SetGlyph(DrawButton, "glyph", "icon_plus", 24) and "" or "+")
         SetButtonLabel(DeleteButton, Layout.SetGlyph(DeleteButton, "glyph", "icon_minus", 24) and "" or "-")
-        -- The stock Assist/Guard order button, the same picture the game shows.
-        SetButtonLabel(StaffButton, Layout.SetGlyph(StaffButton, "glyph", "/game/orders/guard_btn_up.dds", 24) and "" or "A")
+        -- v73: the Assist picture (yellow). The stock Guard order tile was a plain square.
+        SetButtonLabel(StaffButton, Layout.SetGlyph(StaffButton, "glyph", "icon_assist", 24) and "" or "A")
         local texture = Layout.EyeTexture(ViewMode)
         if ViewButton and ViewButton.eye and texture then
             pcall(function()
@@ -2814,8 +2824,8 @@ local function RefreshButtons()
             SetButtonLabel(ViewButton, Layout.ViewGlyphs[ViewMode] or "O")
         end
         -- C and H are two pictures side by side; they are placed by PlaceActivityGlyphs.
-        local coldOk = Layout.SetGlyph(ActivityButton, "coldGlyph", "icon_cold", 14)
-        local hotOk = Layout.SetGlyph(ActivityButton, "hotGlyph", "icon_hot", 14)
+        local coldOk = Layout.SetGlyph(ActivityButton, "coldGlyph", "icon_cold", 16)
+        local hotOk = Layout.SetGlyph(ActivityButton, "hotGlyph", "icon_hot", 16)
         SetButtonLabel(ActivityButton, (coldOk and hotOk) and "" or "C")
     else
         Layout.HideGlyphs({ DrawButton, StaffButton, DeleteButton, ViewButton, ActivityButton })
@@ -2900,10 +2910,10 @@ function Layout.PlaceActivityGlyphs()
     pcall(function()
         if Layout.Icons then
             if button.coldGlyph then
-                LayoutHelpers.AtLeftTopIn(button.coldGlyph, button, 6, 11)
+                LayoutHelpers.AtLeftTopIn(button.coldGlyph, button, 3, 10)
             end
             if button.hotGlyph then
-                LayoutHelpers.AtLeftTopIn(button.hotGlyph, button, 16, 11)
+                LayoutHelpers.AtLeftTopIn(button.hotGlyph, button, 17, 10)
             end
         else
             if button.label then
@@ -2921,7 +2931,7 @@ function Layout.Reanchor()
     end
 
     local client = Panel.ClientGroup
-    local left = Layout.Column() + PanelLayout.ListGap
+    local left = Layout.ListLeft()
     if PanelSummary then
         LayoutHelpers.AtLeftTopIn(PanelSummary, client, left, 4 + Layout.Top())
     end
@@ -2934,19 +2944,22 @@ function Layout.Reanchor()
 end
 
 function Layout.Toggle()
-    local oldColumn = Layout.Column()
     Layout.Icons = not Layout.Icons
     Layout.Save()
-    local delta = Layout.Column() - oldColumn
 
     if Panel then
-        -- Keep the list width: the window grows or shrinks by the column change.
-        if PanelExpandedWidth and IsFiniteNumber(PanelExpandedWidth) then
-            PanelExpandedWidth = PanelExpandedWidth + delta
-        end
+        -- v73: the window keeps its width. The icon row needs less than the text
+        -- column, so the list only gets wider; going back to text widens the
+        -- window only when the text column would not fit.
+        local needed = Layout.MinimumWidth()
+        pcall(function()
+            if not PanelCollapsed and Panel.Width() < needed then
+                Panel.Right:Set(Panel.Left() + needed)
+            end
+        end)
         pcall(function()
             if not PanelCollapsed then
-                Panel.Right:Set(Panel.Left() + Panel.Width() + delta)
+                PanelExpandedWidth = Panel.Width()
             end
         end)
         if type(Panel.SetMinimumResize) == "function" then
@@ -3822,7 +3835,7 @@ local function CreatePanelTexts(client)
     -- buttons: the button column owns the left edge of the panel. The offset is
     -- in client coordinates, so it uses the column width, not the folded window
     -- width (which also carries the side chrome since v60).
-    local columnLeft = Layout.Column() + PanelLayout.ListGap
+    local columnLeft = Layout.ListLeft()
 
     PanelSummary = UIUtil.CreateText(client, "", K.PanelRowFontSize, UIUtil.bodyFont, true)
     PanelSummary:DisableHitTest()
@@ -3847,7 +3860,7 @@ local function CreatePanelRowsGroup(client)
     LayoutHelpers.AtLeftTopIn(
         PanelRowsGroup,
         client,
-        Layout.Column() + PanelLayout.ListGap,
+        Layout.ListLeft(),
         Layout.RowsTop()
     )
     PanelRowsGroup:DisableHitTest()
@@ -3866,11 +3879,11 @@ local function CreatePanelRowsGroup(client)
         bar:SetSolidColor(PanelColorDim)
         bar:DisableHitTest()
         bar.Left:Set(function()
-            return client.Left() + Layout.Column() + PanelLayout.ListGap
+            return client.Left() + Layout.ListLeft()
                 + math.max(GetPanelColumnWidth() - PanelLayout.ScrollbarWidth, 0)
         end)
         bar.Right:Set(function()
-            return client.Left() + Layout.Column() + PanelLayout.ListGap
+            return client.Left() + Layout.ListLeft()
                 + math.max(GetPanelColumnWidth(), 0)
         end)
         bar:Hide()

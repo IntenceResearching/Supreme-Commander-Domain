@@ -2360,7 +2360,7 @@ class StaffingUiTests(unittest.TestCase):
             -- Pictures, no letters.
             assert(string.find(Buttons[1].glyph.texture, "icon_plus.png", 1, true), "create is a plus picture")
             assert(string.find(Buttons[3].glyph.texture, "icon_minus.png", 1, true), "delete is a minus picture")
-            assert(string.find(Buttons[2].glyph.texture, "guard_btn_up.dds", 1, true), "appoint is the game Assist button")
+            assert(string.find(Buttons[2].glyph.texture, "icon_assist.png", 1, true), "appoint is the Assist picture")
             assert(Buttons[1].label.text == "", "no letter next to the plus picture")
             assert(Buttons[5].label.text == "", "no letter on the activity button")
             assert(string.find(Buttons[5].coldGlyph.texture, "icon_cold.png", 1, true), "cold picture")
