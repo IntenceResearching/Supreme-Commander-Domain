@@ -290,7 +290,7 @@ local PanelLayout = {
     ButtonGap = 6,
     ButtonFontSize = 11,    -- label size; shrinks down to ButtonMinFontSize
     ButtonMinFontSize = 8,
-    ButtonCount = 6,        -- draw, appoint, delete, view, activity, layout
+    ButtonCount = 5,        -- draw, appoint, delete, view, activity (the layout switch is in the title bar)
     Padding = 8,            -- inner margin of the panel on every side
     ListGap = 10,           -- gap between the button column and the list
     ListMinWidth = 300,     -- the list never gets narrower than this
@@ -336,7 +336,7 @@ local Layout = {
     Button = false,            -- the layout switch, created with the other buttons
     IconSize = 36,
     IconGap = 6,
-    IconCount = 6,
+    IconCount = 5,
     IconFontSize = 20,
     IconYellow = "ffffd800",
     IconRed = "ffff3b30",
@@ -2794,7 +2794,6 @@ local function RefreshButtons()
     TintLabel(DeleteButton, "ffffffff")
     TintLabel(ViewButton, "ffffffff")
     TintLabel(ActivityButton, "ffffffff")
-    TintLabel(Layout.Button, "ffffffff")
     if Layout.Icons then
         -- v72: pictures. The label stays empty unless the picture is missing.
         SetButtonLabel(DrawButton, Layout.SetGlyph(DrawButton, "glyph", "icon_plus", 24) and "" or "+")
@@ -2818,9 +2817,8 @@ local function RefreshButtons()
         local coldOk = Layout.SetGlyph(ActivityButton, "coldGlyph", "icon_cold", 14)
         local hotOk = Layout.SetGlyph(ActivityButton, "hotGlyph", "icon_hot", 14)
         SetButtonLabel(ActivityButton, (coldOk and hotOk) and "" or "C")
-        SetButtonLabel(Layout.Button, Layout.SetGlyph(Layout.Button, "glyph", "icon_lines", 24) and "" or "T")
     else
-        Layout.HideGlyphs({ DrawButton, StaffButton, DeleteButton, ViewButton, ActivityButton, Layout.Button })
+        Layout.HideGlyphs({ DrawButton, StaffButton, DeleteButton, ViewButton, ActivityButton })
         if DrawButton then
             SetButtonLabel(DrawButton, LocaleText("draw"))
         end
@@ -2845,7 +2843,6 @@ local function RefreshButtons()
             SetButtonLabel(ViewButton, string.format(LocaleText("view"), LocaleText(modeKey)))
         end
 
-        SetButtonLabel(Layout.Button, LocaleText("layout"))
     end
 
     -- One place for the "on" faces: every mode change, view cycle, language
@@ -2859,9 +2856,9 @@ function Layout.PlaceButtons()
     end
 
     local client = Panel.ClientGroup
-    local order = { DrawButton, StaffButton, DeleteButton, ViewButton, ActivityButton, Layout.Button }
+    local order = { DrawButton, StaffButton, DeleteButton, ViewButton, ActivityButton }
     if Layout.Icons then
-        order = { DrawButton, DeleteButton, StaffButton, ViewButton, ActivityButton, Layout.Button }
+        order = { DrawButton, DeleteButton, StaffButton, ViewButton, ActivityButton }
     end
 
     local width = PanelLayout.ButtonWidth
@@ -3886,6 +3883,61 @@ local function CreatePanelRowsGroup(client)
     end
 end
 
+-- v72: the layout switch in the window title bar, the size of the close button,
+-- to its left (before the pin). Three bars mean "switch the layout"; the picture
+-- is the same in both layouts. Returns false when the title bar is not there.
+function Layout.CreateTitleButton()
+    if not Panel or not Panel.TitleGroup then
+        return false
+    end
+
+    local ok, button = pcall(function()
+        local base = Layout.FindModPath()
+        local function face(state, stock)
+            if base then
+                return base .. "/textures/domain/layout_" .. state .. ".png"
+            end
+            return "/game/menu-btns/" .. stock .. "_btn_" .. state .. ".dds"
+        end
+
+        local b = UIUtil.CreateButtonStd(Panel.TitleGroup, "/game/medium-btn/medium", "", 14)
+        b:SetNewTextures(face("up", "config"), face("down", "config"), face("over", "config"), face("up", "config"))
+        b:ApplyTextures()
+
+        local size = 24
+        pcall(function()
+            local closeWidth = Panel._closeBtn.Width()
+            if IsFiniteNumber(closeWidth) and closeWidth > 0 then
+                size = closeWidth
+            end
+        end)
+        LayoutHelpers.SetDimensions(b, size, size)
+
+        local neighbour = Panel._pinBtn or Panel._closeBtn
+        if neighbour then
+            LayoutHelpers.LeftOf(b, neighbour)
+            LayoutHelpers.AtVerticalCenterIn(b, neighbour)
+        else
+            LayoutHelpers.AtRightTopIn(b, Panel.TitleGroup, 10, 5)
+        end
+
+        Layout.SetGlyph(b, "glyph", "icon_lines", math.floor(size * 0.6))
+        b.OnClick = function(control)
+            Layout.Toggle()
+        end
+        Tooltip.Attach(b, function()
+            return LocaleText("layout"), LocaleText("tipLayout")
+        end, 0)
+        return b
+    end)
+
+    if not ok or not button then
+        WARN("Supreme Commander Domain E2: could not create the layout switch in the title bar: " .. tostring(button))
+        return false
+    end
+    return button
+end
+
 local function CreatePanelButtons(client)
     -- v41: one vertical column, widest label first. The names say what the
     -- button does: "Create Domain (draw)" and "Appoint Engineers".
@@ -3928,10 +3980,9 @@ local function CreatePanelButtons(client)
         LayoutHelpers.AtCenterIn(ViewButton.eye, ViewButton, 0, 0)
         ViewButton.eye:Hide()
     end)
-    -- v69: switches between the text column and the icon column.
-    Layout.Button = CreatePanelButton(client, "layout", "tipLayout", 6, function()
-        Layout.Toggle()
-    end)
+    -- v72: the switch between the text column and the icon row sits in the
+    -- title bar, next to the close button.
+    Layout.Button = Layout.CreateTitleButton()
     Layout.PlaceButtons()
 end
 

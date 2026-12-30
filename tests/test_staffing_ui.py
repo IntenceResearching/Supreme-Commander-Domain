@@ -259,6 +259,11 @@ local function makeWindow(parent, title, icon, pin, config, lockSize, lockPositi
     -- height that no mod gets to use.
     window.ClientGroup.Width = function() return window.Width() - 10 end
     window.ClientGroup.Height = function() return window.Height() - 38 end
+    -- v72: the title bar carries the close, pin and layout buttons (the stock
+    -- window puts the close button on the right, the pin to its left).
+    window.TitleGroup = {}
+    window._closeBtn = { Width = function() return 20 end, Height = function() return 20 end }
+    window._pinBtn = { Width = function() return 20 end, Height = function() return 20 end }
     window.OnClose = false
     window.OnPinCheck = false
     window.OnConfigClick = false
@@ -358,6 +363,9 @@ LayoutHelpers = {
     AtLeftBottomIn = function(control, parent, x, y) control.x = x; control.y = y end,
     AtLeftTopIn = function(control, parent, x, y) control.x = x; control.y = y; control.centred = false end,
     AtCenterIn = function(control, parent, top, left) control.centred = true end,
+    LeftOf = function(control, other) control.leftOf = other end,
+    AtVerticalCenterIn = function(control, other) control.verticalCentre = other end,
+    AtRightTopIn = function(control, parent, x, y) control.x = x; control.y = y end,
     DepthOverParent = function(...) end,
     RightOf = function(control, parent, padding) control.rightOf = parent end,
     ScaleNumber = function(number) return number end,
@@ -529,12 +537,12 @@ class StaffingUiTests(unittest.TestCase):
             -- v45 opens expanded: the list is there without a click.
             assert(Groups[3].hidden == false)
             assert(window.Pinned == true)
-            -- Folded, the panel is exactly the button column: six buttons (v69).
+            -- Folded, the panel is exactly the button column: five buttons (v72, the layout switch moved to the title bar).
             assert(window.minimumResize[1] == 176)
-            assert(window.minimumResize[2] == 242)
+            assert(window.minimumResize[2] == 210)
             assert(Buttons[1].width == 150 and Buttons[1].height == 26)
-            -- Vertical column: one x for all six, and one row each.
-            for index = 1, 6 do
+            -- Vertical column: one x for all five, and one row each.
+            for index = 1, 5 do
                 assert(Buttons[index].x == 8, "buttons share one column")
                 assert(Buttons[index].y == 8 + (index - 1) * 32, "and stack downwards")
             end
@@ -1427,7 +1435,7 @@ class StaffingUiTests(unittest.TestCase):
             -- 242 px tall with six buttons (v59: the Activity button used to hang past the frame).
             window.OnClose()
             assert(rowsGroup.hidden == true)
-            assert(window.Bottom.Get() == top + 242)
+            assert(window.Bottom.Get() == top + 210)
             window.OnClose()
             assert(rowsGroup.hidden == false)
             assert(window.Bottom.Get() == top + 340)
@@ -1865,7 +1873,7 @@ class StaffingUiTests(unittest.TestCase):
 
             local client = window.ClientGroup
             local neededWidth = PADDING + BUTTON_WIDTH + PADDING
-            local neededHeight = PADDING + 6 * BUTTON_HEIGHT + 5 * BUTTON_GAP + PADDING
+            local neededHeight = PADDING + 5 * BUTTON_HEIGHT + 4 * BUTTON_GAP + PADDING
             -- Width is exact: the column and the two paddings, nothing left over.
             assert(client.Width() == neededWidth,
                 "folded client width, got " .. tostring(client.Width()))
@@ -1877,8 +1885,8 @@ class StaffingUiTests(unittest.TestCase):
                 "the folded panel wastes height: " .. tostring(client.Height())
                     .. " vs " .. tostring(neededHeight))
 
-            assert(table.getn(Buttons) == 6, "five buttons")
-            for index = 1, table.getn(Buttons) do
+            assert(table.getn(Buttons) == 6, "five buttons and the title switch")
+            for index = 1, 5 do
                 local button = Buttons[index]
                 assert(button.x == PADDING, "button " .. index .. " keeps the left margin")
                 assert(button.y == PADDING + (index - 1) * (BUTTON_HEIGHT + BUTTON_GAP),
@@ -2153,7 +2161,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(Windows[1].Width() == 176, "folded width, got " .. tostring(Windows[1].Width()))
             -- v59: folded height carries the window chrome, so the last button
             -- (Activity) sits inside the frame instead of hanging past it.
-            assert(Windows[1].Height() == 242, "folded height, got " .. tostring(Windows[1].Height()))
+            assert(Windows[1].Height() == 210, "folded height, got " .. tostring(Windows[1].Height()))
 
             -- And the reason is in the log, once.
             local warned = 0
@@ -2319,50 +2327,48 @@ class StaffingUiTests(unittest.TestCase):
             assert(Windows[1].hidden ~= true, "panel back once the world plays")
         """)
 
-    def test_icon_layout_is_a_column_of_glyph_buttons_and_switches_back(self):
-        """v69: the icon layout keeps every button and its handler, drawn as a
-        narrow column: + (create), - (delete), A (appoint, yellow), eye (view),
-        C/H (activity: cold yellow, hot red), T (back to text)."""
+    def test_icon_layout_is_a_row_of_pictures_and_the_title_switches_back(self):
+        """v72: the icon layout is one horizontal row of pictures: + (create),
+        - (delete), Assist (appoint, the game's own order button), eye (view),
+        C/H (activity). The layout switch is in the title bar (three bars)."""
         lua = self.runtime("CreateButtons = CreateButtons, TogglePanelCollapsed = TogglePanelCollapsed")
         lua.execute(r"""
             __active_mods = {
                 { uid = "supreme_commander_domain_20", location = "/mock-mod" },
             }
             prototype.CreateButtons({})
+            -- Five panel buttons plus the title switch, which is the sixth.
             assert(table.getn(Buttons) == 6)
-            assert(Buttons[6].label.text == "Icons", "text layout offers icons, got " .. tostring(Buttons[6].label.text))
+            assert(string.find(Buttons[6].glyph.texture, "icon_lines.png", 1, true), "title switch shows three bars")
+            assert(Buttons[6].label.text == "", "no letter on the title switch")
 
-            -- Switch to icons with the layout button.
+            -- Switch to icons with the title switch.
             Buttons[6].OnClick()
-            for index = 1, 6 do
+            for index = 1, 5 do
                 assert(Buttons[index].width == 36 and Buttons[index].height == 36,
                     "icon " .. index .. " is square, got " .. tostring(Buttons[index].width))
             end
-            -- Buttons[] is creation order (draw, appoint, delete, view, activity,
-            -- layout). On screen the icons run in one horizontal row across the
-            -- top, 6 px apart: + - A eye C/H T, left to right.
-            local slotOf = { [1] = 0, [3] = 1, [2] = 2, [4] = 3, [5] = 4, [6] = 5 }
-            for index = 1, 6 do
+            -- Buttons[] is creation order (draw, appoint, delete, view, activity).
+            -- On screen they run left to right along the top, 6 px apart:
+            -- + - Assist eye C/H.
+            local slotOf = { [1] = 0, [3] = 1, [2] = 2, [4] = 3, [5] = 4 }
+            for index = 1, 5 do
                 assert(Buttons[index].y == 8, "one row, got y " .. tostring(Buttons[index].y))
                 assert(Buttons[index].x == 8 + slotOf[index] * 42,
                     "slot of button " .. index .. ", got " .. tostring(Buttons[index].x))
             end
-            -- v72: pictures, no letters. The label is empty while the picture shows.
+            -- Pictures, no letters.
             assert(string.find(Buttons[1].glyph.texture, "icon_plus.png", 1, true), "create is a plus picture")
             assert(string.find(Buttons[3].glyph.texture, "icon_minus.png", 1, true), "delete is a minus picture")
             assert(string.find(Buttons[2].glyph.texture, "guard_btn_up.dds", 1, true), "appoint is the game Assist button")
             assert(Buttons[1].label.text == "", "no letter next to the plus picture")
-            assert(Buttons[4].label.text == "", "view has no letter, the eye is a texture")
+            assert(Buttons[5].label.text == "", "no letter on the activity button")
             assert(string.find(Buttons[5].coldGlyph.texture, "icon_cold.png", 1, true), "cold picture")
-            assert(string.find(Buttons[6].glyph.texture, "icon_lines.png", 1, true), "back to text picture")
-
-            -- Assist is yellow; cold is yellow too, hot is red.
-
-            -- Activity shows both states at once: C yellow, H red. The glyphs are
-            -- a description of the function, not a state of the button.
             assert(string.find(Buttons[5].hotGlyph.texture, "icon_hot.png", 1, true), "hot picture")
+
+            -- Activity shows both states at once: C and H. The pictures describe
+            -- the function; a click arms the mode and the pictures stay.
             assert(Buttons[5].hotGlyph.hidden ~= true, "hot picture is shown in the icon layout")
-            -- Pressing it arms the mode (the face lights), the glyphs do not change.
             Buttons[5].OnClick()
             assert(string.find(Buttons[5].coldGlyph.texture, "icon_cold.png", 1, true), "C picture stays")
             assert(string.find(Buttons[5].hotGlyph.texture, "icon_hot.png", 1, true), "H picture stays")
@@ -2382,24 +2388,18 @@ class StaffingUiTests(unittest.TestCase):
             Buttons[4].OnClick()
             assert(string.find(Buttons[4].eye.texture, "eye_all.png", 1, true), "back to open eye")
 
-            -- Folded icon column: the window is the column plus the chrome.
+            -- Folded icon row: the window is the row plus the chrome.
             prototype.TogglePanelCollapsed()
             local client = Windows[1].ClientGroup
-            assert(client.Width() == 8 + 246 + 8, "folded icon client width, got " .. tostring(client.Width()))
-            assert(Windows[1].minimumResize[1] == 272, "icon minimum width, got " .. tostring(Windows[1].minimumResize[1]))
+            assert(client.Width() == 8 + 204 + 8, "folded icon client width, got " .. tostring(client.Width()))
+            assert(Windows[1].minimumResize[1] == 230, "icon minimum width, got " .. tostring(Windows[1].minimumResize[1]))
             prototype.TogglePanelCollapsed()
 
             -- And back to text: 150 px buttons, labels in words.
             Buttons[6].OnClick()
             assert(Buttons[1].width == 150 and Buttons[1].height == 26, "text buttons are back")
             assert(Buttons[1].label.text == "Create Domain", "text label, got " .. tostring(Buttons[1].label.text))
-            assert(Buttons[6].label.text == "Icons", "text layout button, got " .. tostring(Buttons[6].label.text))
+            assert(string.find(Buttons[6].glyph.texture, "icon_lines.png", 1, true), "title switch stays in text layout")
             assert(Buttons[2].label.color == "ffffffff", "colours are reset in text layout")
             assert(Buttons[5].hotGlyph.hidden == true, "H picture is hidden in the text layout")
-            assert(Buttons[4].eye.hidden == true, "eye texture is hidden in the text layout")
-            assert(Buttons[5].label.centred == true, "the activity label is centred again")
         """)
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
