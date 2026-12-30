@@ -13,7 +13,7 @@ do
     -- совпадение» могло выбрать разные копии. Выбираем максимальную числовую
     -- версию (поле version, иначе хвост uid), при равенстве — максимальный uid,
     -- затем location. Обход — по индексу массива, не pairs. См. REPORT.md §4.1.
-    local bestUid, bestVer, bestLoc, copies = false, -1, "", 0
+    local bestUid, bestVer, copies = false, -1, 0
     local prefixLen = string.len(DomainModUidPrefix)
     local active = __active_mods
     if type(active) == "table" then
@@ -22,7 +22,11 @@ do
             if type(activeMod) == "table" and type(activeMod.uid) == "string" then
                 -- FA runs Lua 5.0: no # length operator (use string.len).
                 local uid = string.lower(activeMod.uid)
-                if string.sub(uid, 1, prefixLen) == DomainModUidPrefix then
+                -- Граница префикса: uid = префикс или префикс_<число>. Шаблон ТЗ
+                -- (только "_" после префикса) пропускал префикс_evil_99 [код, тест].
+                local boundary = (uid == DomainModUidPrefix)
+                    or (string.find(uid, "^" .. DomainModUidPrefix .. "_%d+$") ~= nil)
+                if boundary then
                     copies = copies + 1
                     local ver = tonumber(activeMod.version) or 0
                     if ver == 0 then
@@ -31,12 +35,12 @@ do
                             ver = tonumber(string.sub(uid, s + 1)) or 0
                         end
                     end
-                    local loc = tostring(activeMod.location or "")
+                    -- Тай-брейк только по uid (как в ТЗ); location — путь,
+                    -- машинно-зависим, в сравнении не участвует.
                     if not bestUid or ver > bestVer
-                        or (ver == bestVer and (uid > bestUid
-                            or (uid == bestUid and loc > bestLoc)))
+                        or (ver == bestVer and uid > bestUid)
                     then
-                        bestUid, bestVer, bestLoc = uid, ver, loc
+                        bestUid, bestVer = uid, ver
                         modLocation = activeMod.location
                     end
                 end
