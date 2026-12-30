@@ -355,7 +355,8 @@ LayoutHelpers = {
         control.height = height
     end,
     AtLeftBottomIn = function(control, parent, x, y) control.x = x; control.y = y end,
-    AtLeftTopIn = function(control, parent, x, y) control.x = x; control.y = y end,
+    AtLeftTopIn = function(control, parent, x, y) control.x = x; control.y = y; control.centred = false end,
+    AtCenterIn = function(control, parent, top, left) control.centred = true end,
     DepthOverParent = function(...) end,
     RightOf = function(control, parent, padding) control.rightOf = parent end,
     ScaleNumber = function(number) return number end,
@@ -2368,10 +2369,18 @@ class StaffingUiTests(unittest.TestCase):
             Buttons[4].OnClick()
             assert(Buttons[4].label.text == "O", "back to open eye")
 
-            -- Activity: pressing it arms the mode, and the glyph turns red H.
+            -- Activity shows both states at once: C yellow, H red. The glyphs are
+            -- a description of the function, not a state of the button.
+            assert(Buttons[5].hotLabel.text == "H", "hot glyph, got " .. tostring(Buttons[5].hotLabel.text))
+            assert(Buttons[5].hotLabel.color == "ffff3b30", "hot is red")
+            assert(Buttons[5].hotLabel.visible == true, "hot glyph is shown in the icon layout")
+            -- Pressing it arms the mode (the face lights), the glyphs do not change.
             Buttons[5].OnClick()
-            assert(Buttons[5].label.text == "H", "armed activity is H, got " .. tostring(Buttons[5].label.text))
-            assert(Buttons[5].label.color == "ffff3b30", "hot is red")
+            assert(Buttons[5].label.text == "C", "C stays, got " .. tostring(Buttons[5].label.text))
+            assert(Buttons[5].label.color == "ffffd800", "C stays yellow")
+            assert(Buttons[5].hotLabel.text == "H", "H stays, got " .. tostring(Buttons[5].hotLabel.text))
+            assert(Buttons[5].hotLabel.color == "ffff3b30", "H stays red")
+            assert(Buttons[5].label.centred ~= true, "C sits left in the icon")
 
             -- Folded icon column: the window is the column plus the chrome.
             prototype.TogglePanelCollapsed()
@@ -2386,6 +2395,8 @@ class StaffingUiTests(unittest.TestCase):
             assert(Buttons[1].label.text == "Create Domain", "text label, got " .. tostring(Buttons[1].label.text))
             assert(Buttons[6].label.text == "Icons", "text layout button, got " .. tostring(Buttons[6].label.text))
             assert(Buttons[2].label.color == "ffffffff", "colours are reset in text layout")
+            assert(Buttons[5].hotLabel.visible == false, "H is hidden in the text layout")
+            assert(Buttons[5].label.centred == true, "the activity label is centred again")
         """)
 
 

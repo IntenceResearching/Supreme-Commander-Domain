@@ -2670,6 +2670,11 @@ local function RefreshButtons()
     TintLabel(ViewButton, "ffffffff")
     TintLabel(ActivityButton, "ffffffff")
     TintLabel(Layout.Button, "ffffffff")
+    if ActivityButton and ActivityButton.hotLabel then
+        pcall(function()
+            ActivityButton.hotLabel:SetColor("ffffffff")
+        end)
+    end
 
     if Layout.Icons then
         SetButtonLabel(DrawButton, "+")
@@ -2677,9 +2682,14 @@ local function RefreshButtons()
         SetButtonLabel(StaffButton, "A")
         TintLabel(StaffButton, Layout.IconYellow)
         SetButtonLabel(ViewButton, Layout.ViewGlyphs[ViewMode] or "O")
-        local activityOn = CurrentMode == "activity"
-        SetButtonLabel(ActivityButton, activityOn and "H" or "C")
-        TintLabel(ActivityButton, activityOn and Layout.IconRed or Layout.IconYellow)
+        SetButtonLabel(ActivityButton, "C")
+        TintLabel(ActivityButton, Layout.IconYellow)
+        if ActivityButton and ActivityButton.hotLabel then
+            pcall(function()
+                ActivityButton.hotLabel:SetText("H")
+                ActivityButton.hotLabel:SetColor(Layout.IconRed)
+            end)
+        end
         SetButtonLabel(Layout.Button, "T")
     else
         if DrawButton then
@@ -2743,6 +2753,32 @@ function Layout.PlaceButtons()
             )
         end
     end
+
+    Layout.PlaceActivityGlyphs()
+end
+
+-- Icon layout: "C" and "H" sit side by side in the activity icon. Text layout:
+-- the stock label is centred again and the H control is hidden.
+function Layout.PlaceActivityGlyphs()
+    local button = ActivityButton
+    if not button or not button.label then
+        return
+    end
+
+    pcall(function()
+        if Layout.Icons then
+            LayoutHelpers.AtLeftTopIn(button.label, button, 6, 5)
+            if button.hotLabel then
+                LayoutHelpers.AtLeftTopIn(button.hotLabel, button, 16, 5)
+                button.hotLabel:Show()
+            end
+        else
+            LayoutHelpers.AtCenterIn(button.label, button, 0, 0)
+            if button.hotLabel then
+                button.hotLabel:Hide()
+            end
+        end
+    end)
 end
 
 -- The summary, the job line and the list follow the button column.
@@ -3736,6 +3772,14 @@ local function CreatePanelButtons(client)
     -- remembers what was destroyed; a hot one hires and rebuilds as before.
     ActivityButton = CreatePanelButton(client, "activity", "tipActivity", 5, function()
         ToggleActivityMode()
+    end)
+    -- v69: the icon shows both states of a zone at once - C (cold, yellow) and
+    -- H (hot, red). It is a description of the function, not a state of the
+    -- button: a click toggles the zone, the glyphs never change.
+    pcall(function()
+        ActivityButton.hotLabel = UIUtil.CreateText(ActivityButton, "H", Layout.IconFontSize, UIUtil.bodyFont, true)
+        ActivityButton.hotLabel:DisableHitTest()
+        ActivityButton.hotLabel:Hide()
     end)
     -- v69: switches between the text column and the icon column.
     Layout.Button = CreatePanelButton(client, "layout", "tipLayout", 6, function()
