@@ -3280,8 +3280,15 @@ function Park.RingSpot(domain, center, slot, seed, base)
     if ring >= Park.MaxRing then
         ring = Park.MaxRing - 1        -- beyond this slots share the innermost ring
     end
+    -- E-7/E-34: EntityId is a string, and math.mod keeps the sign of its
+    -- dividend. tonumber() turns a numeric id into a number, anything else
+    -- becomes 0, and the sign is dropped so the offset stays in 0..6.
+    local seedNumber = tonumber(seed) or 0
+    if seedNumber < 0 then
+        seedNumber = -seedNumber
+    end
     local angle = math.mod(slot, slots) * (2 * math.pi / slots)
-        + math.mod(seed or 0, 7) * 0.7
+        + math.mod(seedNumber, 7) * 0.7
 
     local floor = base - (Park.MaxRing - 1) * Park.RingStep
     if floor < Park.MinSpotRadius then
