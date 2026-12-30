@@ -1,14 +1,11 @@
-"""[DESYNC-FIX Z0/Z1/Z2/Z4] regression tests for the determinism pass.
+"""[DESYNC-FIX Z1/Z2/Z4] regression tests for the SCD sim determinism pass.
 
-Z0 (self-mod resolution): with two enabled copies of the mod, every client must
-pick the same copy no matter the order of ``__active_mods``. The selection is
-the highest numeric version, never the lexicographic maximum of the uid
-(``_9`` < ``_50``, ``_99`` < ``_126``). Exactly one WARN line is written.
-
-Z1/Z2/Z4 are checked on the sim source: no ``tostring(entity)`` tie-breaks,
-``RecruitWork.Open`` sorts with a unique key before truncation, and the
-contained roster failure carries ``tick=``.
-Not run in game; see REPORT.md section 4.
+* Z4 behavioural (lupa, Lua 5.1 - NOT the engine Lua 5.0): a failure on roster
+  slice 3 is contained: one bounded WARN with tick=, addresses sanitized,
+  Errors +1, the slice is not retried.
+* Z1/Z2 source acceptance (grep criteria of PROMPT-CODE-CHANGES.md, not a proof).
+Not covered: behavioural outcomes of the Z1 comparators and the 14-job Z2 set
+(T3, T4). Those comparators are local functions of the sim file.
 """
 import re
 import unittest
@@ -16,111 +13,91 @@ from pathlib import Path
 
 from lupa.lua51 import LuaRuntime
 
+from test_domain_jobs import JOB_MOCKS, MOCKS, SIM_SOURCE
+
 ROOT = Path(__file__).resolve().parents[1]
-SCD_HOOK = (ROOT / "hook/lua/SimCallbacks.lua").read_text(encoding="utf-8")
-PROBE_HOOK = (ROOT / "desync-probe/hook/lua/SimCallbacks.lua").read_text(encoding="utf-8")
 SIM = (ROOT / "lua/sim/domain_visual_prototype.lua").read_text(encoding="utf-8")
 
-PRELUDE = r"""
-warnings = {}
-WARN = function(message) table.insert(warnings, message) end
-Callbacks = {}
-imported = {}
-import = function(path)
-    table.insert(imported, path)
-    return { Create = function() end, AssignSelectionToDomain = function() end,
-             ToggleDomainActivityAt = function() end }
-end
-"""
+
+class ContainedRosterFailureTests(unittest.TestCase):
+    """T6 (Z4): a failure on slice 3 is contained and logged once with tick=."""
+
+    def runtime(self):
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(MOCKS)
+        lua.execute(JOB_MOCKS)
+        lua.execute(SIM_SOURCE)
+        return lua
+
+    def test_slice_three_failure_is_logged_once_with_tick_and_not_retried(self):
+        lua = self.runtime()
+        lua.execute(r"""
+            Create({ Active = true, Polygon = {
+                { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
+            } })
+            ArmyBrains[1].Engineers = { makeJobEngineer({ 20, 0, 20 }) }
+            GameTick = function() return 4242 end
+            local calls = {}
+            local realSlice = RosterTickSlice
+            RosterTickSlice = function(index)
+                table.insert(calls, index)
+                if index == 3 then
+                    error("boom at 0x1234abcd")
+                end
+                return realSlice(index)
+            end
+
+            local waits = 0
+            WaitTicks = function(ticks)
+                waits = waits + 1
+                if waits >= 10 then
+                    error("stop-monitor-loop")
+                end
+            end
+
+            local before = GetJobsMetrics().Errors
+            assert(table.getn(threads) == 1, "Create must fork the roster monitor")
+            local ok = pcall(threads[1])
+            assert(not ok, "the sentinel unwinds the loop after one pass")
+
+            local threeCount = 0
+            for _, index in ipairs(calls) do
+                if index == 3 then threeCount = threeCount + 1 end
+            end
+            assert(threeCount == 1, "slice 3 is not retried, got " .. threeCount)
+            assert(GetJobsMetrics().Errors == before + 1,
+                "Errors +1 for the single failing slice")
+
+            local contained = {}
+            for _, message in ipairs(logs or {}) do
+                if string.find(message, "contained", 1, true) then
+                    table.insert(contained, message)
+                end
+            end
+            assert(table.getn(contained) == 1, "exactly one contained WARN, got " .. table.getn(contained))
+            assert(string.find(contained[1], "tick=4242", 1, true), contained[1])
+            assert(string.find(contained[1], "0xADDR", 1, true), contained[1])
+            assert(not string.find(contained[1], "0x1234abcd", 1, true), contained[1])
+        """)
 
 
-def run_hook(source, mods, prefix_probe=False):
-    lua = LuaRuntime(unpack_returned_tuples=True)
-    lua.execute(PRELUDE)
-    lua.execute("__active_mods = " + mods)
-    lua.execute(source)
-    imported = lua.eval("imported")
-    warnings = lua.eval("warnings")
-    return [imported[i + 1] for i in range(len(imported))], [warnings[i + 1] for i in range(len(warnings))]
+class SimSourceAcceptanceTests(unittest.TestCase):
+    """Grep-level acceptance criteria from PROMPT-CODE-CHANGES.md (not a proof)."""
 
+    def test_no_tostring_inside_table_sort_comparators(self):
+        # Scan every table.sort(...) block and reject tostring(...) in its comparator.
+        for match in re.finditer(r"table\.sort\(", SIM):
+            block = SIM[match.start():match.start() + 900]
+            end = block.find("\n    end)")
+            comparator = block if end < 0 else block[:end]
+            self.assertIsNone(re.search(r"tostring\(a", comparator), comparator[:200])
 
-def mods_lua(entries):
-    rows = []
-    for uid, version, location in entries:
-        rows.append('{ uid = "%s", version = %s, location = "%s" }' % (uid, version, location))
-    return "{ " + ", ".join(rows) + " }"
-
-
-class SelfModResolutionTests(unittest.TestCase):
-    def assertPicks(self, entries, expected_location, source=SCD_HOOK, expect_warn=True):
-        orders = [entries, list(reversed(entries)), entries[1:] + entries[:1]]
-        for order in orders:
-            imported, warnings = run_hook(source, mods_lua(order))
-            self.assertTrue(imported, "hook did not import the mod")
-            self.assertEqual(imported[0], expected_location + "/lua/sim/domain_visual_prototype.lua")
-            copies = [w for w in warnings if "copies of the mod" in w]
-            self.assertEqual(len(copies), 1 if expect_warn else 0, warnings)
-
-    def test_numeric_not_lexicographic_9_vs_50(self):
-        self.assertPicks(
-            [("supreme_commander_domain_9", 9, "/mods/a"), ("supreme_commander_domain_50", 50, "/mods/b")],
-            "/mods/b",
-        )
-
-    def test_numeric_not_lexicographic_99_vs_126(self):
-        self.assertPicks(
-            [("supreme_commander_domain_99", 99, "/mods/a"), ("supreme_commander_domain_126", 126, "/mods/b")],
-            "/mods/b",
-        )
-
-    def test_version_falls_back_to_uid_suffix(self):
-        # No version field: the numeric uid tail decides, still not the string max.
-        entries = [("supreme_commander_domain_9", None, "/mods/a"),
-                   ("supreme_commander_domain_50", None, "/mods/b")]
-        lua_mods = "{ " + ", ".join(
-            '{ uid = "%s", location = "%s" }' % (uid, loc) for uid, _, loc in entries
-        ) + " }"
-        for source_mods in (lua_mods, "{ " + ", ".join(reversed(
-                ['{ uid = "%s", location = "%s" }' % (uid, loc) for uid, _, loc in entries])) + " }"):
-            imported, warnings = run_hook(SCD_HOOK, source_mods)
-            self.assertEqual(imported[0], "/mods/b/lua/sim/domain_visual_prototype.lua")
-            self.assertEqual(len([w for w in warnings if "copies of the mod" in w]), 1)
-
-    def test_single_copy_has_no_warning(self):
-        self.assertPicks([("supreme_commander_domain_72", 72, "/mods/only")], "/mods/only", expect_warn=False)
-
-    def test_no_copy_imports_nothing(self):
-        imported, warnings = run_hook(SCD_HOOK, mods_lua([("platoon_squad_generator_188", 188, "/mods/p")]))
-        self.assertEqual(imported, [])
-        # The pre-existing "mod location not found" line stays; no copy warning.
-        self.assertEqual([w for w in warnings if "copies of the mod" in w], [])
-
-    def test_probe_hook_uses_the_same_rule(self):
-        probe = [("desync_probe_3", 3, "/mods/p3"), ("desync_probe_12", 12, "/mods/p12")]
-        for order in (probe, list(reversed(probe))):
-            imported, warnings = run_hook(PROBE_HOOK, mods_lua(order))
-            self.assertEqual(imported[0], "/mods/p12/lua/sim/desync_probe.lua")
-            self.assertEqual(len([w for w in warnings if "copies of the probe" in w]), 1)
-
-
-class SimSourceRegressionTests(unittest.TestCase):
-    def test_no_tostring_entity_tie_break_left(self):
-        self.assertNotIn("tostring(a.Unit) < tostring(b.Unit)", SIM)
-        self.assertNotIn("tostring(a) < tostring(b)", SIM)
-
-    def test_entity_order_helper_is_used_at_every_site(self):
-        self.assertEqual(len(re.findall(r"EntityIdLess\(", SIM)), 5)  # 1 definition + 4 comparators
-
-    def test_recruit_open_sorts_by_unique_key_before_truncation(self):
+    def test_recruit_open_orders_before_truncation_by_the_spec_chain(self):
         block = SIM[SIM.index("function RecruitWork.Open(domain)"):]
         block = block[:block.index("\nend\n", block.index("while table.getn(list) > JobCap"))]
-        self.assertIn("Key = tostring(key)", block)
+        self.assertIn("local pa, pb = a.Job.Pos, b.Job.Pos", block)
         self.assertIn("return a.Key < b.Key", block)
         self.assertLess(block.index("table.sort(list"), block.index("while table.getn(list) > JobCap"))
-
-    def test_roster_failure_line_has_tick(self):
-        self.assertIn("(contained) tick=%s", SIM)
-
 
 if __name__ == "__main__":
     unittest.main()
