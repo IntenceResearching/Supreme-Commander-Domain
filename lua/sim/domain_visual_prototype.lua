@@ -770,6 +770,24 @@ local RosterWatch = {
 
 local ReportScanError = false     -- defined with JobsMetrics; forward declared
 
+-- [DESYNC-FIX Z1] Полный порядок сущностей по EntityId. nil — после заданных с
+-- обеих сторон (симметрично); равные ids — одна и та же сущность, false в обе
+-- стороны. Нет tostring(entity): адрес таблицы недетерминирован. См. REPORT.md §4.2.
+local function EntityIdLess(a, b)
+    local idA = a.EntityId
+    local idB = b.EntityId
+    if idA == idB then
+        return false
+    end
+    if idA == nil then
+        return false
+    end
+    if idB == nil then
+        return true
+    end
+    return idA < idB
+end
+
 --- Matches the engine's Lua allocation failure without allocating a lowercased
 --- copy of the message (under OOM even a short temporary string can fail).
 RosterWatch.IsOom = function(err)
@@ -2040,16 +2058,26 @@ function RecruitWork.Open(domain)
     local jobs = domain.Jobs
     local center = GetDomainCenter(domain)
     if type(jobs) == "table" and center then
-        for _, job in pairs(jobs) do
+        for key, job in pairs(jobs) do
             if type(job) == "table" and type(job.Pos) == "table" then
                 table.insert(list, {
                     Job = job,
+                    Key = tostring(key),
                     LegSq = RecruitWorkPoint(job.Pos, center[1], center[3]),
                 })
             end
         end
+        -- [DESYNC-FIX Z2] Почему: при равных LegSq порядок задавал обход хеша, а
+        -- усечение до JobCap отбрасывало разные задачи у разных клиентов. Ключ
+        -- задачи в domain.Jobs — уникальная строка, она и даёт полный порядок.
+        -- См. REPORT.md §4.3.
         if table.getn(list) > 1 then
-            table.sort(list, function(a, b) return a.LegSq < b.LegSq end)
+            table.sort(list, function(a, b)
+                if a.LegSq ~= b.LegSq then
+                    return a.LegSq < b.LegSq
+                end
+                return a.Key < b.Key
+            end)
         end
         while table.getn(list) > JobCap do
             table.remove(list)
@@ -2245,13 +2273,11 @@ local function AutoRecruitForDomain(domain)
             return a.DistSq < b.DistSq
         end
 
-        local idA = a.Unit.EntityId or 0
-        local idB = b.Unit.EntityId or 0
-        if idA ~= idB then
-            return idA < idB
-        end
-
-        return tostring(a.Unit) < tostring(b.Unit)
+        -- [DESYNC-FIX Z1] Почему: tostring(unit) — адрес таблицы, машинно-зависим;
+        -- tie-break по нему может дать разный порядок у клиентов. EntityId уникален
+        -- у живой сущности; nil ставим после заданных с обеих сторон; равные id —
+        -- один и тот же объект, взаимозаменяемы. См. REPORT.md §4.2.
+        return EntityIdLess(a.Unit, b.Unit)
     end)
 
     local recruited = 0
@@ -2987,9 +3013,14 @@ ReportScanError = function(context, err)
     end
     if JobsMetrics.ErrorLogs < K.ErrorLogLimit then
         JobsMetrics.ErrorLogs = JobsMetrics.ErrorLogs + 1
+        -- [DESYNC-FIX Z4] Почему: строка без tick= не сопоставляется между клиентами.
+        -- Срез не повторяется (частичные эффекты уже случились); лимит логов
+        -- ErrorLogLimit сохранён. См. REPORT.md §4.4.
+        local tickOk, tick = pcall(RosterWatch.ReadTick)
         WARN(string.format(
-            "Supreme Commander Domain E4: %s failed (contained): %s",
+            "Supreme Commander Domain E4: %s failed (contained) tick=%s: %s",
             tostring(context),
+            tostring(tickOk and tick or "unknown"),
             tostring(err)
         ))
     end
@@ -3198,13 +3229,10 @@ function Park.Shields(domain)
                 })
             end
         end
+        -- [DESYNC-FIX Z1] Почему: tostring(unit) — адрес таблицы (машинно-зависим).
+        -- Полный порядок по EntityId, nil — после заданных. См. REPORT.md §4.2.
         table.sort(list, function(a, b)
-            local idA = a.Unit.EntityId or 0
-            local idB = b.Unit.EntityId or 0
-            if idA ~= idB then
-                return idA < idB
-            end
-            return tostring(a.Unit) < tostring(b.Unit)
+            return EntityIdLess(a.Unit, b.Unit)
         end)
     end
 
@@ -3244,13 +3272,10 @@ function Park.Ranks(domain)
             table.insert(order, unit)
         end
     end
+    -- [DESYNC-FIX Z1] Почему: tostring(unit) — адрес таблицы (машинно-зависим).
+    -- Порядок по EntityId, nil — после заданных; см. REPORT.md §4.2.
     table.sort(order, function(a, b)
-        local idA = a.EntityId or 0
-        local idB = b.EntityId or 0
-        if idA ~= idB then
-            return idA < idB
-        end
-        return tostring(a) < tostring(b)
+        return EntityIdLess(a, b)
     end)
 
     local ranks = { Order = order, Count = table.getn(order), Raw = raw }
@@ -5626,13 +5651,11 @@ local function CollectJobCandidates(domain, job)
             return a.Dist < b.Dist
         end
 
-        local idA = a.Unit.EntityId or 0
-        local idB = b.Unit.EntityId or 0
-        if idA ~= idB then
-            return idA < idB
-        end
-
-        return tostring(a.Unit) < tostring(b.Unit)
+        -- [DESYNC-FIX Z1] Почему: tostring(unit) — адрес таблицы, машинно-зависим;
+        -- tie-break по нему может дать разный порядок у клиентов. EntityId уникален
+        -- у живой сущности; nil ставим после заданных с обеих сторон; равные id —
+        -- один и тот же объект, взаимозаменяемы. См. REPORT.md §4.2.
+        return EntityIdLess(a.Unit, b.Unit)
     end)
 
     return eligible
