@@ -2335,16 +2335,16 @@ class StaffingUiTests(unittest.TestCase):
             -- Switch to icons with the layout button.
             Buttons[6].OnClick()
             for index = 1, 6 do
-                assert(Buttons[index].width == 28 and Buttons[index].height == 28,
+                assert(Buttons[index].width == 36 and Buttons[index].height == 36,
                     "icon " .. index .. " is square, got " .. tostring(Buttons[index].width))
             end
             -- Buttons[] is creation order (draw, appoint, delete, view, activity,
             -- layout). On screen the icon column reads + - A eye C/H T, one
-            -- column, 4 px apart, so each button has its own row.
+            -- column, 6 px apart, so each button has its own row.
             local rowOf = { [1] = 0, [3] = 1, [2] = 2, [4] = 3, [5] = 4, [6] = 5 }
             for index = 1, 6 do
                 assert(Buttons[index].x == 8, "one column, got x " .. tostring(Buttons[index].x))
-                assert(Buttons[index].y == 8 + rowOf[index] * 32,
+                assert(Buttons[index].y == 8 + rowOf[index] * 42,
                     "row of button " .. index .. ", got " .. tostring(Buttons[index].y))
             end
             assert(Buttons[1].label.text == "+", "create is +, got " .. tostring(Buttons[1].label.text))
@@ -2389,8 +2389,8 @@ class StaffingUiTests(unittest.TestCase):
             -- Folded icon column: the window is the column plus the chrome.
             prototype.TogglePanelCollapsed()
             local client = Windows[1].ClientGroup
-            assert(client.Width() == 8 + 28 + 8, "folded icon client width, got " .. tostring(client.Width()))
-            assert(Windows[1].minimumResize[1] == 54, "icon minimum width, got " .. tostring(Windows[1].minimumResize[1]))
+            assert(client.Width() == 8 + 36 + 8, "folded icon client width, got " .. tostring(client.Width()))
+            assert(Windows[1].minimumResize[1] == 62, "icon minimum width, got " .. tostring(Windows[1].minimumResize[1]))
             prototype.TogglePanelCollapsed()
 
             -- And back to text: 150 px buttons, labels in words.

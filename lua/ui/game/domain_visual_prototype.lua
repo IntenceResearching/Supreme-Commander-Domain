@@ -334,10 +334,10 @@ local PanelButtonColumnWidth = PanelLayout.Padding * 2 + PanelLayout.ButtonWidth
 local Layout = {
     Icons = false,
     Button = false,            -- the layout switch, created with the other buttons
-    IconSize = 28,
-    IconGap = 4,
+    IconSize = 36,
+    IconGap = 6,
     IconCount = 6,
-    IconFontSize = 14,
+    IconFontSize = 20,
     IconYellow = "ffffd800",
     IconRed = "ffff3b30",
     ViewGlyphs = { all = "O", none = "_", own = "/", hover = "^", ownHover = "/^" },
@@ -348,7 +348,7 @@ local Layout = {
         all = "eye_all", none = "eye_none", own = "eye_own",
         hover = "eye_hover", ownHover = "eye_own_hover",
     },
-    EyeSize = 24,
+    EyeSize = 30,
     ModPath = false,
 }
 
@@ -2824,9 +2824,9 @@ function Layout.PlaceActivityGlyphs()
 
     pcall(function()
         if Layout.Icons then
-            LayoutHelpers.AtLeftTopIn(button.label, button, 6, 5)
+            LayoutHelpers.AtLeftTopIn(button.label, button, 7, 6)
             if button.hotLabel then
-                LayoutHelpers.AtLeftTopIn(button.hotLabel, button, 16, 5)
+                LayoutHelpers.AtLeftTopIn(button.hotLabel, button, 20, 6)
                 button.hotLabel:Show()
             end
         else
