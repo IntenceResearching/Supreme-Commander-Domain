@@ -2339,13 +2339,13 @@ class StaffingUiTests(unittest.TestCase):
                     "icon " .. index .. " is square, got " .. tostring(Buttons[index].width))
             end
             -- Buttons[] is creation order (draw, appoint, delete, view, activity,
-            -- layout). On screen the icon column reads + - A eye C/H T, one
-            -- column, 6 px apart, so each button has its own row.
-            local rowOf = { [1] = 0, [3] = 1, [2] = 2, [4] = 3, [5] = 4, [6] = 5 }
+            -- layout). On screen the icons run in one horizontal row across the
+            -- top, 6 px apart: + - A eye C/H T, left to right.
+            local slotOf = { [1] = 0, [3] = 1, [2] = 2, [4] = 3, [5] = 4, [6] = 5 }
             for index = 1, 6 do
-                assert(Buttons[index].x == 8, "one column, got x " .. tostring(Buttons[index].x))
-                assert(Buttons[index].y == 8 + rowOf[index] * 42,
-                    "row of button " .. index .. ", got " .. tostring(Buttons[index].y))
+                assert(Buttons[index].y == 8, "one row, got y " .. tostring(Buttons[index].y))
+                assert(Buttons[index].x == 8 + slotOf[index] * 42,
+                    "slot of button " .. index .. ", got " .. tostring(Buttons[index].x))
             end
             assert(Buttons[1].label.text == "+", "create is +, got " .. tostring(Buttons[1].label.text))
             assert(Buttons[3].label.text == "-", "delete is -, got " .. tostring(Buttons[3].label.text))
@@ -2389,8 +2389,8 @@ class StaffingUiTests(unittest.TestCase):
             -- Folded icon column: the window is the column plus the chrome.
             prototype.TogglePanelCollapsed()
             local client = Windows[1].ClientGroup
-            assert(client.Width() == 8 + 36 + 8, "folded icon client width, got " .. tostring(client.Width()))
-            assert(Windows[1].minimumResize[1] == 62, "icon minimum width, got " .. tostring(Windows[1].minimumResize[1]))
+            assert(client.Width() == 8 + 246 + 8, "folded icon client width, got " .. tostring(client.Width()))
+            assert(Windows[1].minimumResize[1] == 272, "icon minimum width, got " .. tostring(Windows[1].minimumResize[1]))
             prototype.TogglePanelCollapsed()
 
             -- And back to text: 150 px buttons, labels in words.

@@ -382,16 +382,42 @@ function Layout.EyeTexture(mode)
     return base .. "/textures/domain/" .. name .. ".png"
 end
 
+-- v71: the icon layout is one horizontal row across the top of the panel and
+-- the list sits under it. BlockWidth is the button block in either layout;
+-- Column is the left block that pushes the list right (text layout only);
+-- Top is the header height above the list (icon layout only).
+function Layout.BlockWidth()
+    if Layout.Icons then
+        return PanelLayout.Padding * 2 + Layout.IconCount * Layout.IconSize
+            + (Layout.IconCount - 1) * Layout.IconGap
+    end
+
+    return PanelButtonColumnWidth
+end
+
 function Layout.Column()
     if Layout.Icons then
-        return PanelLayout.Padding * 2 + Layout.IconSize
+        return 0
     end
+
     return PanelButtonColumnWidth
+end
+
+function Layout.Top()
+    if Layout.Icons then
+        return Layout.ButtonsHeight() + PanelLayout.Padding * 2
+    end
+
+    return 0
+end
+
+function Layout.RowsTop()
+    return PanelLayout.RowsTop + Layout.Top()
 end
 
 function Layout.ButtonsHeight()
     if Layout.Icons then
-        return Layout.IconCount * Layout.IconSize + (Layout.IconCount - 1) * Layout.IconGap
+        return Layout.IconSize
     end
     return PanelLayout.ButtonCount * PanelLayout.ButtonHeight
         + (PanelLayout.ButtonCount - 1) * PanelLayout.ButtonGap
@@ -399,7 +425,7 @@ end
 
 -- Folded size: the button column plus the window chrome (see the notes above).
 function Layout.CollapsedWidth()
-    return K.PanelWindowChromeWidth + Layout.Column()
+    return K.PanelWindowChromeWidth + Layout.BlockWidth()
 end
 
 function Layout.CollapsedHeight()
@@ -411,6 +437,11 @@ function Layout.MinimumHeight()
 end
 
 function Layout.MinimumWidth()
+    if Layout.Icons then
+        -- The row needs the block; the list under it needs its own minimum.
+        return math.max(Layout.CollapsedWidth(), K.PanelWindowChromeWidth + PanelLayout.ListGap + PanelLayout.ListMinWidth)
+    end
+
     return Layout.CollapsedWidth() + PanelLayout.ListGap + PanelLayout.ListMinWidth
 end
 
@@ -1723,7 +1754,7 @@ function Tooltip.Show(control)
     local screenRight = false
     local panelLeft = 0
     pcall(function()
-        screenRight = GetFrame():Right()
+        screenRight = GetFrame(0):Right()
         panelLeft = Panel.Left()
     end)
     if IsFiniteNumber(screenRight) and IsFiniteNumber(panelLeft)
@@ -2144,14 +2175,14 @@ local function GetPanelRowsHeight()
         local ok, value = pcall(Panel.Height, Panel)
         if ok and IsFiniteNumber(value) and value > 0 then
             return math.max(
-                value - K.PanelWindowChrome - PanelLayout.RowsTop - PanelLayout.Padding,
+                value - K.PanelWindowChrome - Layout.RowsTop() - PanelLayout.Padding,
                 0
             )
         end
     end
 
     local expanded = PanelExpandedHeight or (K.PanelDefaultBottom - K.PanelDefaultTop)
-    return expanded - K.PanelWindowChrome - PanelLayout.RowsTop - PanelLayout.Padding
+    return expanded - K.PanelWindowChrome - Layout.RowsTop() - PanelLayout.Padding
 end
 
 
@@ -2220,7 +2251,7 @@ local function UpdatePanelScrollbar(count, capacity)
     end
 
     pcall(function()
-        local top = Panel.ClientGroup.Top() + PanelLayout.RowsTop + offset
+        local top = Panel.ClientGroup.Top() + Layout.RowsTop() + offset
         bar.Top:Set(top)
         bar.Bottom:Set(top + thumbHeight)
         bar:Show()
@@ -2802,12 +2833,15 @@ function Layout.PlaceButtons()
         local button = order[index]
         if button then
             LayoutHelpers.SetDimensions(button, width, height)
-            LayoutHelpers.AtLeftTopIn(
-                button,
-                client,
-                PanelLayout.Padding,
-                PanelLayout.Padding + (index - 1) * (height + pitch)
-            )
+            -- Icons run left to right along the top; text runs top to bottom.
+            local step = Layout.Icons and (width + pitch) or (height + pitch)
+            local x = PanelLayout.Padding
+            local y = PanelLayout.Padding + (index - 1) * step
+            if Layout.Icons then
+                x = PanelLayout.Padding + (index - 1) * step
+                y = PanelLayout.Padding
+            end
+            LayoutHelpers.AtLeftTopIn(button, client, x, y)
         end
     end
 
@@ -2847,13 +2881,13 @@ function Layout.Reanchor()
     local client = Panel.ClientGroup
     local left = Layout.Column() + PanelLayout.ListGap
     if PanelSummary then
-        LayoutHelpers.AtLeftTopIn(PanelSummary, client, left, 4)
+        LayoutHelpers.AtLeftTopIn(PanelSummary, client, left, 4 + Layout.Top())
     end
     if PanelJobsLine then
-        LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, left, 4 + K.PanelRowHeight)
+        LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, left, 4 + K.PanelRowHeight + Layout.Top())
     end
     if PanelRowsGroup then
-        LayoutHelpers.AtLeftTopIn(PanelRowsGroup, client, left, PanelLayout.RowsTop)
+        LayoutHelpers.AtLeftTopIn(PanelRowsGroup, client, left, Layout.RowsTop())
     end
 end
 
@@ -3750,7 +3784,7 @@ local function CreatePanelTexts(client)
 
     PanelSummary = UIUtil.CreateText(client, "", K.PanelRowFontSize, UIUtil.bodyFont, true)
     PanelSummary:DisableHitTest()
-    LayoutHelpers.AtLeftTopIn(PanelSummary, client, columnLeft, 4)
+    LayoutHelpers.AtLeftTopIn(PanelSummary, client, columnLeft, 4 + Layout.Top())
     BindTextToColumn(PanelSummary)
     Tooltip.Attach(PanelSummary, function()
         return LocaleText("tipSummaryTitle"), LocaleText("tipSummaryBody")
@@ -3759,7 +3793,7 @@ local function CreatePanelTexts(client)
     PanelJobsLine = UIUtil.CreateText(client, "", K.PanelRowFontSize - 1, UIUtil.bodyFont, true)
     PanelJobsLine:DisableHitTest()
     PanelJobsLine:SetColor(PanelColorDim)
-    LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, columnLeft, 4 + K.PanelRowHeight)
+    LayoutHelpers.AtLeftTopIn(PanelJobsLine, client, columnLeft, 4 + K.PanelRowHeight + Layout.Top())
     BindTextToColumn(PanelJobsLine)
     Tooltip.Attach(PanelJobsLine, function()
         return LocaleText("tipJobsTitle"), LocaleText("tipJobsBody")
@@ -3772,7 +3806,7 @@ local function CreatePanelRowsGroup(client)
         PanelRowsGroup,
         client,
         Layout.Column() + PanelLayout.ListGap,
-        PanelLayout.RowsTop
+        Layout.RowsTop()
     )
     PanelRowsGroup:DisableHitTest()
     PanelRowsGroup.IsPanelRows = true
@@ -3780,7 +3814,7 @@ local function CreatePanelRowsGroup(client)
         return GetPanelColumnWidth()
     end)
     PanelRowsGroup.Height:Set(function()
-        return math.max(client.Height() - PanelLayout.RowsTop - PanelLayout.Padding, 0)
+        return math.max(client.Height() - Layout.RowsTop() - PanelLayout.Padding, 0)
     end)
 
     -- v61: created after the rows group, so it draws over the rows; it is the
