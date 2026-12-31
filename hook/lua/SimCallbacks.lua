@@ -8,13 +8,48 @@ do
     local DomainModUidPrefix = "supreme_commander_domain"
     local modLocation = false
 
-    for _, activeMod in pairs(__active_mods or {}) do
-        local uid = string.lower(activeMod.uid or "")
-        -- FA runs Lua 5.0: no # length operator (use string.len).
-        if uid:sub(1, string.len(DomainModUidPrefix)) == DomainModUidPrefix then
-            modLocation = activeMod.location
-            break
+    -- [DESYNC-FIX Z0] Почему: __active_mods — массив в порядке загрузки модов, и
+    -- этот порядок у клиентов различается; при двух копиях мода «первое
+    -- совпадение» могло выбрать разные копии. Выбираем максимальную числовую
+    -- версию (поле version, иначе хвост uid), при равенстве — максимальный uid,
+    -- затем location. Обход — по индексу массива, не pairs. См. REPORT.md §4.1.
+    local bestUid, bestVer, copies = false, -1, 0
+    local prefixLen = string.len(DomainModUidPrefix)
+    local active = __active_mods
+    if type(active) == "table" then
+        for index = 1, table.getn(active) do
+            local activeMod = active[index]
+            if type(activeMod) == "table" and type(activeMod.uid) == "string" then
+                -- FA runs Lua 5.0: no # length operator (use string.len).
+                local uid = string.lower(activeMod.uid)
+                -- Граница префикса: uid = префикс или префикс_<число>. Шаблон ТЗ
+                -- (только "_" после префикса) пропускал префикс_evil_99 [код, тест].
+                local boundary = (uid == DomainModUidPrefix)
+                    or (string.find(uid, "^" .. DomainModUidPrefix .. "_%d+$") ~= nil)
+                if boundary then
+                    copies = copies + 1
+                    local ver = tonumber(activeMod.version) or 0
+                    if ver == 0 then
+                        local s = string.find(uid, "_%d+$")
+                        if s then
+                            ver = tonumber(string.sub(uid, s + 1)) or 0
+                        end
+                    end
+                    -- Тай-брейк только по uid (как в ТЗ); location — путь,
+                    -- машинно-зависим, в сравнении не участвует.
+                    if not bestUid or ver > bestVer
+                        or (ver == bestVer and uid > bestUid)
+                    then
+                        bestUid, bestVer = uid, ver
+                        modLocation = activeMod.location
+                    end
+                end
+            end
         end
+    end
+    if copies > 1 then
+        WARN("Supreme Commander Domain E2: " .. copies .. " copies of the mod are enabled; using "
+            .. tostring(bestUid) .. " v" .. tostring(bestVer) .. " - remove the old mod folder")
     end
 
     if modLocation then

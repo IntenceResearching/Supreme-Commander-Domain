@@ -101,6 +101,7 @@ local function makeBitmap(parent)
         DisableHitTest = function(self) self.hitTestDisabled = true end,
         SetSolidColor = function(self, color) self.color = color end,
         SetAlpha = function(self, alpha) self.alpha = alpha end,
+        SetTexture = function(self, texture) self.texture = texture end,
         Show = function(self) self.hidden = false end,
         Hide = function(self) self.hidden = true end,
         Destroy = function(self) self.destroyed = true end,
@@ -258,6 +259,11 @@ local function makeWindow(parent, title, icon, pin, config, lockSize, lockPositi
     -- height that no mod gets to use.
     window.ClientGroup.Width = function() return window.Width() - 10 end
     window.ClientGroup.Height = function() return window.Height() - 38 end
+    -- v72: the title bar carries the close, pin and layout buttons (the stock
+    -- window puts the close button on the right, the pin to its left).
+    window.TitleGroup = {}
+    window._closeBtn = { Width = function() return 20 end, Height = function() return 20 end }
+    window._pinBtn = { Width = function() return 20 end, Height = function() return 20 end }
     window.OnClose = false
     window.OnPinCheck = false
     window.OnConfigClick = false
@@ -355,12 +361,21 @@ LayoutHelpers = {
         control.height = height
     end,
     AtLeftBottomIn = function(control, parent, x, y) control.x = x; control.y = y end,
-    AtLeftTopIn = function(control, parent, x, y) control.x = x; control.y = y end,
+    AtLeftTopIn = function(control, parent, x, y) control.x = x; control.y = y; control.centred = false end,
+    AtCenterIn = function(control, parent, top, left) control.centred = true end,
+    LeftOf = function(control, other) control.leftOf = other end,
+    AtVerticalCenterIn = function(control, other) control.verticalCentre = other end,
+    AtRightTopIn = function(control, parent, x, y) control.x = x; control.y = y end,
     DepthOverParent = function(...) end,
     RightOf = function(control, parent, padding) control.rightOf = parent end,
     ScaleNumber = function(number) return number end,
 }
-WorldViewManager = { IsInputLocked = function() return false end, GetWorldViews = function() return {} end }
+-- v69: the cutscene gate reads these three switches; the tests flip them.
+TestWorldPlaying = true
+TestInputLocked = false
+TestNISActive = false
+WorldIsPlaying = function() return TestWorldPlaying == true end
+WorldViewManager = { IsInputLocked = function() return TestInputLocked == true end, GetWorldViews = function() return {} end }
 CommandMeshResources = { Guard = { "guard-mesh", "guard-texture" } }
 
 import = function(path)
@@ -406,7 +421,7 @@ import = function(path)
     if path == "/lua/ui/game/commandmeshes.lua" then return { commandMeshResources = CommandMeshResources } end
     if path == "/lua/ui/game/worldview.lua" then return WorldViewManager end
     if path == "/lua/ui/game/gamemain.lua" then
-        return { gameUIHidden = false, IsNISMode = function() return false end }
+        return { gameUIHidden = false, IsNISMode = function() return TestNISActive == true end }
     end
     if path == "/lua/ui/game/commandmode.lua" then
         return { InCommandMode = function() return false end }
@@ -471,7 +486,7 @@ class StaffingUiTests(unittest.TestCase):
             -- v45: one vertical column of five buttons (draw, appoint engineers,
             -- delete, view, cold/hot) and the list to their right. The language
             -- button is gone: the panel speaks the language of the game.
-            assert(table.getn(Buttons) == 5)
+            assert(table.getn(Buttons) == 6)
             assert(Buttons[1].label.text == "Create Domain")
             assert(Buttons[2].label.text == "Appoint Engineers")
             assert(Buttons[3].label.text == "Delete")
@@ -522,7 +537,7 @@ class StaffingUiTests(unittest.TestCase):
             -- v45 opens expanded: the list is there without a click.
             assert(Groups[3].hidden == false)
             assert(window.Pinned == true)
-            -- Folded, the panel is exactly the button column: five buttons.
+            -- Folded, the panel is exactly the button column: five buttons (v72, the layout switch moved to the title bar).
             assert(window.minimumResize[1] == 176)
             assert(window.minimumResize[2] == 210)
             assert(Buttons[1].width == 150 and Buttons[1].height == 26)
@@ -612,7 +627,7 @@ class StaffingUiTests(unittest.TestCase):
                 { uid = "supreme_commander_domain_20", location = "/mock-mod" },
             }
             prototype.CreateButtons({})
-            assert(table.getn(Buttons) == 5)
+            assert(table.getn(Buttons) == 6)
 
             local function face(index)
                 return tostring(Buttons[index].texture)
@@ -1417,7 +1432,7 @@ class StaffingUiTests(unittest.TestCase):
             assert(rowsGroup.hidden == false)
             assert(window.Bottom.Get() == top + 340)
             -- Folded the panel is the five-button column plus the window chrome,
-            -- 210 px tall (v59: the Activity button used to hang past the frame).
+            -- 242 px tall with six buttons (v59: the Activity button used to hang past the frame).
             window.OnClose()
             assert(rowsGroup.hidden == true)
             assert(window.Bottom.Get() == top + 210)
@@ -1870,8 +1885,8 @@ class StaffingUiTests(unittest.TestCase):
                 "the folded panel wastes height: " .. tostring(client.Height())
                     .. " vs " .. tostring(neededHeight))
 
-            assert(table.getn(Buttons) == 5, "five buttons")
-            for index = 1, table.getn(Buttons) do
+            assert(table.getn(Buttons) == 6, "five buttons and the title switch")
+            for index = 1, 5 do
                 local button = Buttons[index]
                 assert(button.x == PADDING, "button " .. index .. " keeps the left margin")
                 assert(button.y == PADDING + (index - 1) * (BUTTON_HEIGHT + BUTTON_GAP),
@@ -2127,7 +2142,7 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
 
             -- English defaults, and a full panel rather than one bare button.
-            assert(table.getn(Buttons) == 5, "buttons, got " .. tostring(table.getn(Buttons)))
+            assert(table.getn(Buttons) == 6, "buttons, got " .. tostring(table.getn(Buttons)))
             assert(Buttons[1].label.text == "Create Domain")
             assert(Buttons[4].label.text == "View: all")
             assert(Buttons[5].label.text == "Change Activity")
@@ -2183,7 +2198,7 @@ class StaffingUiTests(unittest.TestCase):
             prototype.CreateButtons({})
 
             -- The headers are missing, the buttons and the collapse still work.
-            assert(table.getn(Buttons) == 5, "buttons, got " .. tostring(table.getn(Buttons)))
+            assert(table.getn(Buttons) == 6, "buttons, got " .. tostring(table.getn(Buttons)))
             assert(Buttons[2].label.text == "Appoint Engineers")
             assert(Windows[1].Width() == 600, "width, got " .. tostring(Windows[1].Width()))
             assert(Windows[1].Height() == 340, "height, got " .. tostring(Windows[1].Height()))
@@ -2241,6 +2256,150 @@ class StaffingUiTests(unittest.TestCase):
                 "summary, got " .. tostring(Texts[1].text))
         """)
 
+    def test_panel_and_zones_disappear_during_cutscenes_and_loading(self):
+        """v69: the panel and the zone borders exist only while the game is played.
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+        A non-interactive sequence, the start-of-match camera (input locked) and
+        a world that is not running yet all hide everything and turn the mode
+        buttons off, so nothing can be clicked in a cutscene."""
+        lua = self.runtime(
+            "CreateButtons = CreateButtons, ProcessSync = ProcessSync, "
+            "HandleWorldViewEvent = HandleWorldViewEvent, ToggleCreateMode = ToggleCreateMode"
+        )
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_20", location = "/mock-mod" },
+            }
+            WorldViewManager.GetWorldViews = function() return { Main = {} } end
+            local polygonA = { {10,0,10}, {20,0,10}, {20,0,20}, {10,0,20} }
+            prototype.ProcessSync({
+                { Action = "upsert", Domain = { Active = true, Id = 1, Owner = 1, Polygon = polygonA, StaffCount = 3 } },
+            })
+            prototype.CreateButtons({})
+
+            local function anyZoneVisible()
+                for _, shape in pairs(Shapes) do
+                    if not shape.hidden then return true end
+                end
+                return false
+            end
+            local function tick()
+                for _, group in pairs(Groups) do
+                    if group.OnFrame then group.OnFrame(group, 0.05) end
+                end
+            end
+            local UP = "/game/medium-btn/medium-up"
+
+            -- Gameplay: panel and zones are on.
+            tick()
+            assert(Windows[1].hidden ~= true, "panel shown in gameplay")
+            assert(anyZoneVisible(), "zones shown in gameplay")
+
+            -- Non-interactive sequence: everything goes.
+            TestNISActive = true
+            tick()
+            assert(Windows[1].hidden == true, "panel hidden in a cutscene")
+            assert(not anyZoneVisible(), "zones hidden in a cutscene")
+
+            -- Clicks do nothing: the mode button cannot be lit.
+            prototype.ToggleCreateMode()
+            assert(Buttons[1].texture == UP, "draw cannot be armed in a cutscene")
+
+            -- Back to gameplay: it all comes back.
+            TestNISActive = false
+            tick()
+            assert(Windows[1].hidden ~= true, "panel back after the cutscene")
+            assert(anyZoneVisible(), "zones back after the cutscene")
+
+            -- Start-of-match camera: input is locked.
+            TestInputLocked = true
+            tick()
+            assert(Windows[1].hidden == true, "panel hidden while input is locked")
+            assert(not anyZoneVisible(), "zones hidden while input is locked")
+            TestInputLocked = false
+
+            -- The world has not started yet.
+            TestWorldPlaying = false
+            tick()
+            assert(Windows[1].hidden == true, "panel hidden before the world plays")
+            TestWorldPlaying = true
+            tick()
+            assert(Windows[1].hidden ~= true, "panel back once the world plays")
+        """)
+
+    def test_icon_layout_is_a_row_of_pictures_and_the_title_switches_back(self):
+        """v72: the icon layout is one horizontal row of pictures: + (create),
+        - (delete), Assist (appoint, the game's own order button), eye (view),
+        C/H (activity). The layout switch is in the title bar (three bars)."""
+        lua = self.runtime("CreateButtons = CreateButtons, TogglePanelCollapsed = TogglePanelCollapsed")
+        lua.execute(r"""
+            __active_mods = {
+                { uid = "supreme_commander_domain_20", location = "/mock-mod" },
+            }
+            prototype.CreateButtons({})
+            -- Five panel buttons plus the title switch, which is the sixth.
+            assert(table.getn(Buttons) == 6)
+            assert(string.find(Buttons[6].glyph.texture, "icon_lines.png", 1, true), "title switch shows three bars")
+            assert(Buttons[6].label.text == "", "no letter on the title switch")
+
+            -- Switch to icons with the title switch.
+            Buttons[6].OnClick()
+            for index = 1, 5 do
+                assert(Buttons[index].width == 36 and Buttons[index].height == 36,
+                    "icon " .. index .. " is square, got " .. tostring(Buttons[index].width))
+            end
+            -- Buttons[] is creation order (draw, appoint, delete, view, activity).
+            -- On screen they run left to right along the top, 6 px apart:
+            -- + - Assist eye C/H.
+            local slotOf = { [1] = 0, [3] = 1, [2] = 2, [4] = 3, [5] = 4 }
+            for index = 1, 5 do
+                assert(Buttons[index].y == 8, "one row, got y " .. tostring(Buttons[index].y))
+                assert(Buttons[index].x == 8 + slotOf[index] * 42,
+                    "slot of button " .. index .. ", got " .. tostring(Buttons[index].x))
+            end
+            -- Pictures, no letters.
+            assert(string.find(Buttons[1].glyph.texture, "icon_plus.png", 1, true), "create is a plus picture")
+            assert(string.find(Buttons[3].glyph.texture, "icon_minus.png", 1, true), "delete is a minus picture")
+            assert(string.find(Buttons[2].glyph.texture, "icon_assist.png", 1, true), "appoint is the Assist picture")
+            assert(Buttons[1].label.text == "", "no letter next to the plus picture")
+            assert(Buttons[5].label.text == "", "no letter on the activity button")
+            assert(string.find(Buttons[5].coldGlyph.texture, "icon_cold.png", 1, true), "cold picture")
+            assert(string.find(Buttons[5].hotGlyph.texture, "icon_hot.png", 1, true), "hot picture")
+
+            -- Activity shows both states at once: C and H. The pictures describe
+            -- the function; a click arms the mode and the pictures stay.
+            assert(Buttons[5].hotGlyph.hidden ~= true, "hot picture is shown in the icon layout")
+            Buttons[5].OnClick()
+            assert(string.find(Buttons[5].coldGlyph.texture, "icon_cold.png", 1, true), "C picture stays")
+            assert(string.find(Buttons[5].hotGlyph.texture, "icon_hot.png", 1, true), "H picture stays")
+
+            -- The eye is a texture from the mod folder, one per view mode.
+            local eyeWas = Buttons[4].eye.texture
+            assert(string.find(eyeWas, "/textures/domain/eye_all.png", 1, true), "eye_all, got " .. tostring(eyeWas))
+            assert(Buttons[4].eye.hidden ~= true, "eye shown in the icon layout")
+            Buttons[4].OnClick()
+            assert(string.find(Buttons[4].eye.texture, "eye_none.png", 1, true), "closed eye for none")
+            Buttons[4].OnClick()
+            assert(string.find(Buttons[4].eye.texture, "eye_hover.png", 1, true), "arrow for cursor")
+            Buttons[4].OnClick()
+            assert(string.find(Buttons[4].eye.texture, "eye_own.png", 1, true), "crossed eye for own")
+            Buttons[4].OnClick()
+            assert(string.find(Buttons[4].eye.texture, "eye_own_hover.png", 1, true), "cursor over faded eye")
+            Buttons[4].OnClick()
+            assert(string.find(Buttons[4].eye.texture, "eye_all.png", 1, true), "back to open eye")
+
+            -- Folded icon row: the window is the row plus the chrome.
+            prototype.TogglePanelCollapsed()
+            local client = Windows[1].ClientGroup
+            assert(client.Width() == 8 + 204 + 8, "folded icon client width, got " .. tostring(client.Width()))
+            assert(Windows[1].minimumResize[1] == 230, "icon minimum width, got " .. tostring(Windows[1].minimumResize[1]))
+            prototype.TogglePanelCollapsed()
+
+            -- And back to text: 150 px buttons, labels in words.
+            Buttons[6].OnClick()
+            assert(Buttons[1].width == 150 and Buttons[1].height == 26, "text buttons are back")
+            assert(Buttons[1].label.text == "Create Domain", "text label, got " .. tostring(Buttons[1].label.text))
+            assert(string.find(Buttons[6].glyph.texture, "icon_lines.png", 1, true), "title switch stays in text layout")
+            assert(Buttons[2].label.color == "ffffffff", "colours are reset in text layout")
+            assert(Buttons[5].hotGlyph.hidden == true, "H picture is hidden in the text layout")
+        """)

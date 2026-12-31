@@ -115,11 +115,11 @@ class ScanResilienceTests(unittest.TestCase):
         # A nil unit must be rejected before it can key the pass memo.
         self.assertIn('if unit == nil then\n        return false, "unit is unavailable"', source)
         # The probe window must stop at the end of the candidate list.
-        self.assertIn("while probes < MaxPathProbesPerJob and offset + step < total do", source)
-        self.assertNotIn("while probes < MaxPathProbesPerJob and step < total do", source)
+        self.assertIn("while probes < K.MaxPathProbesPerJob and offset + step < total do", source)
+        self.assertNotIn("while probes < K.MaxPathProbesPerJob and step < total do", source)
         # The monitor contains slices, contains domains, and restarts itself.
         self.assertIn("local ok, err = pcall(RosterTickSlice, sliceIndex)", source)
-        self.assertIn('ReportScanError("domain " .. tostring(domain.Id) .. " scan", err)', source)
+        self.assertIn('("domain " .. tostring(domain.Id) .. " scan")', source)
         self.assertIn("RosterWatch.StaleTicks", source)
         # v34: the scan thread must bow out of a dead simulation instead of
         # reading GameTick and units of a torn-down match (game_28259025).

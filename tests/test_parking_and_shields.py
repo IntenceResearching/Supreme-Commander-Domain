@@ -118,6 +118,29 @@ class ParkingAndShieldTests(unittest.TestCase):
             assert(table.getn(buildCalls) == 0, "a moving engineer under a player order is not hired")
         """)
 
+    def test_a_non_numeric_entity_id_does_not_break_the_shield_ring(self):
+        """E-7/E-34: EntityId is a string. The ring offset used to call
+        math.mod on it directly, so an id that is not a decimal number raised
+        inside the roster tick and the worker never parked."""
+        lua = self.runtime()
+        lua.execute(BIG_RECT + r"""
+            local shield = makeStructure({ 45, 0, 45 }, { Shield = true, ShieldRatio = 1 })
+            shield.EntityId = "entity-a7f"
+            local damaged = makeStructure({ 42, 0, 42 }, { Hp = 40 })
+            local engineer = makeJobEngineer({ 14, 0, 14 })
+            ArmyBrains[1].Structures = { shield, damaged }
+            ArmyBrains[1].Engineers = { engineer }
+
+            RosterTick()
+            damaged.Health = 100
+            RosterTick()
+
+            assert(lastMovePosition ~= false, "the worker still walks to the shield ring")
+            local parking = GetParkingSnapshot().Domains["1"]
+            assert(parking.Shields == 1)
+            assert(table.getn(parking.Members) == 1, "the worker is parked")
+        """)
+
     def test_members_are_spread_over_all_shields(self):
         lua = self.runtime()
         lua.execute(BIG_RECT + r"""

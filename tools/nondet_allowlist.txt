@@ -1,0 +1,11 @@
+# Z12 allowlist (SCD) — каждое гашение с обоснованием (ТЗ §6 / [код] сверка).
+# Формат: <file>:<line-or-*>:<regex>; см. docstring tools/nondet_scan.py.
+
+# §6: key — уже строка PositionKey; tostring от строки идемпотентен.
+# (не дефект: ключ словаря из детерминированного ключа)
+lua/sim/domain_visual_prototype.lua:*:Approval\.ClearedPass\[tostring\(key\)\]
+lua/sim/domain_visual_prototype.lua:*:\(Approval\.ClearedPass or \{\}\)\[tostring\(key\)\]
+
+# §6: id — число домена; tostring от числа стабилен (Lua %.14g).
+# (не дефект: ключ словаря снапшота из числового id)
+lua/sim/domain_visual_prototype.lua:*:snapshot\.Domains\[tostring\(id\)\]

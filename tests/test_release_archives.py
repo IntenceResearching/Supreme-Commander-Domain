@@ -102,7 +102,8 @@ class ReleaseArchiveTests(unittest.TestCase):
                 self.assertTrue(name.startswith(folder + "/"), name)
                 inner = name[len(folder) + 1:]
                 self.assertTrue(
-                    inner == "mod_info.lua" or inner.startswith("hook/") or inner.startswith("lua/"),
+                    inner == "mod_info.lua" or inner.startswith("hook/") or inner.startswith("lua/")
+                    or inner.startswith("textures/"),
                     "{}: {} не файл мода".format(path.name, name),
                 )
                 self.assertFalse(inner.lower().endswith((".md", ".txt", ".pdf")), name)
