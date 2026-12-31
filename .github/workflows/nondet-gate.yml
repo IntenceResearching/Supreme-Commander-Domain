@@ -1,0 +1,23 @@
+name: Nondeterminism gate
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  nondet-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      # Zone Z12 (TZ section Z12): the step only invokes the scanner; all
+      # filtering logic lives in the scanner (sim paths + allowlist).
+      # hook/lua/sim/ does not exist in this tree; the scanner skips a
+      # missing default path with a note instead of failing.
+      - name: Desync pattern gate
+        run: python3 tools/nondet_scan.py lua/sim hook/lua/SimCallbacks.lua hook/lua/sim --allowlist tools/nondet_allowlist.txt --fail-on=all
