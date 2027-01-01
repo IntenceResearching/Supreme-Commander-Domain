@@ -122,9 +122,9 @@ class ScanResilienceTests(unittest.TestCase):
         self.assertIn('("domain " .. tostring(domain.Id) .. " scan")', source)
         self.assertIn("RosterWatch.StaleTicks", source)
         # v34: the scan thread must bow out of a dead simulation instead of
-        # reading GameTick and units of a torn-down match (game_28259025).
+        # reading the Sim clock and units of a torn-down match (game_28259025).
         self.assertIn("RosterWatch.StopForTeardown()", source)
-        self.assertIn('RosterWatch.ReadRawGlobal("GameTick")', source)
+        self.assertIn('RosterWatch.ReadRawGlobal("GetGameTick")', source)
 
     def test_the_monitor_bows_out_when_the_simulation_is_gone(self):
         """game_28259025 (v32): the match ended at 00:37:20, the engine dropped
@@ -139,18 +139,19 @@ class ScanResilienceTests(unittest.TestCase):
 
             -- The match is running: the tick reads fine and Create forks the
             -- scan thread with a live heartbeat.
-            GameTick = function() return 5000 end
+            MockTick = 5000
+            EngineClockUp()
             Create({ Active = true, Polygon = { { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 } } })
             assert(table.getn(threads) == 1, "Create must fork the roster monitor")
 
-            -- The match ends: the engine drops the global, and a plain read of
-            -- it raises under strict globals exactly like v32 did.
-            GameTick = nil
+            -- The match ends: the engine drops the Sim API with the simulation,
+            -- and a plain read of it raises under strict globals exactly like v32 did.
+            EngineClockDown()
             local strictReads = 0
             setmetatable(_G, { __index = function(_, key)
-                if key == "GameTick" then
+                if key == "GetGameTick" then
                     strictReads = strictReads + 1
-                    error('access to nonexistent global variable "GameTick"')
+                    error('access to nonexistent global variable "GetGameTick"')
                 end
             end })
 
@@ -189,17 +190,19 @@ class ScanResilienceTests(unittest.TestCase):
         the next user action instead of leaving the base unmaintained."""
         lua = self.runtime()
         lua.execute(r"""
-            GameTick = function() return 100 end
+            MockTick = 100
+            EngineClockUp()
             Create({ Active = true, Polygon = { { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 } } })
             assert(table.getn(threads) == 1, "Create must fork the roster monitor")
 
-            GameTick = nil
+            EngineClockDown()
             WaitTicks = function() end
             Create({ Polygon = { { 40, 0, 40 }, { 50, 0, 40 }, { 50, 0, 50 }, { 40, 0, 50 } } })
             assert(table.getn(threads) == 1, "a dead simulation is not restarted")
 
             -- The simulation is back (the stop was a false alarm).
-            GameTick = function() return 700 end
+            MockTick = 700
+            EngineClockUp()
             Create({ Polygon = { { 90, 0, 90 }, { 99, 0, 90 }, { 99, 0, 99 }, { 90, 0, 99 } } })
             assert(table.getn(threads) == 2, "a readable tick forks the monitor again")
         """)

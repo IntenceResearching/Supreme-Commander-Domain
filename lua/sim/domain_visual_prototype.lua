@@ -602,6 +602,244 @@ local function PublishStaff(domain)
     })
 end
 
+-- [DESYNC-TRACE] Почему это существует.
+--
+-- Проверено по логам обеих игр 28353500 и 28353558: сим-решения мода у обоих
+-- клиентов совпадают строка в строку вплоть до beat, на котором движок нашёл
+-- расхождение контрольных сумм (`Checksum for beat 6350 mismatched`). Значит
+-- расхождение создаёт то, что мод делает в сим-слое БЕЗ строки в логе: выдача
+-- приказа, снятие приказа, восстановление очереди завода, вызов моста PSG.
+-- Такую разницу нельзя установить по логу постфактум - её надо писать.
+--
+-- Поэтому каждое изменение сим-состояния, которое мод делает через движок,
+-- сопровождается одной строкой с ТИКОМ движка, а раз в проход (5 с) пишется
+-- сводка: сколько событий за проход, их хеш и хеш состояния, которое мод видит
+-- (позиции, hp, прогресс, очереди). Два клиента одной игры пишут эти строки
+-- одинаково, пока одинаково симулируют; первая разошедшаяся строка `trace-pass`
+-- даёт точный проход и разошедшийся хеш, а соседние строки `order`/`clear`/
+-- `queue`/`psg` - конкретное действие и конкретный юнит.
+--
+-- Стоимость: одна строка на приказ (приказов единицы за проход) и одна строка
+-- на проход. Геймплей не меняется: трасса только читает состояние и пишет лог.
+--
+-- Локальные переменные: Lua 5.0 держит 200 на чанк, файл уже близок к пределу,
+-- поэтому всё состояние трассы живёт полями таблицы Trace (один local).
+-- Счётчик прохода передаётся в Trace.Pass явно (JobsTickCounter объявлен ниже),
+-- а источник тика выбирается один раз в Trace.ResolveTick.
+local Trace = {
+    Pass = 0,
+    Events = 0,        -- events in the current pass
+    Hash = 5381,       -- rolling hash of the current pass
+    Lines = 0,         -- order/clear lines written in the whole match
+    LineCap = 4000,    -- hard cap: a game log never grows because of this
+    Capped = false,
+    Passes = 0,        -- passes summarised
+    Hashed = 0,        -- events hashed in the whole match
+    StateHash = 5381,  -- rolling hash of the state seen during the current pass
+    StateCount = 0,    -- pieces hashed into StateHash
+}
+
+-- [DESYNC-TRACE] источник тика. В сим-слое `GameTick` НЕ существует: это
+-- UI-глобал (FAF engine/Sim.lua: «GetGameTick() — Sim only: the UI uses
+-- GameTick»). Игра 28353737 это подтвердила: и проба, и трасса получали
+-- `access to nonexistent global variable "GameTick"` и писали tick=-1.
+-- Поэтому читаем GetGameTick(), а если его нет — GetGameTimeSeconds()*10 (тот же
+-- сим-таймер, тоже одинаковый у клиентов), и только потом -1.
+Trace.TickSource = false   -- false = не выбран, "tick" / "seconds" / "none"
+
+function Trace.ResolveTick()
+    if Trace.TickSource ~= false then
+        return Trace.TickSource
+    end
+
+    Trace.TickSource = "none"
+
+    local envOk, env = pcall(getfenv)
+    local reader = false
+    if envOk and type(env) == "table" then
+        local ok, value = pcall(rawget, env, "GetGameTick")
+        if ok then
+            reader = value
+        end
+    end
+    if IsEngineFunction(reader) then
+        Trace.TickSource = "tick"
+    else
+        local ok, value = pcall(function()
+            return GetGameTick
+        end)
+        if ok and IsEngineFunction(value) then
+            Trace.TickSource = "tick"
+        end
+    end
+
+    if Trace.TickSource == "none" then
+        local seconds = false
+        if envOk and type(env) == "table" then
+            local ok, value = pcall(rawget, env, "GetGameTimeSeconds")
+            if ok then
+                seconds = value
+            end
+        end
+        if not IsEngineFunction(seconds) then
+            local ok, value = pcall(function()
+                return GetGameTimeSeconds
+            end)
+            if ok then
+                seconds = value
+            end
+        end
+        if IsEngineFunction(seconds) then
+            Trace.TickSource = "seconds"
+        end
+    end
+
+    -- One line per match: which clock the two logs are compared on.
+    Trace.Banner("clock", Trace.TickSource)
+
+    return Trace.TickSource
+end
+
+--- A one-off trace line that keeps the uniform field shape
+--- (`pass= tick= kind u= t= n=`), so every consumer of the log sees one format.
+--- Not counted against Trace.LineCap: these lines are rare and always matter.
+function Trace.Banner(kind, note)
+    pcall(LOG, string.format(
+        "[DESYNC-TRACE] pass=%d tick=%d %s u=- t=- n=%s",
+        Trace.Pass,
+        Trace.Tick(),
+        tostring(kind),
+        Trace.Text(note)
+    ))
+    return true
+end
+
+--- The engine tick of an event, or -1 when the match has no readable clock.
+--- `seconds*10` keeps every event on the same 0.1 s grid as a real tick, so a
+--- comparison between clients is unaffected by which source was available.
+function Trace.Tick()
+    local source = Trace.ResolveTick()
+    if source == "tick" then
+        local ok, tick = pcall(function()
+            return GetGameTick()
+        end)
+        if ok and type(tick) == "number" then
+            return tick
+        end
+        return -1
+    end
+    if source == "seconds" then
+        local ok, seconds = pcall(function()
+            return GetGameTimeSeconds()
+        end)
+        if ok and type(seconds) == "number" then
+            return math.floor(seconds * 10 + 0.5)
+        end
+    end
+
+    return -1
+end
+
+function Trace.Text(value)
+    if type(value) == "number" then
+        return string.format("%.1f", value)
+    end
+    if type(value) == "string" then
+        return value
+    end
+    if type(value) == "boolean" then
+        return value and "1" or "0"
+    end
+
+    return "-"
+end
+
+--- Shared reader so that reading an id never allocates a closure per call
+--- (tests/test_memory_pressure.py counts distinct pcall functions per pass).
+function Trace.ReadId(unit)
+    return unit.EntityId
+end
+
+function Trace.UnitId(unit)
+    if unit == nil or unit == false then
+        return "-"
+    end
+
+    local ok, id = pcall(Trace.ReadId, unit)
+    if ok and id ~= nil then
+        return tostring(id)
+    end
+
+    return "?"
+end
+
+function Trace.HashText(value, text)
+    local index = 1
+    while index <= string.len(text) do
+        value = math.mod(value * 33 + string.byte(text, index), 2147483647)
+        index = index + 1
+    end
+
+    return value
+end
+
+function Trace.Mix(text)
+    local ok, hash = pcall(Trace.HashText, Trace.Hash, text)
+    if ok and type(hash) == "number" then
+        Trace.Hash = hash
+    end
+    Trace.Events = Trace.Events + 1
+    Trace.Hashed = Trace.Hashed + 1
+end
+
+--- One event of the mod's own Sim trace: what was done, to whom, with which
+--- target. `kind` is a stable word (move / order / clear / queue / restore /
+--- assist / upgrade / veto / psg), `target` is a unit, a position or false, and
+--- `note` is deterministic free text. Never raises and never allocates a closure:
+--- it runs inside the scan pass.
+function Trace.Note(kind, unit, target, note)
+    local targetText = "-"
+    if type(target) == "table" then
+        if type(target[1]) == "number" then
+            targetText = Trace.Text(target[1]) .. ":" .. Trace.Text(target[3])
+        else
+            targetText = "u" .. Trace.UnitId(target)
+        end
+    end
+
+    local text = string.format(
+        "[DESYNC-TRACE] pass=%d tick=%d %s u=%s t=%s n=%s",
+        Trace.Pass,
+        Trace.Tick(),
+        tostring(kind),
+        Trace.UnitId(unit),
+        targetText,
+        Trace.Text(note)
+    )
+    Trace.Mix(text)
+
+    if Trace.Lines < Trace.LineCap then
+        Trace.Lines = Trace.Lines + 1
+        pcall(LOG, text)
+    elseif not Trace.Capped then
+        Trace.Capped = true
+        pcall(LOG, string.format(
+            "[DESYNC-TRACE] pass=%d tick=%d trace-capped u=- t=- n=%d lines; per-pass hashes continue",
+            Trace.Pass,
+            Trace.Tick(),
+            Trace.Lines
+        ))
+    end
+
+    return true
+end
+
+function Trace.StartPass(pass)
+    Trace.Pass = pass or 0
+    Trace.Events = 0
+    Trace.Hash = 5381
+end
+
 local function IsMoveCommand(command)
     return type(command) == "table"
         and command.commandType == K.MoveCommandType
@@ -695,6 +933,7 @@ function Moves.Cancel(domainId, unit)
             local ok, errorMessage = pcall(IssueClearCommands, { unit })
             Moves.ByUnit[unit] = nil
             if ok then
+                Trace.Note("clear", unit, record.Position, "domain-move")
                 return true
             end
 
@@ -756,7 +995,7 @@ local RosterWatch = {
     Misses = 0,             -- slices in a row without a readable tick
     MissLimit = 6,          -- about three seconds of a dead simulation
     Teardown = false,       -- the scan thread bowed out for good
-    TickFallbackOff = false,-- a plain read of GameTick already proved unavailable
+    TickFallbackOff = false,-- the Sim tick global already refused a plain read
     -- v67: FA's 32-bit Lua heap tops out near 1.5 GB. When the engine reports
     -- "out of memory" the mod must stop allocating pass memos and scan threads
     -- immediately; retrying every 5 s only adds failed allocations on top of
@@ -840,28 +1079,40 @@ RosterWatch.ReadRawGlobal = function(name)
     return nil
 end
 
+--- v75: в сим-слое тик читается ТОЛЬКО через GetGameTick(). FAF
+--- engine/Sim.lua: «Returns the current game tick, which stops while the game is
+--- paused. Sim only: the UI uses GameTick». Глобал `GameTick` в сим-слое не
+--- существует никогда, поэтому прежний сторож (v19/v34) был слеп во всех играх:
+--- ReadRawGlobal("GameTick") всегда nil, единственное обычное чтение всегда давало
+--- raise, после чего TickFallbackOff выключал фолбэк навсегда. Следствия, видные
+--- в логе игры 28353737: LastTick оставался 0, значит Misses не считался (детектор
+--- конца матча не работал), а сторож «поток сканирования умер» сравнивал
+--- tick - LastTick только когда tick есть, то есть никогда.
 RosterWatch.ReadTick = function()
-    -- Strict-globals safe read: the watchdog must never raise on its own.
-    local readTick = RosterWatch.ReadRawGlobal("GameTick")
-    if readTick == nil and not RosterWatch.TickFallbackOff then
-        -- The engine may expose it through the globals metatable instead of a
-        -- plain key. That read raises once the match is gone, so one failure is
-        -- enough to switch the fallback off for good.
-        local readOk, fallback = pcall(function()
-            return GameTick
+    -- Читается каждый слайс, а не кэшируется: движок снимает сим-API вместе с
+    -- симуляцией, и именно это - признак конца матча (v34). Кэш сделал бы
+    -- детектор слепым, как это и случилось с глобалом `GameTick`.
+    local reader = RosterWatch.ReadRawGlobal("GetGameTick")
+    if not IsEngineFunction(reader) then
+        if RosterWatch.TickFallbackOff then
+            return false
+        end
+
+        -- Глобал может быть за метатаблицей строгих глобалов: тогда обычное
+        -- чтение работает, но отсутствующий глобал даёт raise. Один raise на
+        -- матч - предел (game_28259025: 111 записей в логе).
+        local ok, value = pcall(function()
+            return GetGameTick
         end)
-        if readOk then
-            readTick = fallback
+        if ok and IsEngineFunction(value) then
+            reader = value
         else
             RosterWatch.TickFallbackOff = true
+            return false
         end
     end
 
-    if not IsEngineFunction(readTick) then
-        return false
-    end
-
-    local ok, tick = pcall(readTick)
+    local ok, tick = pcall(reader)
     if ok and type(tick) == "number" and tick >= 0 then
         return tick
     end
@@ -1598,6 +1849,7 @@ local function TryIssueDomainMove(domain, unit, target, pathVerified)
             Position = { issuedMove.x, target[2], issuedMove.z },
         }
         MemoForgetFreeState(unit)
+        Trace.Note("move", unit, Moves.ByUnit[unit].Position, domain.Id)
         return true
     end
 
@@ -3811,6 +4063,7 @@ function Approval.Record(unit, reason)
         end
     end
 
+    local fresh = Approval.Entries[key] == nil
     Approval.Entries[key] = {
         Tick = JobsTickCounter,
         Reason = reason,
@@ -3819,6 +4072,12 @@ function Approval.Record(unit, reason)
     -- The same intent is recorded per cell: that is the record a pending
     -- rebuild entry is matched against, and it survives the unit object.
     Approval.RecordPosition(Approval.PositionOf(unit), reason, key)
+    -- [DESYNC-TRACE] a veto changes what the mod rebuilds later without any
+    -- order being issued now. A reclaim refreshes its own record every pass, so
+    -- only the pass that created the veto is traced.
+    if fresh then
+        Trace.Note("veto", unit, Approval.PositionOf(unit), reason)
+    end
     return true
 end
 
@@ -4250,6 +4509,10 @@ function Approval.BridgeNotify(event, domain, position, unit)
         Approval.BridgeProblem("Notify failed: " .. tostring(failure))
         return
     end
+    -- [DESYNC-TRACE] the only call from this mod's Sim code into another mod's
+    -- Sim code (PSG's PFGFactoryBridge.Notify): whatever PSG does with it is
+    -- shared state, so the call itself has to be comparable in both logs.
+    Trace.Note("psg", unit, position, tostring(event))
     Approval.BridgeLogs = (Approval.BridgeLogs or 0) + 1
     if Approval.BridgeLogs <= 40 then
         LOG(string.format("Supreme Commander Domain PSG: event=%s army %d domain %d at (%.1f, %.1f)",
@@ -4392,6 +4655,41 @@ function Approval.EvictOldestQueue()
     end
 end
 
+--- Compact, comparable text of the production a rebuilt factory will be told to
+--- build. Two clients that captured the same queue produce the same text, so a
+--- diverging `queue`/`queue-take` line in two logs is a real difference and not
+--- a formatting artefact.
+function Approval.QueuePlanText(entry)
+    local parts = {}
+    local built = entry.BeingBuilt
+    if built and built.BlueprintId then
+        table.insert(parts, built.BlueprintId .. "x1")
+    end
+
+    local orders = entry.Orders or {}
+    local total = table.getn(orders)
+    local shown = 0
+    for index = 1, total do
+        if shown >= 4 then
+            break
+        end
+        local order = orders[index]
+        if type(order.BlueprintId) == "string" then
+            shown = shown + 1
+            table.insert(parts, order.BlueprintId .. "x" .. string.format("%d", order.Count or 1))
+        end
+    end
+    if total > shown then
+        table.insert(parts, "+" .. string.format("%d", total - shown))
+    end
+
+    if table.getn(parts) == 0 then
+        return "-"
+    end
+
+    return table.concat(parts, "+")
+end
+
 function Approval.CaptureQueue(domain, unit, rec)
     if rec.IsFactory ~= true then
         return
@@ -4441,9 +4739,18 @@ function Approval.CaptureQueue(domain, unit, rec)
     end
 
     if had then
-        Approval.QueueEntries[key].Orders = orders
-        Approval.QueueEntries[key].BeingBuilt = inProgress
-        Approval.QueueEntries[key].Tick = JobsTickCounter
+        local entry = Approval.QueueEntries[key]
+        local before = entry.Plan
+        entry.Orders = orders
+        entry.BeingBuilt = inProgress
+        entry.Tick = JobsTickCounter
+        entry.Plan = Approval.QueuePlanText(entry)
+        -- [DESYNC-TRACE] the queue of this factory changed: the same line must
+        -- appear in every client's log, otherwise the clients remember different
+        -- production before the structure is even lost.
+        if entry.Plan ~= before then
+            Trace.Note("queue-take", unit, rec.Pos, entry.Plan)
+        end
         return
     end
 
@@ -4451,15 +4758,19 @@ function Approval.CaptureQueue(domain, unit, rec)
         Approval.EvictOldestQueue()
     end
 
-    Approval.QueueEntries[key] = {
+    local entry = {
         Orders = orders,
         BeingBuilt = inProgress,
         BlueprintId = rec.Bp,
         DomainId = domain.Id,
         Tick = JobsTickCounter,
     }
+    entry.Plan = Approval.QueuePlanText(entry)
+    Approval.QueueEntries[key] = entry
     Approval.QueueCount = Approval.QueueCount + 1
     JobsMetrics.FactoryQueuesCaptured = JobsMetrics.FactoryQueuesCaptured + 1
+    -- [DESYNC-TRACE] first capture of this cell's production.
+    Trace.Note("queue-take", unit, rec.Pos, entry.Plan)
 end
 
 function Approval.ForgetQueue(position)
@@ -4485,25 +4796,40 @@ function Approval.RestoreQueue(domain, job, target)
     Approval.QueueEntries[key] = nil
     Approval.QueueCount = Approval.QueueCount - 1
 
+    local plan = entry.Plan or Approval.QueuePlanText(entry)
     local readOk, blueprint = pcall(function()
         return target:GetBlueprint()
     end)
     if not readOk or not BlueprintIsFactory(blueprint) then
+        -- [DESYNC-TRACE] a skip is a decision too, and one of the two logs will
+        -- not contain the matching `queue` line if the clients disagree here.
+        Trace.Note("queue-skip", target, job.Pos, "not-factory " .. plan)
         return false
     end
 
-    local _, psgQueue = Approval.BridgeOwns(domain.Owner, job.Pos)
+    -- The bridge answer is another mod's Sim code, so it is written down before
+    -- it decides anything: with the same input the two clients must get the same
+    -- answer, and the log now shows what each of them asked and got.
+    local inGroup, psgQueue = Approval.BridgeOwns(domain.Owner, job.Pos)
     if psgQueue then
+        Trace.Note("queue-skip", target, job.Pos, "psg-owns " .. plan)
         LOG(string.format(
             "Supreme Commander Domain PSG: queue left to PSG (army %d domain %d at (%.1f, %.1f))",
             domain.Owner, domain.Id, job.Pos[1], job.Pos[3]))
         return false
     end
 
+    Trace.Note("queue-decide", target, job.Pos, string.format(
+        "psg=%s/%s %s",
+        inGroup and "group" or "-",
+        psgQueue and "queue" or "-",
+        plan))
+
     local issueOk, issue = pcall(function()
         return IssueBuildFactory
     end)
     if not issueOk or not IsEngineFunction(issue) then
+        Trace.Note("queue-skip", target, job.Pos, "no-issue-api " .. plan)
         return false
     end
 
@@ -4526,6 +4852,10 @@ function Approval.RestoreQueue(domain, job, target)
         end
     end
 
+    -- [DESYNC-TRACE] production orders re-issued into a rebuilt factory: the
+    -- normal log stops after five, the trace stops after its own cap. The count
+    -- alone cannot be compared - the blueprint sequence can, so it is in the line.
+    Trace.Note("queue", target, job.Pos, string.format("%d/%s", restored, plan))
     JobsMetrics.FactoryQueuesRestored = JobsMetrics.FactoryQueuesRestored + 1
     JobsMetrics.FactoryOrdersRestored = JobsMetrics.FactoryOrdersRestored + restored
     if Approval.Logs < Approval.LogLimit then
@@ -4820,6 +5150,7 @@ function Approval.RestoreOrders(domain, job, target)
     end
 
     if restored > 0 then
+        Trace.Note("restore", target, job.Pos, restored)
         JobsMetrics.StandingOrdersRestored = (JobsMetrics.StandingOrdersRestored or 0) + restored
         if Approval.OrderLogs < Approval.OrderLogLimit then
             Approval.OrderLogs = Approval.OrderLogs + 1
@@ -4959,6 +5290,7 @@ function Approval.RestoreAssists(domain, job, target)
     end
 
     if restored > 0 then
+        Trace.Note("assist", target, job.Pos, restored)
         JobsMetrics.GuardAssistsRestored = (JobsMetrics.GuardAssistsRestored or 0) + restored
         if Approval.AssistLogs < Approval.AssistLogLimit then
             Approval.AssistLogs = Approval.AssistLogs + 1
@@ -5514,6 +5846,14 @@ local function IssueJobOrder(domain, job, unit, resolvedBpId)
         end
     end
     MemoForgetFreeState(unit)
+    -- [DESYNC-TRACE] the sim mutation itself: which unit, which target, which
+    -- blueprint. Two clients that order different things differ here.
+    Trace.Note(
+        "order",
+        unit,
+        job.Target or job.Pos,
+        tostring(job.Key) .. "/" .. tostring(buildBpId or job.Kind or "?")
+    )
     JobsMetrics.Assigned = JobsMetrics.Assigned + 1
     JobsMetrics.OrdersIssued = JobsMetrics.OrdersIssued + 1
     JobsDirty = true
@@ -5928,7 +6268,9 @@ local function ClearOwnedToken(unit, workerRec)
             and type(queue[1]) == "table"
             and queue[1].commandType ~= K.MoveCommandType
         then
-            pcall(IssueClearCommands, { unit })
+            if pcall(IssueClearCommands, { unit }) then
+                Trace.Note("clear", unit, false, "job-order")
+            end
         end
         return
     end
@@ -5946,7 +6288,9 @@ local function ClearOwnedToken(unit, workerRec)
     end
 
     if queueCount == 1 then
-        pcall(IssueClearCommands, { unit })
+        if pcall(IssueClearCommands, { unit }) then
+            Trace.Note("clear", unit, false, "job-order")
+        end
     else
         -- Never wipe foreign orders (same safety rule as Moves.Cancel).
         WARN(string.format(
@@ -6923,6 +7267,7 @@ function Cascade.OrderUpgrade(domain, job, stepBp, structure, fromBp)
     -- ignored - and a mex that was asked to skip a tier looked exactly like a
     -- building nobody had ordered anything for.
     job.TierAwaitingBp = target
+    Trace.Note("upgrade", structure, job.Pos, target)
     job.TierAwaitingFrom = fromBp or job.TierStepFrom
     job.TierAwaitingTick = JobsTickCounter
 
@@ -7086,9 +7431,27 @@ function Cascade.TryPreemptTier(domain, job)
                         local score = (exact and 1000 or 0) + tier * 100
                         local pos = ReadUnitPosition(unit)
                         local dist = pos and DistanceSquared2D(pos, job.Pos) or K.MaximumFiniteInput
-                        if bestScore == false or score > bestScore
-                            or (score == bestScore and dist < bestDist)
-                        then
+                        -- [DESYNC-FIX Z5] При равном счёте И равном расстоянии
+                        -- выбор раньше оставался за порядком
+                        -- brain:GetListOfUnits(), а он не является контрактом
+                        -- между клиентами (см. desync-probe). Тай-брейк по
+                        -- EntityId и позиции, как в компараторах Z1.
+                        local better = false
+                        if bestScore == false or score > bestScore then
+                            better = true
+                        elseif score == bestScore then
+                            if dist < bestDist then
+                                better = true
+                            elseif dist == bestDist and best ~= false then
+                                better = CompareEntityOrder(
+                                    unit.EntityId,
+                                    pos,
+                                    best.EntityId,
+                                    ReadUnitPosition(best)
+                                ) < 0
+                            end
+                        end
+                        if better then
                             best, bestResolved, bestScore, bestDist = unit, resolvedOrReason, score, dist
                         end
                     end
@@ -9002,6 +9365,91 @@ local function ProcessDomainJobsCycle(domain)
     Park.Tick(domain)
 end
 
+-- [DESYNC-TRACE] сводка прохода. Определена ниже ReadUnitPosition и
+-- Moves.ReadQueue, чтобы читать позиции общим ридером: pcall-замыкание на юнита
+-- аллоцировало бы функцию на каждую постройку каждый проход
+-- (tests/test_memory_pressure.py это запрещает). Компараторы - поля таблицы по
+-- той же причине.
+function Trace.CompareUnit(a, b)
+    return (a.EntityId or "") < (b.EntityId or "")
+end
+
+function Trace.MixState(piece)
+    local index = 1
+    while index <= string.len(piece) do
+        Trace.StateHash = math.mod(
+            Trace.StateHash * 33 + string.byte(piece, index),
+            2147483647
+        )
+        index = index + 1
+    end
+    Trace.StateCount = Trace.StateCount + 1
+end
+
+--- Хеш действий мода за проход (Events/Hash) плюс хеш состояния, которое мод
+--- видит. Если `sh` разошёлся, а `h` ещё нет — расхождение пришло ИЗВНЕ
+--- приказов мода; если первым разошёлся `h` — мод сам заказал разное.
+function Trace.EndPass(domains)
+    Trace.StateHash = 5381
+    Trace.StateCount = 0
+
+    local list = domains or {}
+    for index = 1, table.getn(list) do
+        local domain = list[index]
+        local members = domain.Members or {}
+        local structures = domain.Structures or {}
+        Trace.MixState(string.format("d=%d", domain.Id or 0))
+
+        local units = {}
+        for unit in pairs(members) do
+            table.insert(units, unit)
+        end
+        table.sort(units, Trace.CompareUnit)
+        for unitIndex = 1, table.getn(units) do
+            local unit = units[unitIndex]
+            local pos = ReadUnitPosition(unit)
+            local queue = Moves.ReadQueue(unit)
+            Trace.MixState(string.format(
+                "u%s@%s/%s q%d",
+                Trace.UnitId(unit),
+                pos and Trace.Text(pos[1]) or "-",
+                pos and Trace.Text(pos[3]) or "-",
+                queue and table.getn(queue) or -1
+            ))
+        end
+
+        local cells = {}
+        for unit in pairs(structures) do
+            table.insert(cells, unit)
+        end
+        table.sort(cells, Trace.CompareUnit)
+        for cellIndex = 1, table.getn(cells) do
+            local unit = cells[cellIndex]
+            local rec = structures[unit] or {}
+            Trace.MixState(string.format(
+                "s%s hp%s p%s b%s",
+                Trace.UnitId(unit),
+                Trace.Text(rec.Hp),
+                Trace.Text(rec.Progress),
+                Trace.Text(rec.BeingBuilt)
+            ))
+        end
+    end
+
+    Trace.Passes = Trace.Passes + 1
+    LOG(string.format(
+        "[DESYNC-TRACE] trace-pass pass=%d tick=%d events=%d h=%d state=%d sh=%d",
+        Trace.Pass,
+        Trace.Tick(),
+        Trace.Events,
+        Trace.Hash,
+        Trace.StateCount,
+        Trace.StateHash
+    ))
+
+    return true
+end
+
 -- Domains are ordered by owner then id so that one army's domains stay
 -- contiguous: its structure list is enumerated and snapshotted once per pass
 -- no matter how the domains are spread over the slices.
@@ -9049,6 +9497,7 @@ end
 -- The per-pass plan shared by every slice of one scan pass.
 local function BeginRosterCycle()
     JobsTickCounter = JobsTickCounter + 1
+    Trace.StartPass(JobsTickCounter)
     Approval.Bridge()
     Approval.Prune()
     Approval.PrunePositions()
@@ -9117,6 +9566,8 @@ function RosterTickSlice(sliceIndex)
         JobsMetrics.Scans = JobsMetrics.Scans + 1
         ProcessPendingHomeMoves()
         FlushJobsPublish()
+        -- [DESYNC-TRACE] one comparable digest per pass (5 s) on both clients.
+        Trace.EndPass(RosterCycle.Domains)
         RosterCycle = false
     end
 
@@ -9129,12 +9580,14 @@ function JobsTick()
     -- by one-shot callers such as Create).
     local opened = MemoOpen()
     JobsTickCounter = JobsTickCounter + 1
+    Trace.StartPass(JobsTickCounter)
     Approval.Bridge()
     Approval.Prune()
     Approval.PrunePositions()
     Approval.PruneCancelled()
+    local domains = {}
     if next(Domains) ~= nil then
-        local domains = CollectDomainList()
+        domains = CollectDomainList()
         for index = 1, table.getn(domains) do
             ProcessDomainJobsCycle(domains[index])
         end
@@ -9142,6 +9595,7 @@ function JobsTick()
         ProcessPendingHomeMoves()
     end
     FlushJobsPublish()
+    Trace.EndPass(domains)
     MemoClose(opened)
 end
 
@@ -9173,7 +9627,20 @@ function FindJobAnchorAt(domain, position)
                 end)
                 if builtRead and beingBuilt then
                     local dist = DistanceSquared2D(pos, position)
-                    if dist <= bestDist then
+                    -- [DESYNC-FIX Z5] `<=` отдавал выбор последнему в порядке
+                    -- GetListOfUnits: две закладки на одном расстоянии от клика
+                    -- выбирались по-разному на разных клиентах. Полный порядок:
+                    -- ближе, затем EntityId.
+                    local better = dist < bestDist
+                    if not better and dist == bestDist and best ~= false then
+                        better = CompareEntityOrder(
+                            unit.EntityId,
+                            pos,
+                            best.EntityId,
+                            ReadUnitPosition(best)
+                        ) < 0
+                    end
+                    if better then
                         best = unit
                         bestDist = dist
                     end
@@ -9411,4 +9878,28 @@ function GetMemoryFootprint()
         TrackedMoves = trackedMoves,
         Journal = journal,
     }
+end
+
+--- v74: read-only view of the [DESYNC-TRACE] counters, and one traced event from
+--- outside the scan. Used by the trace tests and by a manual reproduction: the
+--- numbers of a pass are what a log comparison compares.
+function GetTraceState()
+    return {
+        Tick = Trace.Tick(),
+        TickSource = Trace.TickSource,
+        Pass = Trace.Pass,
+        Events = Trace.Events,
+        Hash = Trace.Hash,
+        Lines = Trace.Lines,
+        LineCap = Trace.LineCap,
+        Passes = Trace.Passes,
+        Hashed = Trace.Hashed,
+        Capped = Trace.Capped,
+        StateHash = Trace.StateHash,
+        StateCount = Trace.StateCount,
+    }
+end
+
+function TraceNote(kind, unit, target, note)
+    return Trace.Note(kind, unit, target, note)
 end

@@ -43,11 +43,17 @@ REAL = r"""
     IssueBuildFactory = function() queued = queued + 1 end
     IssueGuard = function(units) if units[1].Restored then guards = guards + 1 end end
     IssueFactoryRallyPoint = function() rallies = rallies + 1 end
+    restoredBlueprint = nil
+    factorySerial = 0
     local function factory()
+        factorySerial = factorySerial + 1
         local unit = real(makeStructure({ 15, 0, 15 }, { Bp = "uab0102" }), "uab0102")
         unit.Queue = {}
         function unit:GetCommandQueue() return self.Queue end
         function unit:GetRallyPoint() return { 20, 0, 20 } end
+        if restoredBlueprint ~= nil and factorySerial > 1 then
+            function unit:GetBlueprint() return restoredBlueprint end
+        end
         return unit
     end
     Cycle = function()

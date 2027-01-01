@@ -32,11 +32,15 @@ class ContainedRosterFailureTests(unittest.TestCase):
     def test_slice_three_failure_is_logged_once_with_tick_and_not_retried(self):
         lua = self.runtime()
         lua.execute(r"""
+            -- The Sim clock is set BEFORE Create: the monitor's first slice
+            -- records a heartbeat, and a clock that jumps afterwards is exactly
+            -- what the watchdog reports (game 28353737 could not report it at all).
+            MockTick = 4242
+            EngineClockUp()
             Create({ Active = true, Polygon = {
                 { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 }, { 10, 0, 30 },
             } })
             ArmyBrains[1].Engineers = { makeJobEngineer({ 20, 0, 20 }) }
-            GameTick = function() return 4242 end
             local calls = {}
             local realSlice = RosterTickSlice
             RosterTickSlice = function(index)
