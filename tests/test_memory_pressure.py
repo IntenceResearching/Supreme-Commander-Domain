@@ -26,7 +26,7 @@ UI_PATH = ROOT / "lua/ui/game/domain_visual_prototype.lua"
 
 DOMAIN = r"""
 sourceArmy = 1
-GameTick = function() return 1000 end
+MockTick = 1000
 Create({ Active = true, Polygon = { { 10, 0, 10 }, { 90, 0, 10 }, { 90, 0, 90 }, { 10, 0, 90 } } })
 """
 
@@ -137,7 +137,7 @@ Create({ Active = true, Polygon = { { 10, 0, 10 }, { 30, 0, 10 }, { 30, 0, 30 },
 assert(table.getn(threads) == 1, "no new monitor thread during the OOM cooldown")
 
 -- Once the cooldown has elapsed, a user action re-arms the monitor.
-GameTick = function() return 1600 end
+MockTick = 1600
 Create({ Active = true, Polygon = { { 40, 0, 40 }, { 60, 0, 40 }, { 60, 0, 60 }, { 40, 0, 60 } } })
 assert(table.getn(threads) == 2, "the monitor must resume after the cooldown")
 assert(GetMemoryFootprint().OomPaused == false, "the OOM pause is cleared")

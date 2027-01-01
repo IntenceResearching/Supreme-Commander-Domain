@@ -2,6 +2,42 @@
 
 Новые записи добавляются сверху. Тексты ниже перенесены из прежнего README без правки по смыслу, поэтому статусы и числа тестов в них относятся к своему времени.
 
+## v75: тик из сим-API, трасса решения по очереди завода
+
+- **Причина `tick=-1` в первой игре с трассой (`28353737`, v74)**: в сим-слое
+  нет глобала `GameTick` — это UI-глобал (`FAForever/fa`, `engine/Sim.lua:658`:
+  «GetGameTick() … Sim only: the UI uses GameTick»). Из-за этого
+  `LOG(string.format(..., tick=%d, ...))` падал с `access to nonexistent global
+  variable "GameTick"` и ни одна из 1742 строк не писалась с тиком.
+  `Trace.Tick()` теперь читает `GetGameTick()`, иначе
+  `math.floor(GetGameTimeSeconds()*10+0.5)` (`engine/Core.lua:249`), иначе `-1`;
+  раз за матч печатается `clock u=- t=- n=tick|seconds|none`.
+- **Тот же дефект у сторожа `RosterWatch` (с v19/v34)**: `ReadRawGlobal("GameTick")`
+  всегда давал `nil`, `LastTick` застревал на 0, поэтому детектор «сим-мир исчез»
+  и watchdog «поток умер» не срабатывали. `RosterWatch.ReadTick` читает
+  `GetGameTick()` каждый слайс, без кэша ридера (кэш скрывает teardown).
+- **Трасса механики очереди завода**: `queue-take` (что запомнено при захвате
+  очереди: `BeingBuilt` + `Orders` компактным планом), `queue-decide` (ответ
+  `PSGFactoryBridge.Owns` и план до восстановления), `queue-skip` (причина отказа:
+  `not-factory`, `psg-owns`, `no-issue-api`), `queue` (`<выдано>/<план>`).
+  План детерминирован и одинаков на обоих клиентах при одинаковом вводе, поэтому
+  расхождение в этой строке — реальное расхождение приказов, а не форматирование.
+- **Desync Probe v5** (`FingerprintVersion = 5`, `uid = desync_probe_5`): тот же
+  переход с `GameTick` на `GetGameTick()`; отпечатки снова несут тик и могут быть
+  сопоставлены по времени с `[DESYNC-TRACE]`.
+- **Разбор**: [`docs/desync/DETERMINATION.md`](docs/desync/DETERMINATION.md) §4.1
+  и §5; игра `28353737` (1742 строки трассы, 656 детальных событий, без
+  `E6:`/`queue left to PSG`, без десинка) не задействовала восстановление очереди.
+- **Тесты**: `tests/test_sim_clock.py` (7) и `tests/test_queue_trace.py` (6);
+  всего 340, `OK`. `tools/nondet_scan.py` — 4 известных `KEY-TOSTRING`, новых нет.
+- **Релиз**: `version = 75`, `uid = supreme_commander_domain_75`, архив
+  `releases/Supreme-Commander-Domain-E4-v75.zip` (25 файлов, SHA-256
+  `62b4d211…a565a8682`), `Desync-Probe-v5.zip` (6446 B, SHA-256
+  `a0ad8a62…98aa263f`), архивы v72 и `Desync-Probe-v2` выведены из дерева по
+  правилу трёх последних.
+- **Не проверено в игре**: v75 ещё не запускался; тик, шапка `clock` и строки
+  `queue-*` нужно проверить в следующей игре вместе с `desync_probe_5`.
+
 ## v74: трасса сим-решений и остаток порядка обхода (Z5)
 
 - **`[DESYNC-TRACE]`** (`lua/sim/domain_visual_prototype.lua`): каждое изменение

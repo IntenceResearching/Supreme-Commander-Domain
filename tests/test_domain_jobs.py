@@ -34,6 +34,19 @@ import = function(path)
     error("unexpected import: " .. tostring(path))
 end
 OkayToMessWithArmy = function(army) return army == 1 or army == 2 end
+-- The sim clock. FAF's engine/Sim.lua documents GetGameTick() as the Sim-only
+-- tick (the UI-only global is GameTick, which does not exist in Sim at all - game
+-- 28353737 logged "access to nonexistent global variable GameTick" for both the
+-- mod and Desync Probe). The mocks therefore offer exactly the Sim API.
+MockTick = 1000
+GetGameTick = function() return MockTick end
+GetGameTimeSeconds = function() return MockTick / 10 end
+AdvanceMockTick = function(delta) MockTick = MockTick + delta return MockTick end
+-- The engine owns the clock: teardown removes the Sim API (v34 behaviour), a
+-- restart brings it back with a fresh value.
+EngineClockUp = function() GetGameTick = function() return MockTick end end
+EngineClockDown = function() GetGameTick = nil end
+EngineClockUp()
 GetMapSize = function() return 100, 100 end
 GetSurfaceHeight = function() return 0 end
 IsEntity = function(value) return type(value) == "table" and value.Exists ~= false end

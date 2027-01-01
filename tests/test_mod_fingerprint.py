@@ -81,7 +81,7 @@ end
 def make_runtime(armies, mods, game_tick="function() return 2 end"):
     lua = LuaRuntime(unpack_returned_tuples=True)
     lua.execute(MOCKS)
-    lua.execute(game_tick and f"GameTick = {game_tick}" or "GameTick = nil")
+    lua.execute(game_tick and f"GetGameTick = {game_tick}" or "GetGameTick = nil")
 
     mod_lines = []
     for index, (uid, version, location) in enumerate(mods, 1):
@@ -179,7 +179,7 @@ class ModFingerprintTests(unittest.TestCase):
     def test_missing_engine_api_does_not_raise(self):
         lua = LuaRuntime(unpack_returned_tuples=True)
         lua.execute(MOCKS)
-        lua.execute("GameTick = function() return 2 end")
+        lua.execute("GetGameTick = function() return 2 end")
         lua.execute("__active_mods = {}")
         lua.execute("categories = {}")
         lua.execute(SOURCE)
@@ -201,7 +201,7 @@ class ModFingerprintTests(unittest.TestCase):
         self.assertEqual(lua.execute("return table.getn(threads)"), 1)
         lua.execute("threads[1]()")
         text = "\n".join(records(lua))
-        self.assertIn("[DESYNC_PROBE] begin v=1 tick=2", text)
+        self.assertIn("[DESYNC_PROBE] begin v=5 tick=2", text)
         self.assertIn("[DESYNC_PROBE] state t300 tick=2 units=3 h=", text)
 
     def test_hook_starts_the_fingerprint_and_contains_failures(self):

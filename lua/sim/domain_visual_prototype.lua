@@ -624,11 +624,10 @@ end
 --
 -- Локальные переменные: Lua 5.0 держит 200 на чанк, файл уже близок к пределу,
 -- поэтому всё состояние трассы живёт полями таблицы Trace (один local).
--- RosterWatch объявлен ниже по файлу, поэтому счётчик прохода передаётся в
--- Trace.Pass явно, а чтение тика идёт через поле Trace.ReadTick.
+-- Счётчик прохода передаётся в Trace.Pass явно (JobsTickCounter объявлен ниже),
+-- а источник тика выбирается один раз в Trace.ResolveTick.
 local Trace = {
     Pass = 0,
-    ReadTick = false,
     Events = 0,        -- events in the current pass
     Hash = 5381,       -- rolling hash of the current pass
     Lines = 0,         -- order/clear lines written in the whole match
@@ -640,14 +639,101 @@ local Trace = {
     StateCount = 0,    -- pieces hashed into StateHash
 }
 
---- The engine tick of an event, read through RosterWatch's guarded reader (it
---- never raises, not even after the match is torn down).
+-- [DESYNC-TRACE] источник тика. В сим-слое `GameTick` НЕ существует: это
+-- UI-глобал (FAF engine/Sim.lua: «GetGameTick() — Sim only: the UI uses
+-- GameTick»). Игра 28353737 это подтвердила: и проба, и трасса получали
+-- `access to nonexistent global variable "GameTick"` и писали tick=-1.
+-- Поэтому читаем GetGameTick(), а если его нет — GetGameTimeSeconds()*10 (тот же
+-- сим-таймер, тоже одинаковый у клиентов), и только потом -1.
+Trace.TickSource = false   -- false = не выбран, "tick" / "seconds" / "none"
+
+function Trace.ResolveTick()
+    if Trace.TickSource ~= false then
+        return Trace.TickSource
+    end
+
+    Trace.TickSource = "none"
+
+    local envOk, env = pcall(getfenv)
+    local reader = false
+    if envOk and type(env) == "table" then
+        local ok, value = pcall(rawget, env, "GetGameTick")
+        if ok then
+            reader = value
+        end
+    end
+    if IsEngineFunction(reader) then
+        Trace.TickSource = "tick"
+    else
+        local ok, value = pcall(function()
+            return GetGameTick
+        end)
+        if ok and IsEngineFunction(value) then
+            Trace.TickSource = "tick"
+        end
+    end
+
+    if Trace.TickSource == "none" then
+        local seconds = false
+        if envOk and type(env) == "table" then
+            local ok, value = pcall(rawget, env, "GetGameTimeSeconds")
+            if ok then
+                seconds = value
+            end
+        end
+        if not IsEngineFunction(seconds) then
+            local ok, value = pcall(function()
+                return GetGameTimeSeconds
+            end)
+            if ok then
+                seconds = value
+            end
+        end
+        if IsEngineFunction(seconds) then
+            Trace.TickSource = "seconds"
+        end
+    end
+
+    -- One line per match: which clock the two logs are compared on.
+    Trace.Banner("clock", Trace.TickSource)
+
+    return Trace.TickSource
+end
+
+--- A one-off trace line that keeps the uniform field shape
+--- (`pass= tick= kind u= t= n=`), so every consumer of the log sees one format.
+--- Not counted against Trace.LineCap: these lines are rare and always matter.
+function Trace.Banner(kind, note)
+    pcall(LOG, string.format(
+        "[DESYNC-TRACE] pass=%d tick=%d %s u=- t=- n=%s",
+        Trace.Pass,
+        Trace.Tick(),
+        tostring(kind),
+        Trace.Text(note)
+    ))
+    return true
+end
+
+--- The engine tick of an event, or -1 when the match has no readable clock.
+--- `seconds*10` keeps every event on the same 0.1 s grid as a real tick, so a
+--- comparison between clients is unaffected by which source was available.
 function Trace.Tick()
-    local reader = Trace.ReadTick
-    if type(reader) == "function" then
-        local ok, tick = pcall(reader)
+    local source = Trace.ResolveTick()
+    if source == "tick" then
+        local ok, tick = pcall(function()
+            return GetGameTick()
+        end)
         if ok and type(tick) == "number" then
             return tick
+        end
+        return -1
+    end
+    if source == "seconds" then
+        local ok, seconds = pcall(function()
+            return GetGameTimeSeconds()
+        end)
+        if ok and type(seconds) == "number" then
+            return math.floor(seconds * 10 + 0.5)
         end
     end
 
@@ -738,7 +824,9 @@ function Trace.Note(kind, unit, target, note)
     elseif not Trace.Capped then
         Trace.Capped = true
         pcall(LOG, string.format(
-            "[DESYNC-TRACE] trace-capped after %d lines; per-pass hashes continue",
+            "[DESYNC-TRACE] pass=%d tick=%d trace-capped u=- t=- n=%d lines; per-pass hashes continue",
+            Trace.Pass,
+            Trace.Tick(),
             Trace.Lines
         ))
     end
@@ -907,7 +995,7 @@ local RosterWatch = {
     Misses = 0,             -- slices in a row without a readable tick
     MissLimit = 6,          -- about three seconds of a dead simulation
     Teardown = false,       -- the scan thread bowed out for good
-    TickFallbackOff = false,-- a plain read of GameTick already proved unavailable
+    TickFallbackOff = false,-- the Sim tick global already refused a plain read
     -- v67: FA's 32-bit Lua heap tops out near 1.5 GB. When the engine reports
     -- "out of memory" the mod must stop allocating pass memos and scan threads
     -- immediately; retrying every 5 s only adds failed allocations on top of
@@ -991,37 +1079,46 @@ RosterWatch.ReadRawGlobal = function(name)
     return nil
 end
 
+--- v75: в сим-слое тик читается ТОЛЬКО через GetGameTick(). FAF
+--- engine/Sim.lua: «Returns the current game tick, which stops while the game is
+--- paused. Sim only: the UI uses GameTick». Глобал `GameTick` в сим-слое не
+--- существует никогда, поэтому прежний сторож (v19/v34) был слеп во всех играх:
+--- ReadRawGlobal("GameTick") всегда nil, единственное обычное чтение всегда давало
+--- raise, после чего TickFallbackOff выключал фолбэк навсегда. Следствия, видные
+--- в логе игры 28353737: LastTick оставался 0, значит Misses не считался (детектор
+--- конца матча не работал), а сторож «поток сканирования умер» сравнивал
+--- tick - LastTick только когда tick есть, то есть никогда.
 RosterWatch.ReadTick = function()
-    -- Strict-globals safe read: the watchdog must never raise on its own.
-    local readTick = RosterWatch.ReadRawGlobal("GameTick")
-    if readTick == nil and not RosterWatch.TickFallbackOff then
-        -- The engine may expose it through the globals metatable instead of a
-        -- plain key. That read raises once the match is gone, so one failure is
-        -- enough to switch the fallback off for good.
-        local readOk, fallback = pcall(function()
-            return GameTick
+    -- Читается каждый слайс, а не кэшируется: движок снимает сим-API вместе с
+    -- симуляцией, и именно это - признак конца матча (v34). Кэш сделал бы
+    -- детектор слепым, как это и случилось с глобалом `GameTick`.
+    local reader = RosterWatch.ReadRawGlobal("GetGameTick")
+    if not IsEngineFunction(reader) then
+        if RosterWatch.TickFallbackOff then
+            return false
+        end
+
+        -- Глобал может быть за метатаблицей строгих глобалов: тогда обычное
+        -- чтение работает, но отсутствующий глобал даёт raise. Один raise на
+        -- матч - предел (game_28259025: 111 записей в логе).
+        local ok, value = pcall(function()
+            return GetGameTick
         end)
-        if readOk then
-            readTick = fallback
+        if ok and IsEngineFunction(value) then
+            reader = value
         else
             RosterWatch.TickFallbackOff = true
+            return false
         end
     end
 
-    if not IsEngineFunction(readTick) then
-        return false
-    end
-
-    local ok, tick = pcall(readTick)
+    local ok, tick = pcall(reader)
     if ok and type(tick) == "number" and tick >= 0 then
         return tick
     end
 
     return false
 end
-
--- [DESYNC-TRACE] the guarded tick reader, once RosterWatch exists.
-Trace.ReadTick = RosterWatch.ReadTick
 
 --- v34: the match is gone (game over, teardown or a restart in progress), so
 --- the scan thread stops instead of touching units of a corpse. LOG itself may
@@ -4558,6 +4655,41 @@ function Approval.EvictOldestQueue()
     end
 end
 
+--- Compact, comparable text of the production a rebuilt factory will be told to
+--- build. Two clients that captured the same queue produce the same text, so a
+--- diverging `queue`/`queue-take` line in two logs is a real difference and not
+--- a formatting artefact.
+function Approval.QueuePlanText(entry)
+    local parts = {}
+    local built = entry.BeingBuilt
+    if built and built.BlueprintId then
+        table.insert(parts, built.BlueprintId .. "x1")
+    end
+
+    local orders = entry.Orders or {}
+    local total = table.getn(orders)
+    local shown = 0
+    for index = 1, total do
+        if shown >= 4 then
+            break
+        end
+        local order = orders[index]
+        if type(order.BlueprintId) == "string" then
+            shown = shown + 1
+            table.insert(parts, order.BlueprintId .. "x" .. string.format("%d", order.Count or 1))
+        end
+    end
+    if total > shown then
+        table.insert(parts, "+" .. string.format("%d", total - shown))
+    end
+
+    if table.getn(parts) == 0 then
+        return "-"
+    end
+
+    return table.concat(parts, "+")
+end
+
 function Approval.CaptureQueue(domain, unit, rec)
     if rec.IsFactory ~= true then
         return
@@ -4607,9 +4739,18 @@ function Approval.CaptureQueue(domain, unit, rec)
     end
 
     if had then
-        Approval.QueueEntries[key].Orders = orders
-        Approval.QueueEntries[key].BeingBuilt = inProgress
-        Approval.QueueEntries[key].Tick = JobsTickCounter
+        local entry = Approval.QueueEntries[key]
+        local before = entry.Plan
+        entry.Orders = orders
+        entry.BeingBuilt = inProgress
+        entry.Tick = JobsTickCounter
+        entry.Plan = Approval.QueuePlanText(entry)
+        -- [DESYNC-TRACE] the queue of this factory changed: the same line must
+        -- appear in every client's log, otherwise the clients remember different
+        -- production before the structure is even lost.
+        if entry.Plan ~= before then
+            Trace.Note("queue-take", unit, rec.Pos, entry.Plan)
+        end
         return
     end
 
@@ -4617,15 +4758,19 @@ function Approval.CaptureQueue(domain, unit, rec)
         Approval.EvictOldestQueue()
     end
 
-    Approval.QueueEntries[key] = {
+    local entry = {
         Orders = orders,
         BeingBuilt = inProgress,
         BlueprintId = rec.Bp,
         DomainId = domain.Id,
         Tick = JobsTickCounter,
     }
+    entry.Plan = Approval.QueuePlanText(entry)
+    Approval.QueueEntries[key] = entry
     Approval.QueueCount = Approval.QueueCount + 1
     JobsMetrics.FactoryQueuesCaptured = JobsMetrics.FactoryQueuesCaptured + 1
+    -- [DESYNC-TRACE] first capture of this cell's production.
+    Trace.Note("queue-take", unit, rec.Pos, entry.Plan)
 end
 
 function Approval.ForgetQueue(position)
@@ -4651,25 +4796,40 @@ function Approval.RestoreQueue(domain, job, target)
     Approval.QueueEntries[key] = nil
     Approval.QueueCount = Approval.QueueCount - 1
 
+    local plan = entry.Plan or Approval.QueuePlanText(entry)
     local readOk, blueprint = pcall(function()
         return target:GetBlueprint()
     end)
     if not readOk or not BlueprintIsFactory(blueprint) then
+        -- [DESYNC-TRACE] a skip is a decision too, and one of the two logs will
+        -- not contain the matching `queue` line if the clients disagree here.
+        Trace.Note("queue-skip", target, job.Pos, "not-factory " .. plan)
         return false
     end
 
-    local _, psgQueue = Approval.BridgeOwns(domain.Owner, job.Pos)
+    -- The bridge answer is another mod's Sim code, so it is written down before
+    -- it decides anything: with the same input the two clients must get the same
+    -- answer, and the log now shows what each of them asked and got.
+    local inGroup, psgQueue = Approval.BridgeOwns(domain.Owner, job.Pos)
     if psgQueue then
+        Trace.Note("queue-skip", target, job.Pos, "psg-owns " .. plan)
         LOG(string.format(
             "Supreme Commander Domain PSG: queue left to PSG (army %d domain %d at (%.1f, %.1f))",
             domain.Owner, domain.Id, job.Pos[1], job.Pos[3]))
         return false
     end
 
+    Trace.Note("queue-decide", target, job.Pos, string.format(
+        "psg=%s/%s %s",
+        inGroup and "group" or "-",
+        psgQueue and "queue" or "-",
+        plan))
+
     local issueOk, issue = pcall(function()
         return IssueBuildFactory
     end)
     if not issueOk or not IsEngineFunction(issue) then
+        Trace.Note("queue-skip", target, job.Pos, "no-issue-api " .. plan)
         return false
     end
 
@@ -4693,8 +4853,9 @@ function Approval.RestoreQueue(domain, job, target)
     end
 
     -- [DESYNC-TRACE] production orders re-issued into a rebuilt factory: the
-    -- normal log stops after five, the trace stops after its own cap.
-    Trace.Note("queue", target, job.Pos, restored)
+    -- normal log stops after five, the trace stops after its own cap. The count
+    -- alone cannot be compared - the blueprint sequence can, so it is in the line.
+    Trace.Note("queue", target, job.Pos, string.format("%d/%s", restored, plan))
     JobsMetrics.FactoryQueuesRestored = JobsMetrics.FactoryQueuesRestored + 1
     JobsMetrics.FactoryOrdersRestored = JobsMetrics.FactoryOrdersRestored + restored
     if Approval.Logs < Approval.LogLimit then
@@ -9724,6 +9885,8 @@ end
 --- numbers of a pass are what a log comparison compares.
 function GetTraceState()
     return {
+        Tick = Trace.Tick(),
+        TickSource = Trace.TickSource,
         Pass = Trace.Pass,
         Events = Trace.Events,
         Hash = Trace.Hash,

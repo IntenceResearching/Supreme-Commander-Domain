@@ -30,7 +30,7 @@
 -- FA runs Lua 5.0.1: no # operator, no % operator (use math.mod), strict globals,
 -- at most 32 upvalues per function. Helpers are declared before first use.
 
-local FingerprintVersion = 1
+local FingerprintVersion = 5
 local FingerprintScheduled = false
 local FingerprintInitialDone = false
 local FingerprintLateDone = false
@@ -68,17 +68,48 @@ local function Fingerprint(message)
     return Emit(message, "info")
 end
 
-local function ReadGameTick()
-    local ok, reader = pcall(function()
-        return GameTick
-    end)
-    if not ok or type(reader) ~= "function" then
-        return -1
+-- v5: `GameTick` does not exist in Sim. FAF's engine/Sim.lua documents the
+-- sim-only variant: "GetGameTick() - Returns the current game tick, which stops
+-- while the game is paused. Sim only: the UI uses GameTick". Game 28353737 on
+-- v74 proved the difference: every record of the mod and of this probe carried
+-- `tick=-1`, because the plain read raised "access to nonexistent global
+-- variable GameTick". A fingerprint without a tick cannot be lined up against a
+-- checksum beat, so the sim clock is read in three steps: the sim tick, then the
+-- shared game time in 0.1 s units, then -1.
+local function ResolveReader(name)
+    local envOk, env = pcall(getfenv)
+    if envOk and type(env) == "table" then
+        local ok, value = pcall(rawget, env, name)
+        if ok and type(value) == "function" then
+            return value
+        end
     end
 
-    local tickOk, value = pcall(reader)
-    if tickOk and type(value) == "number" then
+    local ok, value = pcall(function()
+        return _G[name]
+    end)
+    if ok and type(value) == "function" then
         return value
+    end
+
+    return false
+end
+
+local function ReadGameTick()
+    local tickReader = ResolveReader("GetGameTick")
+    if tickReader then
+        local tickOk, value = pcall(tickReader)
+        if tickOk and type(value) == "number" then
+            return value
+        end
+    end
+
+    local secondsReader = ResolveReader("GetGameTimeSeconds")
+    if secondsReader then
+        local timeOk, seconds = pcall(secondsReader)
+        if timeOk and type(seconds) == "number" then
+            return math.floor(seconds * 10 + 0.5)
+        end
     end
 
     return -1
